@@ -1,3 +1,19 @@
+/*
+Copyright 2026 The TLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
 package v1alpha1_test
 
 import (
@@ -50,7 +66,7 @@ spec:
     condition: Ready
   ingress:
     - path: /echo
-      pathType: Prefix
+      pathType: PathPrefix
       servicePort: 8080
 `
 
@@ -71,6 +87,18 @@ var _ = Describe("ServiceBlueprint validation", func() {
 		It("accepts a blueprint with selector, parameters, valueMapping and ingress", func() {
 			expectValid(blueprintFrom(blueprintFull))
 		})
+	})
+
+	Context("ingress pathType", func() {
+		DescribeTable("accepts the Gateway API match types",
+			func(pathType string) {
+				expectValid(blueprintFrom(blueprintBase,
+					set([]any{ingressEntry("/echo", pathType, 8080)}, "spec", "ingress")))
+			},
+			Entry("Exact", "Exact"),
+			Entry("PathPrefix", "PathPrefix"),
+			Entry("RegularExpression", "RegularExpression"),
+		)
 	})
 
 	Context("invalid objects", func() {
@@ -95,14 +123,18 @@ var _ = Describe("ServiceBlueprint validation", func() {
 			Entry("13 duplicate dependsOn", "spec.dependsOn", set([]any{"a", "a"}, "spec", "dependsOn")),
 			Entry("14 unknown ingress pathType", "spec.ingress[0].pathType",
 				set([]any{ingressEntry("/echo", "Regex", 8080)}, "spec", "ingress")),
+			Entry("14b legacy pathType Prefix", "spec.ingress[0].pathType",
+				set([]any{ingressEntry("/echo", "Prefix", 8080)}, "spec", "ingress")),
+			Entry("14c legacy pathType ImplementationSpecific", "spec.ingress[0].pathType",
+				set([]any{ingressEntry("/echo", "ImplementationSpecific", 8080)}, "spec", "ingress")),
 			Entry("15 ingress servicePort 0", "spec.ingress[0].servicePort",
-				set([]any{ingressEntry("/echo", "Prefix", 0)}, "spec", "ingress")),
+				set([]any{ingressEntry("/echo", "PathPrefix", 0)}, "spec", "ingress")),
 			Entry("16 ingress servicePort 70000", "spec.ingress[0].servicePort",
-				set([]any{ingressEntry("/echo", "Prefix", 70000)}, "spec", "ingress")),
+				set([]any{ingressEntry("/echo", "PathPrefix", 70000)}, "spec", "ingress")),
 			Entry("17 ingress path without leading slash", "spec.ingress[0].path",
-				set([]any{ingressEntry("echo", "Prefix", 8080)}, "spec", "ingress")),
+				set([]any{ingressEntry("echo", "PathPrefix", 8080)}, "spec", "ingress")),
 			Entry("18 duplicate ingress paths", "spec.ingress",
-				set([]any{ingressEntry("/echo", "Prefix", 8080), ingressEntry("/echo", "Exact", 9090)}, "spec", "ingress")),
+				set([]any{ingressEntry("/echo", "PathPrefix", 8080), ingressEntry("/echo", "Exact", 9090)}, "spec", "ingress")),
 		)
 	})
 })

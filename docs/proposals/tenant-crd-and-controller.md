@@ -13,10 +13,10 @@ spec:
   displayName: Anthropic
   subdomain: anthropic        # becomes anthropic.<rootDomain>
   plan: subscription          # free | subscription
-  features:                   # keyed by ServiceBlueprint name
+  features:                   # keyed by platform feature or ServiceBlueprint name
     crossTenantCommunication:
       enabled: true
-    videoCalls:
+    video-calls:
       enabled: true
       parameters:
         maxParticipants: 50
@@ -41,11 +41,16 @@ The root domain, for example `slack.com`, comes from operator config through a f
 
 ## Status
 
-- `phase`: Pending, Provisioning, Ready, Degraded or Deleting
+- `phase`: Pending, Provisioning, Ready, Degraded or Deleting. It's Ready exactly when the TenantReady condition is True.
 - `url`: for example `https://anthropic.slack.com`
 - `services[]`: name, ready replicas, desired replicas
 - `adminProvisioned`, `invitationSent` and `adminActivated` (bools), so each onboarding step runs only once
-- `conditions[]`: NamespaceReady, AuthReady, ServicesReady, IngressReady, AdminProvisioned
+- `conditions[]`:
+  - NamespaceReady
+  - `<Blueprint>ServiceReady`, one per applicable blueprint. The name is the blueprint name in PascalCase, split on `-` and `.`, followed by `ServiceReady`: `auth` gives `AuthServiceReady`, `video-calls` gives `VideoCallsServiceReady`, and `realtime-gateway` gives `RealtimeGatewayServiceReady`. The api package's `ServiceReadyConditionType(blueprintName)` builds these names.
+  - IngressReady
+  - TenantReady, True only when NamespaceReady, every `<Blueprint>ServiceReady` and IngressReady are all True.
+  - AdminProvisioned
 - `observedGeneration`
 
 ## Reconcile flow
@@ -56,16 +61,16 @@ The root domain, for example `slack.com`, comes from operator config through a f
 4. Build the dependency graph from `dependsOn`, and reject cycles.
 5. Walk the graph in order. For each blueprint whose dependencies are Ready, create or update its target CR in the tenant namespace, with values computed by `valueMapping`. Blueprints with unready dependencies wait for the next reconcile.
 6. Delete child CRs whose blueprint no longer applies. Their Helm operators uninstall the releases.
-7. Ensure an Ingress for `<subdomain>.<rootDomain>`, routing to the services that expose an endpoint.
-8. Admin bootstrap, if it hasn't happened yet. See the auth and notification docs.
-9. Roll up each child CR's readiness condition, as named in its blueprint, into `status.services[]` and the Tenant's conditions.
+7. Ensure an HTTPRoute for `<subdomain>.<rootDomain>`, attached to the shared Gateway and routing to the services that expose an endpoint.
+8. Admin bootstrap, if it hasn't happened yet. It waits for TenantReady. See the auth and notification docs.
+9. Roll up each child CR's readiness condition, as named in its blueprint, into `status.services[]` and that blueprint's `<Blueprint>ServiceReady` condition. Then set TenantReady from NamespaceReady, every `<Blueprint>ServiceReady` and IngressReady.
 
 Set owner references on every child CR. Use server-side apply so reconciles are idempotent. Child kinds aren't known at compile time, so the operator works with `unstructured` objects and starts a watch for each target kind it finds in the catalog. It also watches `ServiceBlueprint` objects, so a new or changed blueprint re-queues every Tenant.
 
 ## Webhooks
 
 - Defaulting: the plan defaults to free.
-- Validation: every `features` key must match a registered blueprint or a platform feature. Features must be eligible for the plan, so crossTenantCommunication and subscription-only blueprints are rejected on free. The subdomain can't change and must be unique, and the admin email must be valid. Parameters are validated against the blueprint's optional parameter schema.
+- Validation: every `features` key must match a registered blueprint or a platform feature. Blueprint names are lowercase, so a blueprint feature key is lowercase too, such as `video-calls`, while platform features keep their names, such as `crossTenantCommunication`. Features must be eligible for the plan, so crossTenantCommunication and subscription-only blueprints are rejected on free. The subdomain can't change and must be unique, and the admin email must be valid. Parameters are validated against the blueprint's optional parameter schema.
 
 ## Deletion
 
@@ -73,7 +78,7 @@ The finalizer deletes the ExtendedNamespace CR, which removes the namespace, wai
 
 ## RBAC
 
-Tenants and their status, ServiceBlueprints (read only), ExtendedNamespaces, Ingresses, and Secrets for the admin bootstrap. For child CRs, the operator needs create, update, delete and watch on each target API group, which is `nexus.quantaspace.com` by default. Adopters who register kinds in their own group grant that through an extra ClusterRole bound to the operator's service account. Permissions for Deployments, Services, HPAs and PDBs belong to the Helm operators.
+Tenants and their status, ServiceBlueprints (read only), ExtendedNamespaces, HTTPRoutes (`gateway.networking.k8s.io`), and Secrets for the admin bootstrap. For child CRs, the operator needs create, update, delete and watch on each target API group, which is `nexus.quantaspace.com` by default. Adopters who register kinds in their own group grant that through an extra ClusterRole bound to the operator's service account. Permissions for Deployments, Services, HPAs and PDBs belong to the Helm operators.
 
 ## Service CRs
 
@@ -99,4 +104,4 @@ spec:
     crossTenantCommunication: true
 ```
 
-The status roll-up maps each CR's Helm release status (deployed or failed) and its ready replicas into `status.services[]`, and into the AuthReady and ServicesReady conditions.
+The status roll-up maps each CR's Helm release status (deployed or failed) and its ready replicas into `status.services[]`, and into that blueprint's `<Blueprint>ServiceReady` condition, such as `AuthServiceReady` for the `auth` blueprint.

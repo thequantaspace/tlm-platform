@@ -11,7 +11,7 @@ spec:
   features:
     crossTenantCommunication:
       enabled: true
-    videoCalls:
+    video-calls:
       enabled: true
       parameters:
         maxParticipants: 50

@@ -23,5 +23,5 @@ spec:
     condition: Ready
   ingress:
     - path: /echo
-      pathType: Prefix
+      pathType: PathPrefix
       servicePort: 8080

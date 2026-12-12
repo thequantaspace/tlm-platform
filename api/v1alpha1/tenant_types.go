@@ -1,19 +1,54 @@
+/*
+Copyright 2026 The TLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
 package v1alpha1
 
 import (
+	"strings"
+
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// Condition types reported on Tenant status.
+// Fixed condition types reported on Tenant status. Each applicable blueprint
+// adds its own condition, named by ServiceReadyConditionType.
 const (
 	TenantConditionNamespaceReady   = "NamespaceReady"
-	TenantConditionAuthReady        = "AuthReady"
-	TenantConditionServicesReady    = "ServicesReady"
 	TenantConditionIngressReady     = "IngressReady"
 	TenantConditionAdminProvisioned = "AdminProvisioned"
+	// TenantConditionTenantReady is True only when NamespaceReady, every
+	// <Blueprint>ServiceReady and IngressReady are True. status.phase is Ready
+	// exactly when it is True.
+	TenantConditionTenantReady = "TenantReady"
 )
+
+// ServiceReadyConditionType returns the Tenant condition type that reports
+// whether one blueprint's service is ready. The blueprint name is split on
+// '-' and '.', each segment gets an upper-case first letter, and
+// "ServiceReady" is appended: "video-calls" becomes "VideoCallsServiceReady".
+func ServiceReadyConditionType(blueprintName string) string {
+	segments := strings.FieldsFunc(blueprintName, func(r rune) bool { return r == '-' || r == '.' })
+	var b strings.Builder
+	for _, seg := range segments {
+		b.WriteString(strings.ToUpper(seg[:1]) + seg[1:])
+	}
+	b.WriteString("ServiceReady")
+	return b.String()
+}
 
 // TenantPhase summarises where a tenant is in its lifecycle.
 // +kubebuilder:validation:Enum=Pending;Provisioning;Ready;Degraded;Deleting

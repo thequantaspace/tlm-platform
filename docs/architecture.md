@@ -9,7 +9,7 @@ When a customer company signs up, an admin applies one `Tenant` custom resource.
 1. Creates a dedicated namespace for the tenant.
 2. Creates the auth service CR first and waits until its status reports Ready.
 3. Creates the remaining service CRs in dependency order. The ServiceBlueprint catalog, the plan and the tenant's features decide which ones apply and with what Helm values.
-4. Exposes the tenant at `<subdomain>.<root-domain>`, for example `anthropic.slack.com`.
+4. Exposes the tenant at `<subdomain>.<root-domain>`, for example `anthropic.slack.com`, through an HTTPRoute on the shared Gateway.
 5. Creates the workspace admin and sends a welcome invite with a single-use link where the admin sets their own password.
 6. Reports progress and the tenant URL in `status`.
 7. Cleans up everything when the Tenant is deleted, using a finalizer.
@@ -64,10 +64,10 @@ Every tenant runs in its own namespace, `tenant-<name>`. Kubernetes already has 
 
 | Resource | What it does |
 | --- | --- |
-| Namespace | `tenant-<name>`, labelled with tenant and plan. Pod Security Admission is set to `restricted`. |
+| Namespace | `tenant-<name>`, labelled `tlm.quantaspace.com/tenant: <name>` and `tlm.quantaspace.com/plan: <plan>`. Pod Security Admission is set to `restricted`. The shared Gateway accepts HTTPRoutes only from namespaces that carry the tenant label. |
 | ServiceAccounts | One per service, so each service runs with its own identity. |
 | RBAC | A minimal Role and RoleBinding for each service account. |
-| NetworkPolicies | Deny all by default. Then allow traffic within the namespace, from ingress-nginx and Prometheus, and egress to the shared PKI, the OpenTelemetry Collector and cluster DNS. |
+| NetworkPolicies | Deny all by default. Then allow traffic within the namespace, from the Envoy Gateway proxy pods in `envoy-gateway-system` and from Prometheus, and egress to the shared PKI, the OpenTelemetry Collector and cluster DNS. |
 | Certificates | One cert-manager Certificate per service from `platform-ca`, plus the CA bundle. |
 | Service connections | `ExternalName` Services that point to the shared PKI and the Collector. |
 | ResourceQuota and LimitRange | Sized by plan, so a free tenant can't exhaust cluster capacity. |
@@ -97,6 +97,7 @@ A blueprint declares:
 - **eligibility**: the plans the service is allowed on, plus an optional `tenantSelector` (a label selector on Tenant objects).
 - **defaultEnablement**: `optIn`, which is off unless the tenant enables it, or `optOut`, which is on for every eligible tenant unless the tenant disables it.
 - **valueMapping**: how Tenant fields map to the child CR's Helm values, such as the plan to replicas and autoscaling, or a feature parameter to a chart value.
+- **ingress**: optional HTTP paths the service serves, each with `path`, `pathType` (`Exact`, `PathPrefix` or `RegularExpression`) and `servicePort`. The tenant operator builds the tenant's HTTPRoute from them.
 - **readiness**: the status condition on the child CR that means Ready, used for the Tenant status roll-up.
 
 ```yaml
@@ -135,6 +136,16 @@ For example, to roll search out to every tenant except a few, set the blueprint 
 
 `spec.features` on the Tenant is a generic map keyed by blueprint name, so a new service's flag and parameters need no schema change. The validating webhook checks each key against the registered blueprints.
 
+### valueMapping syntax
+
+Each key in `valueMapping` is a dotted path into the child CR's spec. A value that starts with `tenant.`, `plan.` or `features.` is a reference, and any other value is a literal string, for example `auth.existingSecret: redis-auth`. We resolve references as follows:
+
+- `features.<x>.enabled` resolves to the tenant's own setting if it has one, and otherwise to the blueprint's `defaultEnablement`. A platform feature such as crossTenantCommunication resolves to false when unset.
+- `features.<x>.parameters.<p>` falls back to the blueprint's parameter `default`.
+- References keep their type, so `plan.autoscaling` is an object and `plan.replicas` is a number.
+
+The field is a `map[string]string`, so the syntax needs no change to the API.
+
 ## Observability
 
 Metrics and traces go to one shared stack in the `platform-observability` namespace. A stack per tenant would multiply cost and operational load without a matching benefit.
@@ -152,7 +163,7 @@ The stack lives under `deploy/platform/observability`.
 
 The platform is installed once per cluster, in this order, before the first Tenant is created:
 
-1. **Cluster**: a kind cluster with a CNI that enforces NetworkPolicy (Calico), plus ingress-nginx.
+1. **Cluster**: a kind cluster with a CNI that enforces NetworkPolicy (Calico), plus Envoy Gateway, one shared `GatewayClass` and one shared `Gateway` that every tenant's HTTPRoute attaches to. The Gateway listens on HTTP until milestone 2 adds an HTTPS listener with a wildcard certificate from `platform-ca`.
 2. **Shared PKI**: cert-manager, the root CA and the `platform-ca` ClusterIssuer.
 3. **Observability**: kube-prometheus-stack, the OpenTelemetry Collector and Tempo, plus Mailpit as the SMTP server for invite emails in the demo.
 4. **CRDs**: Tenant, ExtendedNamespace, ServiceBlueprint and the service kinds.
@@ -237,7 +248,7 @@ The CloudNativePG operator is installed once per cluster as part of platform rea
 | Messaging service | Nexus: messaging service | Go | optOut, depends on auth, workspace, postgres and redis |
 | Realtime gateway | Nexus: realtime gateway | Rust | optOut, depends on auth, messaging and redis |
 | Notification service | Nexus: notification service | Python | optOut, depends on auth |
-| Video service | Nexus: video service | Rust | optIn as videoCalls, depends on auth and redis |
+| Video service | Nexus: video service | Rust | optIn as video-calls, depends on auth and redis |
 
 The six services make up Nexus, the reference chat app that TLM deploys. Adopters can replace Nexus with their own services.
 
@@ -251,7 +262,9 @@ The six services make up Nexus, the reference chat app that TLM deploys. Adopter
 Features are entries in the Tenant's `spec.features` map, keyed by name. A feature is either a platform feature or the name of a ServiceBlueprint. The two built-in features are:
 
 - **crossTenantCommunication**: a platform feature that lets users in one tenant message users in another. It's subscription only, so the webhook rejects it on free. The workspace and messaging blueprints map it into their Helm values.
-- **videoCalls**: the opt-in `videoCalls` blueprint, which deploys the video service. It takes the parameter `maxParticipants`, which defaults to 50. A higher cap is set by raising the parameter on the Tenant.
+- **video-calls**: the opt-in `video-calls` blueprint, which deploys the video service. It takes the parameter `maxParticipants`, which defaults to 50. A higher cap is set by raising the parameter on the Tenant.
+
+A blueprint feature's key is the blueprint's name. Kubernetes object names must be lowercase, so these keys are lowercase too, as in `video-calls`. Platform features aren't object names, so they keep their names, as in `crossTenantCommunication`.
 
 Adopters add features by registering new blueprints. See Extensibility: ServiceBlueprint.
 
@@ -259,7 +272,7 @@ Adopters add features by registering new blueprints. See Extensibility: ServiceB
 
 - Go, Kubebuilder (controller-runtime), API group `tlm.quantaspace.com`, version `v1alpha1`, kind `Tenant`, cluster-scoped.
 - Microservices: small HTTP services in any language (Go, Python or Rust), each with `/healthz` and `/readyz`, each built into its own container image from the nexus repo. TLM depends only on the images, never on the language.
-- Ingress: ingress-nginx locally, with wildcard DNS such as `*.127.0.0.1.nip.io` for the demo.
+- Ingress: Envoy Gateway and the Gateway API locally, with one shared Gateway, an HTTPRoute per tenant, and wildcard DNS such as `*.127.0.0.1.nip.io` for the demo.
 - Email: send through a local Mailpit/MailHog container for the demo.
 - Tests: envtest for controller tests, plus an e2e script on kind.
 
@@ -315,7 +328,7 @@ The ServiceBlueprint CRD is defined in `tlm-platform`, and the blueprint objects
 3. Build the extended namespace operator: the namespace, service accounts, network policies, the PKI connection and certificates.
 4. Write the six stub services, their Dockerfiles and their Helm charts.
 5. Build one Helm operator per service kind, plus the default ServiceBlueprints.
-6. Build the tenant reconciler: the ExtendedNamespace, blueprint resolution, ordering by dependsOn, the child CRs, ingress and the status roll-up.
+6. Build the tenant reconciler: the ExtendedNamespace, blueprint resolution, ordering by dependsOn, the child CRs, the tenant's HTTPRoute and the status roll-up.
 7. Add the validating and defaulting webhooks.
 8. Add the admin bootstrap and the welcome email.
 9. Add finalizer cleanup.

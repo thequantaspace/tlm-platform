@@ -12,3 +12,7 @@ TLM is app-agnostic. [Nexus](https://github.com/thequantaspace/nexus), a Slack-l
 ## Status
 
 Design complete, implementation in progress. See `docs/progress.md` once work starts.
+
+## License
+
+TLM is licensed under the Apache License 2.0. See [LICENSE](LICENSE).
