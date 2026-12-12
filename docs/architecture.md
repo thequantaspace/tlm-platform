@@ -1,0 +1,322 @@
+# TLM: overview
+
+This document describes the design of TLM (Tenant Lifecycle Management), a multi-tenant provisioning platform for a Slack-like chat product. The platform is built from Kubernetes operators. A tenant is declared as a single custom resource, and the platform reconciles it into an isolated namespace that runs the full set of application services, reachable at the tenant's own subdomain. The design follows the Tenant Lifecycle Management (TLM) pattern used in production multi-tenant SaaS platforms. Status: draft.
+
+## Goal
+
+When a customer company signs up, an admin applies one `Tenant` custom resource. The operator then:
+
+1. Creates a dedicated namespace for the tenant.
+2. Creates the auth service CR first and waits until its status reports Ready.
+3. Creates the remaining service CRs in dependency order. The ServiceBlueprint catalog, the plan and the tenant's features decide which ones apply and with what Helm values.
+4. Exposes the tenant at `<subdomain>.<root-domain>`, for example `anthropic.slack.com`.
+5. Creates the workspace admin and sends a welcome invite with a single-use link where the admin sets their own password.
+6. Reports progress and the tenant URL in `status`.
+7. Cleans up everything when the Tenant is deleted, using a finalizer.
+
+## Architecture
+
+The system has two layers of operators. The tenant operator is a Go operator built with Kubebuilder, in the style of TLM. It never creates Deployments itself.
+
+- **Tenant operator**: reconciles each `Tenant` CR into one CR per service, with the tenant-specific Helm values filled in, such as replicas, autoscaling, feature flags and the tenant URL. It watches those CRs and rolls their status up into the Tenant's status.
+- **Service operators (6)**: each service is packaged as a Helm chart with defaults in `values.yaml`. Each one has its own Helm-based operator, scaffolded with `operator-sdk init --plugins helm`, and its own CRD, such as `AuthService`. The CR's `spec` is merged over the chart defaults. The operator installs or upgrades the release, keeps it in the desired state, and reports the release status on the CR.
+
+The flow is Tenant CR, then the tenant operator, then the service CRs, then the Helm operators, then the Helm releases. Status flows back the other way.
+
+Service CRDs use the API group `nexus.quantaspace.com/v1alpha1`. The kinds are `AuthService`, `WorkspaceService`, `MessagingService`, `RealtimeGateway`, `NotificationService` and `VideoService`. Charts live under `/charts/<name>`, and the Helm operators live under `/operators/helm/<name>`.
+
+```mermaid
+flowchart TB
+  subgraph cluster["Cluster scope"]
+    catalog["ServiceBlueprint catalog"]
+    tenant["Tenant CR"]
+    top["Tenant operator (Kubebuilder, Go)"]
+    ens["Extended namespace operator"]
+    helm["Helm operators (one per service kind)"]
+  end
+  subgraph ns["Namespace tenant-name"]
+    crs["Service CRs (one per applicable blueprint)"]
+    rel["Helm releases: Deployments, Services, HPAs, PDBs"]
+    pre["Prerequisites: service accounts, network policies, connections"]
+  end
+  top -- reads --> catalog
+  top -- watches --> tenant
+  top -- creates --> ens
+  top -- creates --> crs
+  crs -. status .-> top
+  ens -- creates --> pre
+  helm -- watches --> crs
+  helm -- installs, upgrades --> rel
+```
+
+The tenant operator watches the cluster-scoped Tenant CR. It asks the extended namespace operator for the tenant namespace and its prerequisites, then creates the service CRs in that namespace. The Helm operators turn those CRs into releases, and the status flows back up to the Tenant.
+
+## Extended namespace operator
+
+Every tenant runs in its own namespace, `tenant-<name>`. Kubernetes already has a built-in `Namespace` kind, so this operator owns a separate kind called `ExtendedNamespace`. It's cluster-scoped and lives in the API group `tlm.quantaspace.com/v1alpha1`.
+
+- The tenant operator creates one `ExtendedNamespace` CR per Tenant, owned by that Tenant.
+- The extended namespace operator creates the namespace, plus every prerequisite the services need in it: service accounts, network policies and service connections.
+- It reports Ready in its status. The tenant operator creates the service CRs only after that.
+- When the CR is deleted, the namespace and everything in it are deleted too.
+
+### Prerequisites per tenant namespace
+
+| Resource | What it does |
+| --- | --- |
+| Namespace | `tenant-<name>`, labelled with tenant and plan. Pod Security Admission is set to `restricted`. |
+| ServiceAccounts | One per service, so each service runs with its own identity. |
+| RBAC | A minimal Role and RoleBinding for each service account. |
+| NetworkPolicies | Deny all by default. Then allow traffic within the namespace, from ingress-nginx and Prometheus, and egress to the shared PKI, the OpenTelemetry Collector and cluster DNS. |
+| Certificates | One cert-manager Certificate per service from `platform-ca`, plus the CA bundle. |
+| Service connections | `ExternalName` Services that point to the shared PKI and the Collector. |
+| ResourceQuota and LimitRange | Sized by plan, so a free tenant can't exhaust cluster capacity. |
+
+The service list comes from the blueprints that apply to the tenant. A new blueprint service gets its service account, RBAC and certificate with no change to this operator.
+
+## Shared PKI
+
+All traffic between services is encrypted with mutual TLS. A shared PKI, built on cert-manager, runs in its own namespace, `platform-pki`, and issues and verifies certificates for every tenant.
+
+- **Issuer**: cert-manager runs in `platform-pki` with a root CA. That CA backs a cluster-wide `ClusterIssuer` called `platform-ca`.
+- **Per-tenant certificates**: the extended namespace operator creates a cert-manager `Certificate` for each service in `tenant-<name>`, issued by `platform-ca`. cert-manager stores them as Secrets and rotates them before they expire.
+- **Trust**: every service mounts the CA bundle, so it can verify the certificate presented by any peer, including services in other tenants when crossTenantCommunication is on.
+- **Network policy**: the extended namespace operator adds a NetworkPolicy that allows egress from the tenant's auth service to `platform-pki`. The full policy set is listed under Prerequisites per tenant namespace.
+- **Service connection**: an `ExternalName` Service in each tenant namespace points to the shared PKI endpoint, so services reach it by a stable local name.
+
+The shared PKI is installed once per cluster, before any tenant is created. It lives under `deploy/platform/pki`.
+
+## Extensibility: ServiceBlueprint
+
+The tenant operator has no hardcoded knowledge of individual services. Services are registered through a cluster-scoped catalog CRD, `ServiceBlueprint` (`tlm.quantaspace.com/v1alpha1`), and the operator reconciles every Tenant against that catalog. Adding a service needs a container image, a Helm operator for its kind, and one ServiceBlueprint. It needs no change to the tenant operator or to the Tenant CRD.
+
+A blueprint declares:
+
+- **target**: the CR kind and API group to create, for example `VideoService` in `nexus.quantaspace.com/v1alpha1`.
+- **dependsOn**: the blueprints that must be Ready first. The operator orders creation by this graph instead of hardcoding auth first.
+- **eligibility**: the plans the service is allowed on, plus an optional `tenantSelector` (a label selector on Tenant objects).
+- **defaultEnablement**: `optIn`, which is off unless the tenant enables it, or `optOut`, which is on for every eligible tenant unless the tenant disables it.
+- **valueMapping**: how Tenant fields map to the child CR's Helm values, such as the plan to replicas and autoscaling, or a feature parameter to a chart value.
+- **readiness**: the status condition on the child CR that means Ready, used for the Tenant status roll-up.
+
+```yaml
+apiVersion: tlm.quantaspace.com/v1alpha1
+kind: ServiceBlueprint
+metadata:
+  name: search
+spec:
+  target:
+    apiVersion: nexus.quantaspace.com/v1alpha1
+    kind: SearchService
+  dependsOn: [auth, messaging]
+  eligibility:
+    plans: [subscription]
+    tenantSelector:
+      matchLabels:
+        beta: "true"
+  defaultEnablement: optOut
+  valueMapping:
+    replicaCount: plan.replicas
+    autoscaling: plan.autoscaling
+  readiness:
+    condition: Deployed
+```
+
+### Per-tenant control
+
+Whether a service runs for a tenant is decided in this order:
+
+1. The tenant's plan must be listed in `eligibility.plans`.
+2. If `tenantSelector` is set, the Tenant's labels must match it.
+3. The Tenant's own `spec.features.<name>.enabled` wins if it's set.
+4. Otherwise, `defaultEnablement` applies.
+
+For example, to roll search out to every tenant except a few, set the blueprint to `optOut` and set `features.search.enabled: false` on those tenants. To roll it out to a group, label those Tenants and set `tenantSelector` to match.
+
+`spec.features` on the Tenant is a generic map keyed by blueprint name, so a new service's flag and parameters need no schema change. The validating webhook checks each key against the registered blueprints.
+
+## Observability
+
+Metrics and traces go to one shared stack in the `platform-observability` namespace. A stack per tenant would multiply cost and operational load without a matching benefit.
+
+- **Metrics**: Prometheus, installed through kube-prometheus-stack, scrapes every service. Each service chart ships a `ServiceMonitor`, so a new blueprint service is picked up automatically.
+- **Tracing**: services are instrumented with OpenTelemetry and send traces over OTLP to a shared OpenTelemetry Collector. The Collector forwards them to Grafana Tempo.
+- **Dashboards**: Grafana reads from Prometheus and Tempo. Dashboards filter on the `tenant` label.
+- **Tenant labelling**: every metric and span carries a `tenant` label or attribute, set by the chart from `tenantName`.
+- **Network policy**: the extended namespace operator allows ingress from Prometheus into the tenant namespace, and egress from the tenant's services to the Collector.
+- **Per-tenant access (later)**: tenant admins can be given a Grafana org or folder scoped to their `tenant` label.
+
+The stack lives under `deploy/platform/observability`.
+
+## Platform readiness
+
+The platform is installed once per cluster, in this order, before the first Tenant is created:
+
+1. **Cluster**: a kind cluster with a CNI that enforces NetworkPolicy (Calico), plus ingress-nginx.
+2. **Shared PKI**: cert-manager, the root CA and the `platform-ca` ClusterIssuer.
+3. **Observability**: kube-prometheus-stack, the OpenTelemetry Collector and Tempo, plus Mailpit as the SMTP server for invite emails in the demo.
+4. **CRDs**: Tenant, ExtendedNamespace, ServiceBlueprint and the service kinds.
+5. **Operators**: the CloudNativePG operator, the extended namespace operator, the Helm operators, then the tenant operator with its webhooks.
+6. **Catalog**: the default ServiceBlueprints.
+7. **Readiness check**: `hack/platform-check.sh` confirms that every step is healthy. The cluster is ready for tenants only when it passes.
+
+`make platform-up` runs all seven steps.
+
+## Data stores
+
+Every tenant gets its own Postgres and Redis, running inside its own namespace from day one. Both are registered as ServiceBlueprints, so TLM provisions them like any other service, before the services that depend on them.
+
+- **Postgres**: a `postgres` blueprint creates a Postgres `Cluster` in the tenant namespace. Free tenants get one instance, and subscription tenants get three, with automatic failover. Auth, workspace and messaging each get their own database and credentials Secret.
+- **Redis**: a `redis` blueprint deploys Redis through a Helm operator in the tenant namespace. It backs realtime fan-out between gateway replicas, message pub/sub and video room state.
+- **Storage interfaces**: every service talks to storage only through interfaces, such as `UserStore`, `MessageStore` and `PubSub`. Business logic never imports a concrete client.
+- **Swappable backends**: Postgres and Redis are the production implementations. An in-memory implementation of each interface exists for unit tests. The backend is chosen at startup through config, for example `STORE_BACKEND=postgres|memory`, so a swap needs no change to business logic.
+- **Contract tests**: one shared test suite runs against every implementation of an interface, so every backend behaves the same way.
+
+### Credentials
+
+Credentials for both data stores live only in Kubernetes Secrets in the tenant's own namespace. They never leave it, and they never appear in the Tenant spec or in Helm values.
+
+- **Postgres**: CloudNativePG generates a Secret for each application database: `pg-auth-app`, `pg-workspace-app` and `pg-messaging-app`. Each holds the host, port, database, username and password.
+- **Redis**: the Redis Helm operator generates a random password at install and stores it in the Secret `redis-auth`, along with the host and port.
+- **Consumption**: each service's Helm chart mounts only the Secrets it needs, as environment variables. The service account RBAC from the extended namespace operator allows reading only those Secrets.
+- **Readiness**: a data store blueprint reports Ready only once its Secret exists, so dependent services never start without credentials.
+
+### Default blueprints
+
+```yaml
+apiVersion: tlm.quantaspace.com/v1alpha1
+kind: ServiceBlueprint
+metadata:
+  name: postgres
+spec:
+  target:
+    apiVersion: postgresql.cnpg.io/v1
+    kind: Cluster
+  dependsOn: []
+  eligibility:
+    plans: [free, subscription]
+  defaultEnablement: optOut
+  valueMapping:
+    instances: plan.postgresInstances   # free: 1, subscription: 3
+  readiness:
+    condition: Ready
+---
+apiVersion: tlm.quantaspace.com/v1alpha1
+kind: ServiceBlueprint
+metadata:
+  name: redis
+spec:
+  target:
+    apiVersion: nexus.quantaspace.com/v1alpha1
+    kind: RedisInstance
+  dependsOn: []
+  eligibility:
+    plans: [free, subscription]
+  defaultEnablement: optOut
+  valueMapping:
+    tenantName: tenant.name
+    replicas: plan.redisReplicas        # free: 1, subscription: 3
+    auth.existingSecret: redis-auth
+  readiness:
+    condition: Deployed
+```
+
+The postgres blueprint creates a Postgres cluster through the `Cluster` kind directly, so it needs no Helm operator of its own. The redis blueprint uses a Helm operator in the nexus repo, at `operators/redis`.
+
+The CloudNativePG operator is installed once per cluster as part of platform readiness.
+
+## Components
+
+| Component | Doc | Language | Default blueprint |
+| --- | --- | --- | --- |
+| Tenant CRD and controller | TLM: Tenant CRD and controller | Go | n/a |
+| Postgres | Data stores (this doc) | n/a | optOut, no dependencies |
+| Redis | Data stores (this doc) | n/a | optOut, no dependencies |
+| Auth service | Nexus: auth service | Go | optOut, depends on postgres, can't be disabled |
+| Workspace service | Nexus: workspace service | Python | optOut, depends on auth and postgres |
+| Messaging service | Nexus: messaging service | Go | optOut, depends on auth, workspace, postgres and redis |
+| Realtime gateway | Nexus: realtime gateway | Rust | optOut, depends on auth, messaging and redis |
+| Notification service | Nexus: notification service | Python | optOut, depends on auth |
+| Video service | Nexus: video service | Rust | optIn as videoCalls, depends on auth and redis |
+
+The six services make up Nexus, the reference chat app that TLM deploys. Adopters can replace Nexus with their own services.
+
+## Plans
+
+- **free**: 1 replica per service, no HPA, no HA. The crossTenantCommunication flag isn't allowed.
+- **subscription**: multiple replicas, a HorizontalPodAutoscaler per service, PodDisruptionBudgets, and pod anti-affinity for HA.
+
+## Feature flags
+
+Features are entries in the Tenant's `spec.features` map, keyed by name. A feature is either a platform feature or the name of a ServiceBlueprint. The two built-in features are:
+
+- **crossTenantCommunication**: a platform feature that lets users in one tenant message users in another. It's subscription only, so the webhook rejects it on free. The workspace and messaging blueprints map it into their Helm values.
+- **videoCalls**: the opt-in `videoCalls` blueprint, which deploys the video service. It takes the parameter `maxParticipants`, which defaults to 50. A higher cap is set by raising the parameter on the Tenant.
+
+Adopters add features by registering new blueprints. See Extensibility: ServiceBlueprint.
+
+## Tech stack
+
+- Go, Kubebuilder (controller-runtime), API group `tlm.quantaspace.com`, version `v1alpha1`, kind `Tenant`, cluster-scoped.
+- Microservices: small HTTP services in any language (Go, Python or Rust), each with `/healthz` and `/readyz`, each built into its own container image from the nexus repo. TLM depends only on the images, never on the language.
+- Ingress: ingress-nginx locally, with wildcard DNS such as `*.127.0.0.1.nip.io` for the demo.
+- Email: send through a local Mailpit/MailHog container for the demo.
+- Tests: envtest for controller tests, plus an e2e script on kind.
+
+## Repo layout
+
+The project is split into two repositories. `tlm-platform` is the platform and knows nothing about any specific app. `nexus` is the reference chat app, and it doubles as the worked example of plugging an app into TLM.
+
+```
+tlm-platform/
+├── README.md
+├── Makefile
+├── api/v1alpha1/               # Tenant, ExtendedNamespace, ServiceBlueprint types
+├── operators/
+│   ├── tenant/                 # Go, Kubebuilder
+│   └── extended-namespace/     # Go, Kubebuilder
+├── config/                     # CRDs, RBAC, webhooks (kustomize)
+├── deploy/
+│   ├── kind/                   # local cluster config
+│   ├── platform/
+│   │   ├── pki/                # cert-manager, root CA, platform-ca ClusterIssuer
+│   │   ├── observability/      # kube-prometheus-stack, OTel Collector, Tempo
+│   │   └── mail/               # Mailpit for demo invites
+│   └── samples/                # example Tenant CRs (free, subscription)
+├── docs/
+│   ├── architecture.md
+│   ├── proposals/
+│   ├── adr/
+│   └── bring-your-own-app.md   # how to register services through ServiceBlueprints
+└── hack/                       # platform-up, platform-check, demo scripts
+
+nexus/
+├── README.md
+├── Makefile
+├── services/                   # one folder per service; any language (Go, Python, Rust)
+│   ├── auth/
+│   ├── workspace/
+│   ├── messaging/
+│   ├── realtime-gateway/
+│   ├── notification/
+│   └── video/
+├── charts/                     # one Helm chart per service, plus redis
+├── operators/                  # one Operator SDK Helm operator per service kind, plus redis
+├── blueprints/                 # default ServiceBlueprint objects
+└── docs/                       # one design doc per service
+```
+
+The ServiceBlueprint CRD is defined in `tlm-platform`, and the blueprint objects that use it live in `nexus`. The `tlm-platform` quick start installs the platform, then installs `nexus` as the example app.
+
+## Milestones
+
+1. Scaffold the repo, plus the Tenant, ExtendedNamespace and ServiceBlueprint APIs.
+2. Install the shared PKI: cert-manager, the root CA and the `platform-ca` ClusterIssuer.
+3. Build the extended namespace operator: the namespace, service accounts, network policies, the PKI connection and certificates.
+4. Write the six stub services, their Dockerfiles and their Helm charts.
+5. Build one Helm operator per service kind, plus the default ServiceBlueprints.
+6. Build the tenant reconciler: the ExtendedNamespace, blueprint resolution, ordering by dependsOn, the child CRs, ingress and the status roll-up.
+7. Add the validating and defaulting webhooks.
+8. Add the admin bootstrap and the welcome email.
+9. Add finalizer cleanup.
+10. Write envtest tests and a kind e2e demo that registers a seventh service through a blueprint. Then the README, a demo GIF and the sandeepu.dev project write-up.
