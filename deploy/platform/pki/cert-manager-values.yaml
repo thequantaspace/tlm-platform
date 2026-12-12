@@ -1,0 +1,15 @@
+crds:
+  enabled: true
+  keep: true            # uninstalling the release must not delete every Certificate in the cluster
+clusterResourceNamespace: platform-pki
+resources:
+  requests: {cpu: 10m, memory: 64Mi}
+  limits: {memory: 256Mi}
+webhook:
+  resources:
+    requests: {cpu: 10m, memory: 32Mi}
+    limits: {memory: 128Mi}
+cainjector:
+  resources:
+    requests: {cpu: 10m, memory: 64Mi}
+    limits: {memory: 256Mi}

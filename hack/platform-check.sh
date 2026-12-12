@@ -26,7 +26,10 @@ CRD_NAMES=(
   serviceblueprints.tlm.quantaspace.com
 )
 GATEWAY_NAMESPACE="envoy-gateway-system"
+PKI_NAMESPACE="platform-pki"
+OBSERVABILITY_NAMESPACE="platform-observability"
 CHECK_URL="http://check.127.0.0.1.nip.io/"
+CHECK_HTTPS_URL="https://check.127.0.0.1.nip.io/"
 FAILED=0
 
 k() { kubectl --context "${CONTEXT}" --request-timeout=20s "$@"; }
@@ -75,7 +78,7 @@ check_crd_established() {
   [[ "${out}" == "True" ]] || { echo "Established=${out:-unknown}"; return 1; }
 }
 
-check_gateway_condition() {
+check_condition() {
   local kind="$1" type="$2" ns="${3:-}" out
   local args=(get "${kind}")
   [[ -z "${ns}" ]] || args=(-n "${ns}" "${args[@]}")
@@ -92,14 +95,70 @@ check_gateway_http_404() {
   [[ "${code}" == "404" ]] || { echo "GET ${CHECK_URL} returned ${code}, want 404"; return 1; }
 }
 
+# Trusts only our root CA, so success means the served certificate chains to it and names the host.
+# Reads the public ca.crt key only, never tls.key.
+check_gateway_https_404() {
+  local ca code status=0
+  ca="$(mktemp)"
+  code="$(fetch_https_status "${ca}")" || status=1
+  rm -f "${ca}"
+  [[ "${status}" -eq 0 ]] || { echo "${code}"; return 1; }
+  [[ "${code}" == "404" ]] || { echo "GET ${CHECK_HTTPS_URL} returned ${code}, want 404"; return 1; }
+}
+
+fetch_https_status() {
+  local ca="$1"
+  k -n "${PKI_NAMESPACE}" get secret platform-root-ca -o 'jsonpath={.data.ca\.crt}' >"${ca}.b64" 2>&1 ||
+    { cat "${ca}.b64"; rm -f "${ca}.b64"; return 1; }
+  base64 -d <"${ca}.b64" >"${ca}"
+  rm -f "${ca}.b64"
+  [[ -s "${ca}" ]] || { echo "ca.crt is empty"; return 1; }
+  curl -sS -o /dev/null -w '%{http_code}' --max-time 10 --cacert "${ca}" \
+    --resolve check.127.0.0.1.nip.io:443:127.0.0.1 "${CHECK_HTTPS_URL}" 2>&1
+}
+
+check_statefulset_ready() {
+  local ns="$1" name="$2" out ready replicas
+  out="$(jsonpath -n "${ns}" get "statefulset/${name}" -o 'jsonpath={.status.readyReplicas} {.spec.replicas}')" || { echo "${out}"; return 1; }
+  read -r ready replicas <<<"${out}"
+  # An unset readyReplicas leaves one word, which read assigns to ready.
+  [[ "${out}" == *" "* && "${ready:-0}" -gt 0 && "${ready}" == "${replicas}" ]] ||
+    { echo "statefulset/${name} ready ${ready:-0}/${replicas:-0}"; return 1; }
+}
+
+# One query through the API server's service proxy, no retry: platform-up waits for the target.
+check_prometheus_target_up() {
+  local q body
+  q='up%7Bnamespace%3D%22platform-observability%22%2Cservice%3D%22otel-collector%22%7D%20%3D%3D%201'
+  body="$(jsonpath get --raw "/api/v1/namespaces/${OBSERVABILITY_NAMESPACE}/services/kps-prometheus:9090/proxy/api/v1/query?query=${q}")" || { echo "${body}"; return 1; }
+  grep -q '"status":"success"' <<<"${body}" && ! grep -q '"result":\[\]' <<<"${body}" ||
+    { echo "no up result for otel-collector"; return 1; }
+}
+
 main() {
   run_check "node Ready" check_nodes_ready
   run_check "calico-node ready" check_daemonset_ready kube-system calico-node
   run_check "calico-kube-controllers available" check_deployment_available kube-system calico-kube-controllers
   run_check "envoy-gateway available" check_deployment_available "${GATEWAY_NAMESPACE}" envoy-gateway
-  run_check "GatewayClass tlm accepted" check_gateway_condition gatewayclass/tlm Accepted
-  run_check "Gateway tlm-gateway programmed" check_gateway_condition gateway/tlm-gateway Programmed "${GATEWAY_NAMESPACE}"
+  run_check "GatewayClass tlm accepted" check_condition gatewayclass/tlm Accepted
+  run_check "Gateway tlm-gateway programmed" check_condition gateway/tlm-gateway Programmed "${GATEWAY_NAMESPACE}"
+  local cm
+  for cm in cert-manager cert-manager-webhook cert-manager-cainjector; do
+    run_check "${cm} available" check_deployment_available "${PKI_NAMESPACE}" "${cm}"
+  done
+  run_check "Certificate platform-root-ca ready" check_condition certificate/platform-root-ca Ready "${PKI_NAMESPACE}"
+  run_check "ClusterIssuer platform-ca ready" check_condition clusterissuer/platform-ca Ready
+  run_check "Certificate tlm-gateway-wildcard ready" check_condition certificate/tlm-gateway-wildcard Ready "${GATEWAY_NAMESPACE}"
   run_check "HTTP ${CHECK_URL} returns 404" check_gateway_http_404
+  run_check "HTTPS ${CHECK_HTTPS_URL} returns 404" check_gateway_https_404
+  local obs
+  for obs in kps-operator kps-grafana kps-kube-state-metrics; do
+    run_check "${obs} available" check_deployment_available "${OBSERVABILITY_NAMESPACE}" "${obs}"
+  done
+  run_check "Prometheus kps-prometheus available" check_condition prometheus/kps-prometheus Available "${OBSERVABILITY_NAMESPACE}"
+  run_check "Tempo ready" check_statefulset_ready "${OBSERVABILITY_NAMESPACE}" tempo
+  run_check "otel-collector available" check_deployment_available "${OBSERVABILITY_NAMESPACE}" otel-collector
+  run_check "Prometheus target otel-collector up" check_prometheus_target_up
   local crd
   for crd in "${CRD_NAMES[@]}"; do
     run_check "CRD ${crd} established" check_crd_established "${crd}"

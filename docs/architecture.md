@@ -163,15 +163,15 @@ The stack lives under `deploy/platform/observability`.
 
 The platform is installed once per cluster, in this order, before the first Tenant is created:
 
-1. **Cluster**: a kind cluster with a CNI that enforces NetworkPolicy (Calico), plus Envoy Gateway, one shared `GatewayClass` and one shared `Gateway` that every tenant's HTTPRoute attaches to. The Gateway listens on HTTP until milestone 2 adds an HTTPS listener with a wildcard certificate from `platform-ca`.
+1. **Cluster**: a kind cluster with a CNI that enforces NetworkPolicy (Calico), plus Envoy Gateway, one shared `GatewayClass` and one shared `Gateway` that every tenant's HTTPRoute attaches to. The Gateway listens on HTTP (80) and HTTPS (443), and the HTTPS listener serves a wildcard certificate from `platform-ca`.
 2. **Shared PKI**: cert-manager, the root CA and the `platform-ca` ClusterIssuer.
-3. **Observability**: kube-prometheus-stack, the OpenTelemetry Collector and Tempo, plus Mailpit as the SMTP server for invite emails in the demo.
+3. **Observability**: kube-prometheus-stack, the OpenTelemetry Collector and Tempo. Mailpit, the SMTP server for invite emails in the demo, arrives with the invite emails in milestone 8, right after this step.
 4. **CRDs**: Tenant, ExtendedNamespace, ServiceBlueprint and the service kinds.
 5. **Operators**: the CloudNativePG operator, the extended namespace operator, the Helm operators, then the tenant operator with its webhooks.
 6. **Catalog**: the default ServiceBlueprints.
 7. **Readiness check**: `hack/platform-check.sh` confirms that every step is healthy. The cluster is ready for tenants only when it passes.
 
-`make platform-up` runs all seven steps.
+`make platform-up` runs all seven steps. We apply the shared Gateway after the shared PKI, because its HTTPS listener needs a certificate from `platform-ca`.
 
 ## Data stores
 

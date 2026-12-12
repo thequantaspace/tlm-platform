@@ -2,6 +2,9 @@
 # The EnvoyProxy and Gateway live in envoy-gateway-system, which is also where Envoy Gateway
 # runs the proxy pods, so NetworkPolicies allow them.
 #
+# The Gateway serves HTTP on 80 and HTTPS on 443. The HTTPS listener terminates TLS with a
+# wildcard certificate from the platform-ca ClusterIssuer, so the shared PKI must exist first.
+#
 # kind has no LoadBalancer, so the proxy Service is a NodePort with fixed ports, and
 # deploy/kind/cluster.yaml maps host 80 and 443 to those node ports.
 apiVersion: gateway.envoyproxy.io/v1alpha1
@@ -24,7 +27,10 @@ spec:
                   port: 80
                   nodePort: 30080
                   protocol: TCP
-                # Milestone 2 adds the HTTPS listener and its entry here (nodePort 30443, already mapped).
+                - name: https-443
+                  port: 443
+                  nodePort: 30443
+                  protocol: TCP
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: GatewayClass
@@ -51,6 +57,20 @@ spec:
       port: 80
       allowedRoutes:
         # Only namespaces labelled by the tenant operator may attach routes.
+        namespaces:
+          from: Selector
+          selector:
+            matchExpressions:
+              - { key: tlm.quantaspace.com/tenant, operator: Exists }
+    - name: https
+      protocol: HTTPS
+      port: 443
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: tlm-gateway-wildcard-tls   # same namespace, so no ReferenceGrant
+      allowedRoutes:
         namespaces:
           from: Selector
           selector:
