@@ -1,0 +1,12 @@
+apiVersion: tlm.quantaspace.com/v1alpha1
+kind: Tenant
+metadata:
+  name: acme
+spec:
+  displayName: Acme
+  subdomain: acme
+  # plan defaults to free
+  admin:
+    firstName: Ada
+    lastName: Lovelace
+    email: admin@acme.example.com

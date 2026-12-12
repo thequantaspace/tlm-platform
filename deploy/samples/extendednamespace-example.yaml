@@ -1,0 +1,8 @@
+apiVersion: tlm.quantaspace.com/v1alpha1
+kind: ExtendedNamespace
+metadata:
+  name: example
+spec:
+  tenantName: example
+  plan: subscription
+  services: [echo]

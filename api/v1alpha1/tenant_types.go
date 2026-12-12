@@ -1,0 +1,189 @@
+package v1alpha1
+
+import (
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+)
+
+// Condition types reported on Tenant status.
+const (
+	TenantConditionNamespaceReady   = "NamespaceReady"
+	TenantConditionAuthReady        = "AuthReady"
+	TenantConditionServicesReady    = "ServicesReady"
+	TenantConditionIngressReady     = "IngressReady"
+	TenantConditionAdminProvisioned = "AdminProvisioned"
+)
+
+// TenantPhase summarises where a tenant is in its lifecycle.
+// +kubebuilder:validation:Enum=Pending;Provisioning;Ready;Degraded;Deleting
+type TenantPhase string
+
+const (
+	TenantPhasePending      TenantPhase = "Pending"
+	TenantPhaseProvisioning TenantPhase = "Provisioning"
+	TenantPhaseReady        TenantPhase = "Ready"
+	TenantPhaseDegraded     TenantPhase = "Degraded"
+	TenantPhaseDeleting     TenantPhase = "Deleting"
+)
+
+// TenantSpec defines the desired state of a Tenant.
+type TenantSpec struct {
+	// DisplayName is the human-readable name of the tenant.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	DisplayName string `json:"displayName"`
+
+	// Subdomain is a DNS label; the tenant is served at <subdomain>.<rootDomain>.
+	// Immutability and uniqueness are enforced by the validating webhook.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Subdomain string `json:"subdomain"`
+
+	// Plan is the tenant's commercial plan. It defaults to free.
+	// +optional
+	// +kubebuilder:default=free
+	Plan Plan `json:"plan,omitempty"`
+
+	// Features is keyed by platform feature or ServiceBlueprint name. Keys are checked
+	// against registered blueprints by the validating webhook, not by the schema.
+	// +optional
+	Features map[string]FeatureSpec `json:"features,omitempty"`
+
+	// Admin is the first administrator of the tenant.
+	// +required
+	Admin TenantAdmin `json:"admin"`
+}
+
+// FeatureSpec configures one feature of a tenant.
+type FeatureSpec struct {
+	// Enabled overrides the blueprint's defaultEnablement when set.
+	// +optional
+	Enabled *bool `json:"enabled,omitempty"`
+
+	// Parameters is a free-form object passed to the child CR through valueMapping.
+	// +optional
+	// +kubebuilder:validation:Type=object
+	// +kubebuilder:pruning:PreserveUnknownFields
+	Parameters *apiextensionsv1.JSON `json:"parameters,omitempty"`
+}
+
+// TenantAdmin identifies the tenant's first administrator.
+type TenantAdmin struct {
+	// FirstName is the administrator's given name.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	FirstName string `json:"firstName"`
+
+	// LastName is the administrator's family name.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	LastName string `json:"lastName"`
+
+	// Email gets a coarse shape check here; full validation is the webhook's job.
+	// +required
+	// +kubebuilder:validation:MaxLength=254
+	// +kubebuilder:validation:Pattern=`^[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+$`
+	Email string `json:"email"`
+}
+
+// TenantStatus defines the observed state of a Tenant.
+type TenantStatus struct {
+	// Phase summarises where the tenant is in its lifecycle.
+	// +optional
+	Phase TenantPhase `json:"phase,omitempty"`
+
+	// URL is the address the tenant is served at.
+	// +optional
+	URL string `json:"url,omitempty"`
+
+	// Services reports the replica readiness of each service deployed for the tenant.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	Services []ServiceStatus `json:"services,omitempty"`
+
+	// AdminProvisioned is true once the first administrator exists.
+	// +optional
+	AdminProvisioned bool `json:"adminProvisioned,omitempty"`
+
+	// InvitationSent is true once the administrator invitation has been sent.
+	// +optional
+	InvitationSent bool `json:"invitationSent,omitempty"`
+
+	// AdminActivated is true once the administrator has accepted the invitation.
+	// +optional
+	AdminActivated bool `json:"adminActivated,omitempty"`
+
+	// ObservedGeneration is the metadata.generation the status was last computed for.
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// Conditions report the detailed state of the tenant.
+	// +optional
+	// +listType=map
+	// +listMapKey=type
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// ServiceStatus reports the replica readiness of one service.
+type ServiceStatus struct {
+	// Name is the ServiceBlueprint name.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+
+	// ReadyReplicas is the number of replicas that are ready.
+	// +required
+	// +kubebuilder:validation:Minimum=0
+	ReadyReplicas int32 `json:"readyReplicas"`
+
+	// DesiredReplicas is the number of replicas the service should have.
+	// +required
+	// +kubebuilder:validation:Minimum=0
+	DesiredReplicas int32 `json:"desiredReplicas"`
+}
+
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:resource:scope=Cluster
+// +kubebuilder:printcolumn:name="Subdomain",type=string,JSONPath=`.spec.subdomain`
+// +kubebuilder:printcolumn:name="Plan",type=string,JSONPath=`.spec.plan`
+// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
+// +kubebuilder:printcolumn:name="URL",type=string,JSONPath=`.status.url`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+
+// Tenant is the Schema for the tenants API.
+type Tenant struct {
+	metav1.TypeMeta `json:",inline"`
+
+	// metadata is a standard object metadata.
+	// +optional
+	metav1.ObjectMeta `json:"metadata,omitzero"`
+
+	// spec defines the desired state of Tenant.
+	// +required
+	Spec TenantSpec `json:"spec"`
+
+	// status defines the observed state of Tenant.
+	// +optional
+	Status TenantStatus `json:"status,omitzero"`
+}
+
+// +kubebuilder:object:root=true
+
+// TenantList contains a list of Tenant.
+type TenantList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitzero"`
+	Items           []Tenant `json:"items"`
+}
+
+func init() {
+	SchemeBuilder.Register(func(s *runtime.Scheme) error {
+		s.AddKnownTypes(SchemeGroupVersion, &Tenant{}, &TenantList{})
+		return nil
+	})
+}

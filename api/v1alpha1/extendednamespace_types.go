@@ -1,0 +1,84 @@
+package v1alpha1
+
+import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+)
+
+// ExtendedNamespaceConditionReady is the condition type that reports readiness.
+const ExtendedNamespaceConditionReady = "Ready"
+
+// ExtendedNamespaceSpec defines the desired state of an ExtendedNamespace.
+type ExtendedNamespaceSpec struct {
+	// TenantName is the owning Tenant; the namespace is tenant-<tenantName>, so it is a
+	// DNS label of at most 56 characters (63 minus the "tenant-" prefix).
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=56
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	TenantName string `json:"tenantName"`
+
+	// Plan is the plan of the owning tenant.
+	// +required
+	Plan Plan `json:"plan"`
+
+	// Services are the names of the ServiceBlueprints that apply to the tenant.
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:items:MinLength=1
+	Services []string `json:"services,omitempty"`
+}
+
+// ExtendedNamespaceStatus defines the observed state of an ExtendedNamespace.
+type ExtendedNamespaceStatus struct {
+	// ObservedGeneration is the metadata.generation the status was last computed for.
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// Conditions report the detailed state of the namespace.
+	// +optional
+	// +listType=map
+	// +listMapKey=type
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:resource:scope=Cluster
+// +kubebuilder:printcolumn:name="Tenant",type=string,JSONPath=`.spec.tenantName`
+// +kubebuilder:printcolumn:name="Plan",type=string,JSONPath=`.spec.plan`
+// +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+
+// ExtendedNamespace is the Schema for the extendednamespaces API.
+type ExtendedNamespace struct {
+	metav1.TypeMeta `json:",inline"`
+
+	// metadata is a standard object metadata.
+	// +optional
+	metav1.ObjectMeta `json:"metadata,omitzero"`
+
+	// spec defines the desired state of ExtendedNamespace.
+	// +required
+	Spec ExtendedNamespaceSpec `json:"spec"`
+
+	// status defines the observed state of ExtendedNamespace.
+	// +optional
+	Status ExtendedNamespaceStatus `json:"status,omitzero"`
+}
+
+// +kubebuilder:object:root=true
+
+// ExtendedNamespaceList contains a list of ExtendedNamespace.
+type ExtendedNamespaceList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitzero"`
+	Items           []ExtendedNamespace `json:"items"`
+}
+
+func init() {
+	SchemeBuilder.Register(func(s *runtime.Scheme) error {
+		s.AddKnownTypes(SchemeGroupVersion, &ExtendedNamespace{}, &ExtendedNamespaceList{})
+		return nil
+	})
+}

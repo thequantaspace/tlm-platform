@@ -1,0 +1,27 @@
+apiVersion: tlm.quantaspace.com/v1alpha1
+kind: ServiceBlueprint
+metadata:
+  name: echo
+spec:
+  target:
+    apiVersion: apps.example.com/v1alpha1
+    kind: EchoService
+  dependsOn: []
+  eligibility:
+    plans: [free, subscription]
+  defaultEnablement: optIn
+  parameters:
+    maxConnections:
+      type: integer
+      default: 100
+      minimum: 1
+      maximum: 1000
+  valueMapping:
+    tenantName: tenant.name
+    replicaCount: plan.replicas
+  readiness:
+    condition: Ready
+  ingress:
+    - path: /echo
+      pathType: Prefix
+      servicePort: 8080
