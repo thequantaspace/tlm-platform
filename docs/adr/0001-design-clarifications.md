@@ -39,6 +39,8 @@ Before writing any code, we reviewed `docs/architecture.md`, `docs/proposals/ten
 
 9. **We install observability as part of platform readiness.** We install kube-prometheus-stack, the OpenTelemetry Collector, Tempo and Grafana alongside the shared PKI in milestone 2. Each service brings its own ServiceMonitor and dashboard in the Nexus phase. Alerting is out of scope.
 
+10. **We cap Tenant names at 56 characters.** The tenant namespace is `tenant-<name>`, and a namespace name is a DNS label of at most 63 characters. The `tenant-` prefix takes 7 of them, which leaves 56 for the Tenant name. The validating webhook in milestone 7 rejects longer names. The ExtendedNamespace schema already caps `spec.tenantName` at 56.
+
 ## Consequences
 
 - The ServiceBlueprint CRD gains `spec.ingress`, plus `spec.parameters`, the parameter schema the video blueprint already uses.

@@ -25,4 +25,3 @@ Design gaps found before milestone 1 are settled in docs/adr/0001-design-clarifi
 2. How AuthReady is derived without TLM naming a Nexus service (needed before milestone 6).
 3. The valueMapping syntax for feature parameters and literal values (needed before milestone 6).
 4. Upstream ingress-nginx is archived (controller-v1.15.1 is its last release); whether we keep it or move to another controller (needed before milestone 6).
-5. Where the 56-character limit on Tenant names (tenant- prefix plus a DNS label) is enforced; we propose the milestone 7 webhook.
