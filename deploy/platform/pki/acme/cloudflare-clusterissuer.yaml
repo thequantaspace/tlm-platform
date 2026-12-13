@@ -1,0 +1,28 @@
+# Optional public issuer for a real root domain (ADR 0001 decisions 23 and 37).
+#
+# This is a template. hack/platform-up.sh applies it only when both TLM_ACME_EMAIL and
+# TLM_CLOUDFLARE_TOKEN_SECRET are set, and it replaces the three ${...} placeholders first:
+#   TLM_ACME_SERVER               ACME directory URL (default: Let's Encrypt production)
+#   TLM_ACME_EMAIL                the ACME account contact
+#   TLM_CLOUDFLARE_TOKEN_SECRET   the name of a Secret in platform-pki that holds a Cloudflare
+#                                 token with Zone DNS edit rights, under the key named below. The
+#                                 cluster operator creates it out of band; we only reference it.
+# The file holds no token, domain or address. cert-manager creates the ACME account key Secret
+# tlm-acme-account-key itself. DNS-01 is the only challenge that issues a wildcard and works for a
+# cluster the ACME server can't reach.
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: tlm-acme-cloudflare
+spec:
+  acme:
+    server: ${TLM_ACME_SERVER}
+    email: ${TLM_ACME_EMAIL}
+    privateKeySecretRef:
+      name: tlm-acme-account-key
+    solvers:
+      - dns01:
+          cloudflare:
+            apiTokenSecretRef:
+              name: ${TLM_CLOUDFLARE_TOKEN_SECRET}
+              key: api-token

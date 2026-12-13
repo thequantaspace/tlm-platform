@@ -1,0 +1,4 @@
+{"items": [
+  {"kind": "Deployment", "metadata": {"name": "auth"}, "spec": {"replicas": 2}, "status": {"readyReplicas": 2}},
+  {"kind": "Deployment", "metadata": {"name": "messaging"}, "spec": {"replicas": 2}, "status": {"readyReplicas": 1}},
+  {"kind": "StatefulSet", "metadata": {"name": "redis"}, "spec": {"replicas": 3}, "status": {}}]}

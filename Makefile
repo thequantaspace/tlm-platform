@@ -39,6 +39,7 @@ help: ## Display this help.
 manifests: controller-gen ## Generate CustomResourceDefinition objects.
 	"$(CONTROLLER_GEN)" crd paths="./api/..." output:crd:artifacts:config=config/crd/bases
 	"$(CONTROLLER_GEN)" rbac:roleName=tlm-extended-namespace-operator paths="./operators/extended-namespace/..." output:rbac:artifacts:config=config/extended-namespace/rbac
+	"$(CONTROLLER_GEN)" rbac:roleName=tlm-tenant-operator paths="./operators/tenant/..." output:rbac:artifacts:config=config/tenant/rbac
 
 .PHONY: generate
 generate: controller-gen ## Generate code containing DeepCopy, DeepCopyInto, and DeepCopyObject method implementations.
@@ -52,9 +53,12 @@ fmt: ## Run go fmt against code.
 vet: ## Run go vet against code.
 	go vet ./...
 
+# NEXUS_DIR, when set, makes the tenant operator's contract test compare its fixtures with a nexus checkout.
+NEXUS_DIR ?=
+
 .PHONY: test
-test: manifests generate fmt vet setup-envtest ## Run tests.
-	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test ./... -coverprofile cover.out
+test: manifests generate fmt vet setup-envtest ## Run tests. Set NEXUS_DIR=../nexus to check the contract fixtures for drift.
+	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" NEXUS_DIR="$(NEXUS_DIR)" go test ./... -coverprofile cover.out
 
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter
@@ -190,6 +194,10 @@ platform-up: manifests ## Create the kind cluster and install the platform.
 .PHONY: platform-check
 platform-check: ## Check platform readiness.
 	hack/platform-check.sh
+
+.PHONY: tenant-e2e
+tenant-e2e: ## Run the milestone 6 tenant e2e on kind (E2E_GROUPS="traffic mtls", E2E_QUIET_SECONDS=300).
+	hack/tenant-e2e.sh $(E2E_GROUPS)
 
 .PHONY: platform-down
 platform-down: ## Delete the kind cluster.

@@ -15,6 +15,21 @@
 
 # Installs the TLM platform on a local kind cluster. Safe to rerun.
 # Each step is one function; later milestones add a function and one line in main().
+#
+# Usage: hack/platform-up.sh [--render-only]
+#   --render-only   print the Gateway TLS manifests this environment would apply, then exit.
+#                   It needs no cluster, so we can diff the default against an opt-in setup.
+#
+# Root domain and public certificate (ADR 0001 decisions 23 and 37). All unset by default:
+#   TLM_ROOT_DOMAIN               tenant hosts are <subdomain>.<root>; default 127.0.0.1.nip.io.
+#                                 The Gateway listeners, the wildcard Certificate and the tenant
+#                                 operator follow it.
+#   TLM_ACME_EMAIL                with TLM_CLOUDFLARE_TOKEN_SECRET, enables the Cloudflare DNS-01
+#   TLM_CLOUDFLARE_TOKEN_SECRET   ClusterIssuer tlm-acme-cloudflare and issues the wildcard from it.
+#                                 The second names a Secret in platform-pki that we never read.
+#                                 Setting only one of the two is an error.
+#   TLM_ACME_SERVER               ACME directory; default Let's Encrypt production.
+# Without the two ACME variables, platform-ca issues the wildcard, as it always has.
 set -euo pipefail
 
 CLUSTER_NAME="${CLUSTER_NAME:-tlm}"
@@ -37,10 +52,18 @@ CNPG_URL="https://github.com/cloudnative-pg/cloudnative-pg/releases/download/v${
 CNPG_NAMESPACE="cnpg-system"
 PROMETHEUS_TARGET_QUERY='up{namespace="platform-observability",service="otel-collector"} == 1'
 WAIT_TIMEOUT="${WAIT_TIMEOUT:-300s}"
+DEFAULT_ROOT_DOMAIN="127.0.0.1.nip.io"
+TLM_ROOT_DOMAIN="${TLM_ROOT_DOMAIN:-${DEFAULT_ROOT_DOMAIN}}"
+TLM_ACME_EMAIL="${TLM_ACME_EMAIL:-}"
+TLM_CLOUDFLARE_TOKEN_SECRET="${TLM_CLOUDFLARE_TOKEN_SECRET:-}"
+TLM_ACME_SERVER="${TLM_ACME_SERVER:-https://acme-v02.api.letsencrypt.org/directory}"
+ACME_ISSUER="tlm-acme-cloudflare"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONTEXT="kind-${CLUSTER_NAME}"
 CALICO_URL="https://raw.githubusercontent.com/projectcalico/calico/${CALICO_VERSION}/manifests/calico.yaml"
+GATEWAY_DIR="${ROOT}/deploy/platform/gateway"
+ACME_TEMPLATE="${ROOT}/deploy/platform/pki/acme/cloudflare-clusterissuer.yaml"
 CRD_NAMES=(
   tenants.tlm.quantaspace.com
   extendednamespaces.tlm.quantaspace.com
@@ -103,6 +126,83 @@ install_envoy_gateway() {
     --timeout="${WAIT_TIMEOUT}"
 }
 
+# --- Root domain and the optional Cloudflare issuer -------------------------------------------
+
+acme_enabled() { [[ -n "${TLM_ACME_EMAIL}" && -n "${TLM_CLOUDFLARE_TOKEN_SECRET}" ]]; }
+
+# Fails before we touch anything. The values end up in sed replacements, so the patterns also
+# keep out the characters sed would treat specially there (|, & and backslash).
+validate_tls_env() {
+  local label='[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?'
+  local dns_name="^(${label}\.)+${label}\$" secret_name="^${label}(\.${label})*\$"
+  local email='^[^][:space:]@|&\\[]+@[^][:space:]@|&\\[]+$' https_url='^https://[^][:space:]|&\\[]+$'
+  [[ "${TLM_ROOT_DOMAIN}" =~ ${dns_name} && ${#TLM_ROOT_DOMAIN} -le 253 ]] ||
+    die "TLM_ROOT_DOMAIN '${TLM_ROOT_DOMAIN}' is not a lowercase DNS name"
+  if [[ -n "${TLM_ACME_EMAIL}" && -z "${TLM_CLOUDFLARE_TOKEN_SECRET}" ]] ||
+    [[ -z "${TLM_ACME_EMAIL}" && -n "${TLM_CLOUDFLARE_TOKEN_SECRET}" ]]; then
+    die "set both TLM_ACME_EMAIL and TLM_CLOUDFLARE_TOKEN_SECRET to enable the Cloudflare issuer, or neither"
+  fi
+  acme_enabled || return 0
+  [[ "${TLM_ACME_EMAIL}" =~ ${email} ]] || die "TLM_ACME_EMAIL is not an email address"
+  [[ "${TLM_CLOUDFLARE_TOKEN_SECRET}" =~ ${secret_name} && ${#TLM_CLOUDFLARE_TOKEN_SECRET} -le 253 ]] ||
+    die "TLM_CLOUDFLARE_TOKEN_SECRET must be a Secret name"
+  [[ "${TLM_ACME_SERVER}" =~ ${https_url} ]] || die "TLM_ACME_SERVER must be an https URL"
+}
+
+# Replaces the default root domain in a gateway manifest, after checking the literal is there,
+# the same way deploy-operator.sh matches the image line. The default renders the file unchanged.
+render_root_domain() {
+  local file="$1" pattern="\"\\*\\.${DEFAULT_ROOT_DOMAIN//./\\.}\""
+  grep -q "${pattern}" "${file}" || die "${file} has no \"*.${DEFAULT_ROOT_DOMAIN}\" to replace"
+  sed "s|${pattern}|\"*.${TLM_ROOT_DOMAIN}\"|" "${file}"
+}
+
+# The wildcard Certificate for the HTTPS listener: platform-ca by default, the ACME issuer when enabled.
+render_wildcard_certificate() {
+  local file="${GATEWAY_DIR}/wildcard-certificate.yaml"
+  if ! acme_enabled; then
+    render_root_domain "${file}"
+    return
+  fi
+  grep -q '^    name: platform-ca$' "${file}" || die "${file} has no issuerRef name platform-ca to replace"
+  render_root_domain "${file}" | sed "s|^    name: platform-ca$|    name: ${ACME_ISSUER}|"
+}
+
+render_acme_issuer() {
+  sed -e "s|\${TLM_ACME_SERVER}|${TLM_ACME_SERVER}|" \
+    -e "s|\${TLM_ACME_EMAIL}|${TLM_ACME_EMAIL}|" \
+    -e "s|\${TLM_CLOUDFLARE_TOKEN_SECRET}|${TLM_CLOUDFLARE_TOKEN_SECRET}|" "${ACME_TEMPLATE}"
+}
+
+# Everything install_gateway applies, as one multi-document stream.
+render_gateway_manifests() {
+  render_root_domain "${GATEWAY_DIR}/gateway.yaml"
+  printf -- '---\n'
+  cat "${GATEWAY_DIR}/client-certificate.yaml"
+  printf -- '---\n'
+  render_wildcard_certificate
+}
+
+render_only() {
+  validate_tls_env
+  if acme_enabled; then
+    render_acme_issuer
+    printf -- '---\n'
+  fi
+  render_gateway_manifests
+}
+
+# Applies the Cloudflare issuer when enabled. The token Secret is checked by name only; we
+# never read its data.
+install_acme_issuer() {
+  acme_enabled || return 0
+  log "installing ClusterIssuer ${ACME_ISSUER} (Cloudflare DNS-01, server ${TLM_ACME_SERVER})"
+  k -n "${PKI_NAMESPACE}" get secret "${TLM_CLOUDFLARE_TOKEN_SECRET}" -o name >/dev/null 2>&1 ||
+    die "Secret ${PKI_NAMESPACE}/${TLM_CLOUDFLARE_TOKEN_SECRET} not found; create it with the Cloudflare token under the key api-token first"
+  render_acme_issuer | k apply --server-side --force-conflicts -f -
+  k wait --for=condition=Ready "clusterissuer/${ACME_ISSUER}" --timeout="${WAIT_TIMEOUT}"
+}
+
 install_pki() {
   log "installing cert-manager ${CERT_MANAGER_VERSION} and the platform-ca issuer"
   helm --kube-context "${CONTEXT}" upgrade --install cert-manager "${CERT_MANAGER_CHART}" \
@@ -114,11 +214,16 @@ install_pki() {
   k -n "${PKI_NAMESPACE}" wait --for=condition=Ready certificate/platform-root-ca \
     --timeout="${WAIT_TIMEOUT}"
   k wait --for=condition=Ready clusterissuer/platform-ca --timeout="${WAIT_TIMEOUT}"
+  install_acme_issuer
 }
 
 install_gateway() {
-  log "installing GatewayClass, Gateway and the wildcard certificate"
-  k apply --server-side --force-conflicts -f "${ROOT}/deploy/platform/gateway/"
+  log "installing GatewayClass, Gateway, the wildcard certificate for *.${TLM_ROOT_DOMAIN} and the Envoy client certificate"
+  # The client certificate first, so the EnvoyProxy never names a Secret that doesn't exist yet.
+  k apply --server-side --force-conflicts -f "${GATEWAY_DIR}/client-certificate.yaml"
+  k -n "${ENVOY_GATEWAY_NAMESPACE}" wait --for=condition=Ready certificate/tlm-gateway-client \
+    --timeout="${WAIT_TIMEOUT}"
+  render_gateway_manifests | k apply --server-side --force-conflicts -f -
   k -n "${ENVOY_GATEWAY_NAMESPACE}" wait --for=condition=Ready certificate/tlm-gateway-wildcard \
     --timeout="${WAIT_TIMEOUT}"
   k wait --for=condition=Accepted gatewayclass/tlm --timeout="${WAIT_TIMEOUT}"
@@ -180,6 +285,8 @@ install_observability() {
   # helm --wait does not cover the Prometheus StatefulSet: the operator creates it after Helm returns.
   k -n "${OBSERVABILITY_NAMESPACE}" wait --for=condition=Available prometheus/kps-prometheus \
     --timeout="${WAIT_TIMEOUT}"
+  # The shared Envoy proxy's stats, with a tenant label taken from the route's cluster name (brief B7).
+  k apply --server-side --force-conflicts -f "${ROOT}/deploy/platform/observability/envoy-proxy-podmonitor.yaml"
   wait_for_collector_target
 }
 
@@ -208,20 +315,30 @@ install_operators() {
   install_cnpg
   log "installing the TLM operators"
   "${ROOT}/hack/deploy-operator.sh" extended-namespace
+  TLM_ROOT_DOMAIN="${TLM_ROOT_DOMAIN}" "${ROOT}/hack/deploy-operator.sh" tenant
 }
 
 main() {
+  if [[ "${1:-}" == "--render-only" ]]; then
+    render_only
+    return
+  fi
+  [[ $# -eq 0 ]] || die "usage: hack/platform-up.sh [--render-only]"
+  validate_tls_env
   preflight
   create_cluster
   install_calico
   install_envoy_gateway
   install_pki
-  install_gateway
+  # Observability before the gateway: the EnvoyProxy's tracing backendRef needs the Collector Service
+  # with ready endpoints, or Envoy Gateway leaves the Gateway Accepted=False (InvalidParameters).
   install_observability
+  install_gateway
   install_crds
   install_operators
   log "running platform-check"
-  CLUSTER_NAME="${CLUSTER_NAME}" "${ROOT}/hack/platform-check.sh"
+  CLUSTER_NAME="${CLUSTER_NAME}" TLM_ROOT_DOMAIN="${TLM_ROOT_DOMAIN}" TLM_ACME_EMAIL="${TLM_ACME_EMAIL}" \
+    TLM_CLOUDFLARE_TOKEN_SECRET="${TLM_CLOUDFLARE_TOKEN_SECRET}" "${ROOT}/hack/platform-check.sh"
 }
 
 main "$@"

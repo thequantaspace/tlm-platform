@@ -1,0 +1,29 @@
+# ADR 0001 decision 33, written by hand: the rules the default catalog must produce. Each blueprint
+# gets its own HTTPRoute, holding its rows in this order.
+# The blueprints come from ../blueprint/testdata/contract/blueprints (hack/sync-contract-fixtures.sh).
+cases:
+  - name: free
+    plan: free
+    enable: []
+    rules:
+      - {type: Exact, path: /channels, service: workspace, port: 8443}
+      - {type: Exact, path: /messages, service: messaging, port: 8443}
+      - {type: Exact, path: /members, service: workspace, port: 8443}
+      - {type: Exact, path: /login, service: auth, port: 8443}
+      - {type: Exact, path: /setup, service: auth, port: 8443}
+      - {type: Exact, path: /ws, service: realtime-gateway, port: 8443}
+      - {type: RegularExpression, path: '/channels/[^/]+/messages', service: messaging, port: 8443}
+      - {type: RegularExpression, path: '/channels/[^/]+/members', service: workspace, port: 8443}
+  - name: subscription with video
+    plan: subscription
+    enable: [video-calls]
+    rules:
+      - {type: Exact, path: /channels, service: workspace, port: 8443}
+      - {type: Exact, path: /messages, service: messaging, port: 8443}
+      - {type: Exact, path: /members, service: workspace, port: 8443}
+      - {type: Exact, path: /login, service: auth, port: 8443}
+      - {type: Exact, path: /setup, service: auth, port: 8443}
+      - {type: Exact, path: /ws, service: realtime-gateway, port: 8443}
+      - {type: RegularExpression, path: '/channels/[^/]+/messages', service: messaging, port: 8443}
+      - {type: RegularExpression, path: '/channels/[^/]+/members', service: workspace, port: 8443}
+      - {type: PathPrefix, path: /rooms, service: video-calls, port: 8443}

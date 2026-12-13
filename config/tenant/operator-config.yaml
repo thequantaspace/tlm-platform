@@ -1,0 +1,44 @@
+# Copyright 2026 The TLM Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
+# The tenant operator reads this file once at startup (ADR 0001 decision 6), so a change needs a rollout.
+# hack/deploy-operator.sh replaces the rootDomain line when TLM_ROOT_DOMAIN is set.
+# readinessKinds lists the kinds, besides Deployment and StatefulSet, whose Ready condition counts
+# when they appear in a release (decision 34). Each needs a read-only grant, see rbac/readiness-kinds.yaml.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tlm-tenant-operator
+  namespace: tlm-system
+  labels:
+    app.kubernetes.io/name: tlm-tenant-operator
+data:
+  config.yaml: |
+    rootDomain: "127.0.0.1.nip.io"
+    readinessKinds:
+      - {group: postgresql.cnpg.io, kind: Cluster}
+    plans:
+      free:
+        replicas: 1
+        autoscaling: {enabled: false}
+        pdb: {enabled: false}
+        postgresInstances: 1
+        redisReplicas: 1
+      subscription:
+        replicas: 2
+        autoscaling: {enabled: true, minReplicas: 2, maxReplicas: 10, targetCPUUtilizationPercentage: 70}
+        pdb: {enabled: true}
+        postgresInstances: 3
+        redisReplicas: 3

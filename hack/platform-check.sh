@@ -16,6 +16,8 @@
 # Read-only platform readiness check. Prints PASS or FAIL per check and exits 1 if any FAIL.
 # To add a check, write a check_* function that returns non-zero with a reason on stdout,
 # and add one run_check line in main().
+# Env: CLUSTER_NAME, and the platform-up TLS settings TLM_ROOT_DOMAIN, TLM_ACME_EMAIL and
+# TLM_CLOUDFLARE_TOKEN_SECRET, so the checks expect the same host and issuer platform-up used.
 set -uo pipefail
 
 CLUSTER_NAME="${CLUSTER_NAME:-tlm}"
@@ -28,8 +30,15 @@ CRD_NAMES=(
 GATEWAY_NAMESPACE="envoy-gateway-system"
 PKI_NAMESPACE="platform-pki"
 OBSERVABILITY_NAMESPACE="platform-observability"
-CHECK_URL="http://check.127.0.0.1.nip.io/"
-CHECK_HTTPS_URL="https://check.127.0.0.1.nip.io/"
+ROOT_DOMAIN="${TLM_ROOT_DOMAIN:-127.0.0.1.nip.io}"
+CHECK_HOST="check.${ROOT_DOMAIN}"
+CHECK_URL="http://${CHECK_HOST}/"
+CHECK_HTTPS_URL="https://${CHECK_HOST}/"
+WILDCARD_ISSUER="platform-ca"
+if [[ -n "${TLM_ACME_EMAIL:-}" && -n "${TLM_CLOUDFLARE_TOKEN_SECRET:-}" ]]; then
+  WILDCARD_ISSUER="tlm-acme-cloudflare"
+fi
+OPERATOR_NAMESPACE="tlm-system"
 FAILED=0
 
 k() { kubectl --context "${CONTEXT}" --request-timeout=20s "$@"; }
@@ -94,12 +103,13 @@ check_condition() {
 check_gateway_http_404() {
   local code
   code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 \
-    --resolve check.127.0.0.1.nip.io:80:127.0.0.1 "${CHECK_URL}" 2>&1)" || { echo "${code}"; return 1; }
+    --resolve "${CHECK_HOST}:80:127.0.0.1" "${CHECK_URL}" 2>&1)" || { echo "${code}"; return 1; }
   [[ "${code}" == "404" ]] || { echo "GET ${CHECK_URL} returned ${code}, want 404"; return 1; }
 }
 
 # Trusts only our root CA, so success means the served certificate chains to it and names the host.
-# Reads the public ca.crt key only, never tls.key.
+# Reads the public ca.crt key only, never tls.key. With the Cloudflare issuer, the wildcard is
+# public, so we trust the system CAs instead.
 check_gateway_https_404() {
   local ca code status=0
   ca="$(mktemp)"
@@ -111,13 +121,45 @@ check_gateway_https_404() {
 
 fetch_https_status() {
   local ca="$1"
+  if [[ "${WILDCARD_ISSUER}" != platform-ca ]]; then
+    curl -sS -o /dev/null -w '%{http_code}' --max-time 10 \
+      --resolve "${CHECK_HOST}:443:127.0.0.1" "${CHECK_HTTPS_URL}" 2>&1
+    return
+  fi
   k -n "${PKI_NAMESPACE}" get secret platform-root-ca -o 'jsonpath={.data.ca\.crt}' >"${ca}.b64" 2>&1 ||
     { cat "${ca}.b64"; rm -f "${ca}.b64"; return 1; }
   base64 -d <"${ca}.b64" >"${ca}"
   rm -f "${ca}.b64"
   [[ -s "${ca}" ]] || { echo "ca.crt is empty"; return 1; }
   curl -sS -o /dev/null -w '%{http_code}' --max-time 10 --cacert "${ca}" \
-    --resolve check.127.0.0.1.nip.io:443:127.0.0.1 "${CHECK_HTTPS_URL}" 2>&1
+    --resolve "${CHECK_HOST}:443:127.0.0.1" "${CHECK_HTTPS_URL}" 2>&1
+}
+
+# The wildcard names *.<root domain> and comes from the expected issuer (decisions 23 and 37).
+check_wildcard_certificate() {
+  local out names issuer
+  out="$(jsonpath -n "${GATEWAY_NAMESPACE}" get certificate/tlm-gateway-wildcard -o 'jsonpath={.spec.dnsNames[*]}|{.spec.issuerRef.name}')" || { echo "${out}"; return 1; }
+  IFS='|' read -r names issuer <<<"${out}"
+  [[ "${names}" == "*.${ROOT_DOMAIN}" ]] || { echo "dnsNames '${names}', want '*.${ROOT_DOMAIN}'"; return 1; }
+  [[ "${issuer}" == "${WILDCARD_ISSUER}" ]] || { echo "issuer ${issuer}, want ${WILDCARD_ISSUER}"; return 1; }
+}
+
+# The Envoy client certificate (decision 35) is for client auth and comes from platform-ca.
+check_gateway_client_certificate() {
+  local out usages issuer
+  out="$(jsonpath -n "${GATEWAY_NAMESPACE}" get certificate/tlm-gateway-client -o 'jsonpath={.spec.usages[*]}|{.spec.issuerRef.name}')" || { echo "${out}"; return 1; }
+  IFS='|' read -r usages issuer <<<"${out}"
+  [[ " ${usages} " == *" client auth "* ]] || { echo "usages '${usages}' lack client auth"; return 1; }
+  [[ "${issuer}" == platform-ca ]] || { echo "issuer ${issuer}, want platform-ca"; return 1; }
+}
+
+# The EnvoyProxy that GatewayClass tlm uses presents that certificate and requires TLS 1.3 upstream.
+check_envoyproxy_backend_tls() {
+  local out secret version
+  out="$(jsonpath -n "${GATEWAY_NAMESPACE}" get envoyproxy/tlm-proxy -o 'jsonpath={.spec.backendTLS.clientCertificateRef.name}|{.spec.backendTLS.minVersion}')" || { echo "${out}"; return 1; }
+  IFS='|' read -r secret version <<<"${out}"
+  [[ "${secret}" == tlm-gateway-client-tls ]] || { echo "clientCertificateRef '${secret}', want tlm-gateway-client-tls"; return 1; }
+  [[ "${version}" == "1.3" ]] || { echo "minVersion '${version}', want 1.3"; return 1; }
 }
 
 CNPG_NAMESPACE="cnpg-system"
@@ -172,6 +214,15 @@ check_prometheus_target_up() {
     { echo "no up result for otel-collector"; return 1; }
 }
 
+# The Envoy proxy PodMonitor target (DevOps, envoy-proxy-podmonitor.yaml). One query, no retry.
+check_prometheus_envoy_target_up() {
+  local q body
+  q='up%7Bjob%3D%22platform-observability%2Fenvoy-proxy%22%7D%20%3D%3D%201'
+  body="$(jsonpath get --raw "/api/v1/namespaces/${OBSERVABILITY_NAMESPACE}/services/kps-prometheus:9090/proxy/api/v1/query?query=${q}")" || { echo "${body}"; return 1; }
+  grep -q '"status":"success"' <<<"${body}" && ! grep -q '"result":\[\]' <<<"${body}" ||
+    { echo "no up result for job platform-observability/envoy-proxy"; return 1; }
+}
+
 main() {
   run_check "node Ready" check_nodes_ready
   run_check "calico-node ready" check_daemonset_ready kube-system calico-node
@@ -186,6 +237,10 @@ main() {
   run_check "Certificate platform-root-ca ready" check_condition certificate/platform-root-ca Ready "${PKI_NAMESPACE}"
   run_check "ClusterIssuer platform-ca ready" check_condition clusterissuer/platform-ca Ready
   run_check "Certificate tlm-gateway-wildcard ready" check_condition certificate/tlm-gateway-wildcard Ready "${GATEWAY_NAMESPACE}"
+  run_check "Certificate tlm-gateway-wildcard is *.${ROOT_DOMAIN} from ${WILDCARD_ISSUER}" check_wildcard_certificate
+  run_check "Certificate tlm-gateway-client ready" check_condition certificate/tlm-gateway-client Ready "${GATEWAY_NAMESPACE}"
+  run_check "Certificate tlm-gateway-client is client auth from platform-ca" check_gateway_client_certificate
+  run_check "EnvoyProxy tlm-proxy presents tlm-gateway-client-tls, TLS 1.3 minimum" check_envoyproxy_backend_tls
   run_check "HTTP ${CHECK_URL} returns 404" check_gateway_http_404
   run_check "HTTPS ${CHECK_HTTPS_URL} returns 404" check_gateway_https_404
   local obs
@@ -196,6 +251,7 @@ main() {
   run_check "Tempo ready" check_statefulset_ready "${OBSERVABILITY_NAMESPACE}" tempo
   run_check "otel-collector available" check_deployment_available "${OBSERVABILITY_NAMESPACE}" otel-collector
   run_check "Prometheus target otel-collector up" check_prometheus_target_up
+  run_check "Prometheus target envoy-proxy up" check_prometheus_envoy_target_up
   local crd
   for crd in "${CRD_NAMES[@]}"; do
     run_check "CRD ${crd} established" check_crd_established "${crd}"
@@ -206,7 +262,8 @@ main() {
   done
   run_check "cnpg-controller-manager image tag ${CNPG_VERSION}" check_cnpg_image_version
   run_check "CNPG webhook configurations exist" check_cnpg_webhooks
-  run_check "tlm-extended-namespace-operator available" check_deployment_available tlm-system tlm-extended-namespace-operator
+  run_check "tlm-extended-namespace-operator available" check_deployment_available "${OPERATOR_NAMESPACE}" tlm-extended-namespace-operator
+  run_check "tlm-tenant-operator available" check_deployment_available "${OPERATOR_NAMESPACE}" tlm-tenant-operator
   run_check "ServiceBlueprint targets are served" check_blueprint_targets
   if [[ "${FAILED}" -ne 0 ]]; then
     echo "platform-check: FAILED"

@@ -1,0 +1,27 @@
+# Copyright 2026 The TLM Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Test blueprint for AC 18: it applies only to Tenants labelled e2e.tlm.quantaspace.com/selected=true.
+# Before the label is added the Tenant has no condition for it; after, it has one (TargetKindNotServed,
+# because the made-up kind has no CRD). The e2e removes the label and deletes the blueprint afterwards.
+apiVersion: tlm.quantaspace.com/v1alpha1
+kind: ServiceBlueprint
+metadata:
+  name: e2e-selected
+  labels:
+    tlm.quantaspace.com/e2e: "true"
+spec:
+  target:
+    apiVersion: e2e.example.test/v1alpha1
+    kind: E2eWidget
+  dependsOn: []
+  eligibility:
+    plans: [free, subscription]
+    tenantSelector:
+      matchLabels:
+        e2e.tlm.quantaspace.com/selected: "true"
+  defaultEnablement: optOut
+  valueMapping:
+    tenantName: tenant.name
+  readiness:
+    condition: Deployed

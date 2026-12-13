@@ -7,6 +7,13 @@
 #
 # kind has no LoadBalancer, so the proxy Service is a NodePort with fixed ports, and
 # deploy/kind/cluster.yaml maps host 80 and 443 to those node ports.
+#
+# Envoy reaches tenant Services over mutual TLS (decision 35): backendTLS presents the client
+# certificate from client-certificate.yaml, and BackendTLSPolicies verify the backends. The
+# services serve TLS 1.3 only (decision 24), so we pin the minimum to 1.3.
+#
+# Both listeners accept only *.<rootDomain>. The literal 127.0.0.1.nip.io is the default, and
+# hack/platform-up.sh replaces it when TLM_ROOT_DOMAIN is set.
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: EnvoyProxy
 metadata:
@@ -31,6 +38,28 @@ spec:
                   port: 443
                   nodePort: 30443
                   protocol: TCP
+  backendTLS:
+    clientCertificateRef:
+      kind: Secret
+      name: tlm-gateway-client-tls   # same namespace; EnvoyProxy refs cannot cross namespaces
+    minVersion: "1.3"
+  # Every request gets a gateway span, the parent of the service span (brief B7), sent to the
+  # OpenTelemetry Collector over OTLP/gRPC. The backendRef crosses namespaces with no ReferenceGrant:
+  # Envoy Gateway v1.10 allows it through its PermissiveTelemetryReferenceGrant flag (on by default)
+  # and logs that it did. A grant from EnvoyProxy or Gateway in envoy-gateway-system did not satisfy
+  # that check in M6, so a later Envoy Gateway upgrade must recheck tracing.
+  telemetry:
+    tracing:
+      samplingRate: 100
+      provider:
+        type: OpenTelemetry
+        serviceName: tlm-gateway
+        backendRefs:
+          - group: ""
+            kind: Service
+            name: otel-collector
+            namespace: platform-observability
+            port: 4317
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: GatewayClass
@@ -55,6 +84,7 @@ spec:
     - name: http
       protocol: HTTP
       port: 80
+      hostname: "*.127.0.0.1.nip.io"
       allowedRoutes:
         # Only namespaces labelled by the tenant operator may attach routes.
         namespaces:
@@ -65,6 +95,7 @@ spec:
     - name: https
       protocol: HTTPS
       port: 443
+      hostname: "*.127.0.0.1.nip.io"
       tls:
         mode: Terminate
         certificateRefs:

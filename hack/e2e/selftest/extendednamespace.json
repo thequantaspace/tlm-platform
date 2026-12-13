@@ -1,0 +1,4 @@
+{"metadata": {"name": "acme", "ownerReferences": [{"apiVersion": "tlm.quantaspace.com/v1alpha1", "kind": "Tenant", "name": "acme",
+  "uid": "U1", "controller": true, "blockOwnerDeletion": true}]},
+ "spec": {"tenantName": "acme", "plan": "free",
+  "services": ["auth", "messaging", "notification", "postgres", "realtime-gateway", "redis", "workspace"]}}

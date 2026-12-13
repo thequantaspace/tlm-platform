@@ -14,9 +14,10 @@
 # limitations under the License.
 
 # Builds operator <name>, loads the image into the kind cluster and applies config/<name>.
-# Usage: hack/deploy-operator.sh <name>      (for example: extended-namespace)
+# Usage: hack/deploy-operator.sh <name>      (extended-namespace or tenant)
 # The image tag is the first 12 hex digits of the image ID, so an unchanged build deploys
 # nothing new. Safe to rerun.
+# Env: TLM_ROOT_DOMAIN, for tenant only: replaces the default rootDomain in its ConfigMap.
 set -euo pipefail
 
 CLUSTER_NAME="${CLUSTER_NAME:-tlm}"
@@ -24,6 +25,8 @@ WAIT_TIMEOUT="${WAIT_TIMEOUT:-300s}"
 # Default host: the Docker bridge resolver on this VM refuses Go's DNS queries, so "go mod download" fails on the bridge.
 DOCKER_BUILD_NETWORK="${DOCKER_BUILD_NETWORK:-host}"
 OPERATOR_NAMESPACE="tlm-system"
+DEFAULT_ROOT_DOMAIN="127.0.0.1.nip.io"
+CONFIG_HASH_ANNOTATION="tlm.quantaspace.com/config-hash"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONTEXT="kind-${CLUSTER_NAME}"
@@ -89,13 +92,40 @@ load_image() {
   image_on_all_nodes "${image}" || die "${image} is not on every kind node after the flattened load"
 }
 
+# The tenant operator's ConfigMap holds rootDomain. We match the literal default line the same
+# way we match the image line, so a renamed key fails loudly instead of being skipped.
+render_root_domain() {
+  local name="$1" rendered="$2" line="rootDomain: \"${DEFAULT_ROOT_DOMAIN}\""
+  if [[ "${name}" != tenant || -z "${TLM_ROOT_DOMAIN:-}" ]]; then
+    printf '%s\n' "${rendered}"
+    return
+  fi
+  [[ "${TLM_ROOT_DOMAIN}" =~ ^[a-z0-9.-]+$ ]] || die "TLM_ROOT_DOMAIN '${TLM_ROOT_DOMAIN}' is not a lowercase DNS name"
+  grep -qF "${line}" <<<"${rendered}" || die "config/${name} has no '${line}' to replace"
+  sed "s|${line//./\\.}|rootDomain: \"${TLM_ROOT_DOMAIN}\"|" <<<"${rendered}"
+}
+
 apply_manifests() {
   local name="$1" image="$2" rendered
   rendered="$(kubectl kustomize "${ROOT}/config/${name}")"
   grep -q "image: tlm-${name}-operator:dev" <<<"${rendered}" ||
     die "config/${name} has no image tlm-${name}-operator:dev to replace"
+  rendered="$(render_root_domain "${name}" "${rendered}")"
   sed "s|image: tlm-${name}-operator:dev|image: ${image}|" <<<"${rendered}" |
     k apply --server-side --force-conflicts -f -
+}
+
+# An operator that reads its ConfigMap once at startup (the tenant operator, decision 6) must
+# restart when the ConfigMap changes. We stamp a hash of the applied data on the pod template:
+# an unchanged ConfigMap patches the same value, which rolls nothing.
+roll_on_config_change() {
+  local name="$1" data hash
+  k -n "${OPERATOR_NAMESPACE}" get configmap "tlm-${name}-operator" >/dev/null 2>&1 || return 0
+  data="$(k -n "${OPERATOR_NAMESPACE}" get configmap "tlm-${name}-operator" -o 'jsonpath={.data}')"
+  hash="$(sha256sum <<<"${data}")"
+  hash="${hash:0:16}"
+  k -n "${OPERATOR_NAMESPACE}" patch "deploy/tlm-${name}-operator" --type merge \
+    -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"${CONFIG_HASH_ANNOTATION}\":\"${hash}\"}}}}}"
 }
 
 main() {
@@ -110,6 +140,7 @@ main() {
   load_image "${name}" "${image}"
   log "applying config/${name}"
   apply_manifests "${name}" "${image}"
+  roll_on_config_change "${name}"
   k -n "${OPERATOR_NAMESPACE}" rollout status "deploy/tlm-${name}-operator" --timeout="${WAIT_TIMEOUT}"
 }
 

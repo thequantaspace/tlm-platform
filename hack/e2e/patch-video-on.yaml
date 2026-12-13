@@ -1,0 +1,12 @@
+# Copyright 2026 The TLM Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Merge patch: the video Tenant variant. It enables the optIn video-calls blueprint with a non-default
+# parameter, so the run sees the /rooms rule, its BackendTLSPolicy and maxParticipants: 80 (AC 21, 46, 56).
+# Apply with: kubectl patch tenant <t> --type=merge --patch-file hack/e2e/patch-video-on.yaml
+spec:
+  features:
+    video-calls:
+      enabled: true
+      parameters:
+        maxParticipants: 80

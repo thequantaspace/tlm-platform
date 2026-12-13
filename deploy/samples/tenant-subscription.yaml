@@ -9,8 +9,6 @@ spec:
   subdomain: example
   plan: subscription
   features:
-    crossTenantCommunication:
-      enabled: true
     video-calls:
       enabled: true
       parameters:
