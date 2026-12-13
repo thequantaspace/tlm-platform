@@ -48,7 +48,7 @@ var planTable = map[tlmv1alpha1.Plan]planSizing{
 			corev1.ResourceRequestsMemory:         resource.MustParse("1536Mi"),
 			corev1.ResourceLimitsCPU:              resource.MustParse("2"),
 			corev1.ResourceLimitsMemory:           resource.MustParse("3Gi"),
-			corev1.ResourcePods:                   resource.MustParse("10"),
+			corev1.ResourcePods:                   resource.MustParse("16"),
 			corev1.ResourcePersistentVolumeClaims: resource.MustParse("1"),
 			corev1.ResourceRequestsStorage:        resource.MustParse("2560Mi"),
 			corev1.ResourceServicesLoadBalancers:  resource.MustParse("0"),

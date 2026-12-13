@@ -239,7 +239,7 @@ var _ = Describe("ExtendedNamespace controller", func() {
 			quota := &corev1.ResourceQuota{}
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "tenant-quota"}, quota)).To(Succeed())
 			Expect(qty(quota.Spec.Hard, corev1.ResourceRequestsMemory)).To(Equal("1536Mi"))
-			Expect(qty(quota.Spec.Hard, corev1.ResourcePods)).To(Equal("10"))
+			Expect(qty(quota.Spec.Hard, corev1.ResourcePods)).To(Equal("16"))
 			lr := &corev1.LimitRange{}
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "tenant-limits"}, lr)).To(Succeed())
 			Expect(lr.Spec.Limits).To(HaveLen(1))

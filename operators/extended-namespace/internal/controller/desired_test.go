@@ -130,7 +130,7 @@ func TestPlanTableMatchesADR21(t *testing.T) {
 	g.Expect(q(free, corev1.ResourceRequestsMemory)).To(Equal("1536Mi"))
 	g.Expect(q(free, corev1.ResourceLimitsCPU)).To(Equal("2"))
 	g.Expect(q(free, corev1.ResourceLimitsMemory)).To(Equal("3Gi"))
-	g.Expect(q(free, corev1.ResourcePods)).To(Equal("10"))
+	g.Expect(q(free, corev1.ResourcePods)).To(Equal("16"))
 	g.Expect(q(free, corev1.ResourcePersistentVolumeClaims)).To(Equal("1"))
 	g.Expect(q(free, corev1.ResourceRequestsStorage)).To(Equal("2560Mi"))
 	g.Expect(q(sub, corev1.ResourceRequestsCPU)).To(Equal("2"))
