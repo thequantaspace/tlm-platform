@@ -66,7 +66,7 @@ Before writing any code, we reviewed `docs/architecture.md`, `docs/proposals/ten
     | Value | free | subscription |
     | --- | --- | --- |
     | quota `requests.cpu` / `requests.memory` | 1 / 1536Mi | 2 / 4Gi |
-    | quota `limits.cpu` / `limits.memory` | 2 / 3Gi | 4 / 8Gi |
+    | quota `limits.cpu` / `limits.memory` | 3 / 3Gi | 6 / 8Gi |
     | quota `pods` | 16 | 30 |
     | quota `persistentvolumeclaims` / `requests.storage` | 1 / 2560Mi | 3 / 10Gi |
     | quota `services.loadbalancers` / `services.nodeports` | 0 / 0 | 0 / 0 |
@@ -83,6 +83,20 @@ Before writing any code, we reviewed `docs/architecture.md`, `docs/proposals/ten
 25. **A free tenant may run 16 pods.** Decision 21 set 10, but six services plus Postgres and Redis already take 8, which leaves no room for a rolling update. The CPU and memory caps don't change, so a free tenant still can't use more resources.
 
 26. **Auth reads its signing key from the Secret `auth-jwt`.** The auth doc says the key comes from a Secret the operator generates for each tenant, without naming either. The Secret is `auth-jwt`, with the key `JWT_SECRET`, and the tenant operator generates it in milestone 8 alongside the admin bootstrap. Until then the auth chart mounts it as optional. No key value ever appears in a chart, values file or the repository.
+
+27. **Postgres gets its own Helm operator.** A blueprint creates one object, but each tenant needs a CloudNativePG `Cluster` plus a database, a role and a credentials Secret for each of auth, workspace and messaging (decision 7). An eighth Helm operator in the nexus repo, at `operators/helm/postgres`, reconciles a `PostgresInstance` (`nexus.quantaspace.com/v1alpha1`) through the `charts/postgres` chart. The chart renders the `Cluster`, one CloudNativePG `Database` and role per application, and the Secrets `pg-auth-app`, `pg-workspace-app` and `pg-messaging-app`, each holding the host, port, database, username and password. The `postgres` blueprint targets `PostgresInstance` instead of the raw `Cluster`, and its readiness is the operator's `Deployed` condition. The CloudNativePG operator itself is still installed once per cluster in platform readiness.
+
+28. **CloudNativePG may manage its pods through the tenant NetworkPolicies.** The default-deny policies from milestone 3 would stop CloudNativePG from managing a tenant's Postgres pods, so Postgres would never become Ready. The extended namespace operator adds two narrow rules to every tenant namespace: ingress to pods labelled `cnpg.io/cluster` from the CloudNativePG operator in `cnpg-system` on TCP 8000 and 5432, and egress from those same pods to the Kubernetes API server. CloudNativePG is platform infrastructure, like the Collector, so this keeps TLM app-agnostic. Nexus service pods still have no path to the API server, which is what decision 20 relies on.
+
+29. **The CPU limits quota is 3 on free and 6 on subscription.** Postgres and Redis pushed a tenant's combined CPU limits past decision 21's values. Only `limits.cpu` changes; CPU and memory requests, which decide guaranteed capacity, stay the same.
+
+30. **Nexus service pods are sized from measured use.** In milestone 4 the Go and Rust stubs peaked at 2 to 9 MiB and under 1m of CPU, and the Python stubs at about 50 MiB and 4 to 6m. Go and Rust charts request 10m and 16Mi with limits of 100m and 64Mi. Python charts request 10m and 64Mi with limits of 150m and 160Mi. We revisit these as each real service replaces its stub.
+
+31. **Redis runs one primary and asynchronous replicas, without failover.** `plan.redisReplicas` sets the total number of Redis pods. The first is the primary, and the Service sends every client to it; the others replicate from it asynchronously. Nothing promotes a replica if the primary fails, so this isn't highly available, and we document it that way. Sentinel or a Redis operator can replace it when a tenant needs failover.
+
+32. **Every subscription service gets a PodDisruptionBudget and preferred pod anti-affinity.** The Plans section promises both on subscription, while only the auth doc and chart had a PDB. Every service chart gains an optional `podDisruptionBudget` and an optional `podAntiAffinity` (preferred, by hostname), and every service blueprint maps both from `plan.pdb`, which is enabled only on subscription.
+
+33. **Only browser and public-API endpoints get a route.** Each route targets port 8443 (decision 24). The routed endpoints are: auth `/login` and `/setup`; workspace `/channels`, `/channels/{id}/members` and `/members`; messaging `/messages` and `/channels/{id}/messages`; realtime-gateway `/ws`; and video `/rooms` and everything under it. The two paths under `/channels` that end in `/members` or `/messages` use `RegularExpression`, and `/channels` itself is `Exact`, so workspace and messaging never compete (decision 3). Internal endpoints get no route: auth `POST /users` and `GET /validate`, realtime-gateway `POST /publish`, and all of notification. They stay reachable only inside the tenant namespace, over mutual TLS.
 
 ## Consequences
 
@@ -104,3 +118,6 @@ Before writing any code, we reviewed `docs/architecture.md`, `docs/proposals/ten
 - Every Nexus chart exposes port 8443 (mTLS API) and port 9090 (health and metrics); probes and the ServiceMonitor use 9090.
 - The extended namespace operator's plan table allows 16 pods on the free plan.
 - The tenant operator generates `auth-jwt` in milestone 8.
+- The postgres blueprint targets `PostgresInstance` in `nexus.quantaspace.com`, reconciled by an eighth Helm operator.
+- The extended namespace operator adds the two CloudNativePG NetworkPolicy rules to every tenant namespace, and its plan table sets `limits.cpu` to 3 and 6.
+- Every Nexus chart gains an optional PDB and preferred pod anti-affinity, and smaller default resources.

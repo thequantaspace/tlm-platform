@@ -200,16 +200,17 @@ metadata:
   name: postgres
 spec:
   target:
-    apiVersion: postgresql.cnpg.io/v1
-    kind: Cluster
+    apiVersion: nexus.quantaspace.com/v1alpha1
+    kind: PostgresInstance
   dependsOn: []
   eligibility:
     plans: [free, subscription]
   defaultEnablement: optOut
   valueMapping:
+    tenantName: tenant.name
     instances: plan.postgresInstances   # free: 1, subscription: 3
   readiness:
-    condition: Ready
+    condition: Deployed
 ---
 apiVersion: tlm.quantaspace.com/v1alpha1
 kind: ServiceBlueprint
@@ -231,7 +232,7 @@ spec:
     condition: Deployed
 ```
 
-The postgres blueprint creates a Postgres cluster through the `Cluster` kind directly, so it needs no Helm operator of its own. The redis blueprint uses a Helm operator in the nexus repo, at `operators/redis`.
+The postgres blueprint targets a `PostgresInstance`, whose Helm operator in the nexus repo, at `operators/helm/postgres`, renders the CloudNativePG `Cluster` and the per-application databases, roles and Secrets (ADR 0001 decision 27). The redis blueprint uses a Helm operator in the nexus repo, at `operators/helm/redis`. Redis runs one primary and asynchronous replicas, without automatic failover (decision 31).
 
 The CloudNativePG operator is installed once per cluster as part of platform readiness.
 
