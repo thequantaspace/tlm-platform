@@ -13,9 +13,7 @@ spec:
   displayName: Anthropic
   subdomain: anthropic        # becomes anthropic.<rootDomain>
   plan: subscription          # free | subscription
-  features:                   # keyed by platform feature or ServiceBlueprint name
-    crossTenantCommunication:
-      enabled: true
+  features:                   # keyed by ServiceBlueprint name
     video-calls:
       enabled: true
       parameters:
@@ -35,7 +33,7 @@ The root domain, for example `slack.com`, comes from operator config through a f
 - `displayName` (string, required)
 - `subdomain` (DNS label, required, immutable, unique across tenants)
 - `plan` (free or subscription, defaults to free)
-- `features` (map keyed by feature or ServiceBlueprint name). Each entry has `enabled` (bool, optional; when it's omitted, the blueprint's `defaultEnablement` applies) and `parameters` (a free-form object, passed to the child CR through the blueprint's `valueMapping`).
+- `features` (map keyed by ServiceBlueprint name). Each entry has `enabled` (bool, optional; when it's omitted, the blueprint's `defaultEnablement` applies) and `parameters` (a free-form object, passed to the child CR through the blueprint's `valueMapping`).
 - `admin.firstName`, `admin.lastName`, `admin.email` (required, and the email is validated)
 - `metadata.labels`: matched against each blueprint's `tenantSelector`.
 
@@ -61,7 +59,7 @@ The root domain, for example `slack.com`, comes from operator config through a f
 4. Build the dependency graph from `dependsOn`, and reject cycles.
 5. Walk the graph in order. For each blueprint whose dependencies are Ready, create or update its target CR in the tenant namespace, with values computed by `valueMapping`. Blueprints with unready dependencies wait for the next reconcile.
 6. Delete child CRs whose blueprint no longer applies. Their Helm operators uninstall the releases.
-7. Ensure an HTTPRoute for `<subdomain>.<rootDomain>`, attached to the shared Gateway and routing to the services that expose an endpoint.
+7. Ensure one HTTPRoute for each blueprint that declares `spec.ingress`, named after the blueprint, for `<subdomain>.<rootDomain>` and attached to the shared Gateway, plus a BackendTLSPolicy for each routed Service. Delete the routes of blueprints that no longer apply (ADR 0001 decisions 35 and 39).
 8. Admin bootstrap, if it hasn't happened yet. It waits for TenantReady. See the auth and notification docs.
 9. Roll up each child CR's readiness condition, as named in its blueprint, into `status.services[]` and that blueprint's `<Blueprint>ServiceReady` condition. Then set TenantReady from NamespaceReady, every `<Blueprint>ServiceReady` and IngressReady.
 
@@ -70,7 +68,7 @@ Set owner references on every child CR. Use server-side apply so reconciles are 
 ## Webhooks
 
 - Defaulting: the plan defaults to free.
-- Validation: every `features` key must match a registered blueprint or a platform feature. Blueprint names are lowercase, so a blueprint feature key is lowercase too, such as `video-calls`, while platform features keep their names, such as `crossTenantCommunication`. Features must be eligible for the plan, so crossTenantCommunication and subscription-only blueprints are rejected on free. The subdomain can't change and must be unique, and the admin email must be valid. Parameters are validated against the blueprint's optional parameter schema.
+- Validation: every `features` key must match a registered blueprint. Blueprint names are lowercase, so a feature key is lowercase too, such as `video-calls`. Features must be eligible for the plan, so subscription-only blueprints are rejected on free. The subdomain can't change and must be unique, and the admin email must be valid. Parameters are validated against the blueprint's optional parameter schema.
 
 ## Deletion
 
@@ -100,8 +98,6 @@ spec:
     targetCPUUtilizationPercentage: 70
   podDisruptionBudget:
     enabled: true
-  features:
-    crossTenantCommunication: true
 ```
 
-The status roll-up maps each CR's Helm release status (deployed or failed) and its ready replicas into `status.services[]`, and into that blueprint's `<Blueprint>ServiceReady` condition, such as `AuthServiceReady` for the `auth` blueprint.
+The status roll-up maps each CR's Helm release status (deployed or failed) and its ready replicas into `status.services[]`, and into that blueprint's `<Blueprint>ServiceReady` condition, such as `AuthServiceReady` for the `auth` blueprint. A service counts as ready only when its readiness condition is True, every workload of its release has rolled out, and its CR isn't Irreconcilable (ADR 0001 decision 34).

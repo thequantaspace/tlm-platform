@@ -9,7 +9,7 @@ When a customer company signs up, an admin applies one `Tenant` custom resource.
 1. Creates a dedicated namespace for the tenant.
 2. Creates the auth service CR first and waits until its status reports Ready.
 3. Creates the remaining service CRs in dependency order. The ServiceBlueprint catalog, the plan and the tenant's features decide which ones apply and with what Helm values.
-4. Exposes the tenant at `<subdomain>.<root-domain>`, for example `anthropic.slack.com`, through an HTTPRoute on the shared Gateway.
+4. Exposes the tenant at `<subdomain>.<root-domain>`, for example `anthropic.slack.com`, through HTTPRoutes on the shared Gateway, one per service that serves HTTP paths.
 5. Creates the workspace admin and sends a welcome invite with a single-use link where the admin sets their own password.
 6. Reports progress and the tenant URL in `status`.
 7. Cleans up everything when the Tenant is deleted, using a finalizer.
@@ -80,7 +80,9 @@ All traffic between services is encrypted with mutual TLS. A shared PKI, built o
 
 - **Issuer**: cert-manager runs in `platform-pki` with a root CA. That CA backs a cluster-wide `ClusterIssuer` called `platform-ca`.
 - **Per-tenant certificates**: the extended namespace operator creates a cert-manager `Certificate` for each service in `tenant-<name>`, issued by `platform-ca`. cert-manager stores them as Secrets and rotates them before they expire.
-- **Trust**: every service mounts its own certificate Secret and verifies peers against the `ca.crt` in it, which is the root CA certificate. That covers services in other tenants too, when crossTenantCommunication is on, because one root signs every certificate. The root CA isn't rotated; see ADR 0001 decisions 16 and 17.
+- **Trust**: every service mounts its own certificate Secret and verifies peers against the `ca.crt` in it, which is the root CA certificate. The root CA isn't rotated; see ADR 0001 decisions 16 and 17.
+- **Gateway to services**: the shared Envoy proxy presents a client certificate from `platform-ca` to tenant services, and each routed tenant Service has a `BackendTLSPolicy`, so Envoy verifies the backend's certificate against the root CA and the Service's DNS name. The policy reads the root CA from the `ca.crt` in the service's own `<blueprint>-tls` Secret, so no CA ConfigMap is needed. Services keep requiring client certificates on 8443. See ADR 0001 decision 35.
+- **Public certificate (optional)**: on a real domain, the shared Gateway's wildcard certificate comes from an optional ACME `ClusterIssuer` that uses Cloudflare's DNS-01 solver. The person operating the cluster creates the Cloudflare API token Secret, and the repository holds no token, domain or email. `platform-ca` still issues every internal certificate. See ADR 0001 decisions 23 and 37.
 - **No network path to the PKI**: cert-manager works through the Kubernetes API, and no service connects to it. Tenant namespaces get no `ExternalName` Service for the PKI and no egress rule to `platform-pki`, so nothing in a tenant can reach the namespace that holds the root CA key. See ADR 0001 decision 18.
 
 The shared PKI is installed once per cluster, before any tenant is created. It lives under `deploy/platform/pki`.
@@ -96,7 +98,7 @@ A blueprint declares:
 - **eligibility**: the plans the service is allowed on, plus an optional `tenantSelector` (a label selector on Tenant objects).
 - **defaultEnablement**: `optIn`, which is off unless the tenant enables it, or `optOut`, which is on for every eligible tenant unless the tenant disables it.
 - **valueMapping**: how Tenant fields map to the child CR's Helm values, such as the plan to replicas and autoscaling, or a feature parameter to a chart value.
-- **ingress**: optional HTTP paths the service serves, each with `path`, `pathType` (`Exact`, `PathPrefix` or `RegularExpression`) and `servicePort`. The tenant operator builds the tenant's HTTPRoute from them.
+- **ingress**: optional HTTP paths the service serves, each with `path`, `pathType` (`Exact`, `PathPrefix` or `RegularExpression`) and `servicePort`. The tenant operator builds one HTTPRoute per blueprint from them, all on the tenant's host (ADR 0001 decision 39).
 - **readiness**: the status condition on the child CR that means Ready, used for the Tenant status roll-up.
 
 ```yaml
@@ -139,7 +141,7 @@ For example, to roll search out to every tenant except a few, set the blueprint 
 
 Each key in `valueMapping` is a dotted path into the child CR's spec. A value that starts with `tenant.`, `plan.` or `features.` is a reference, and any other value is a literal string, for example `auth.existingSecret: redis-auth`. We resolve references as follows:
 
-- `features.<x>.enabled` resolves to the tenant's own setting if it has one, and otherwise to the blueprint's `defaultEnablement`. A platform feature such as crossTenantCommunication resolves to false when unset.
+- `features.<x>.enabled` resolves to the tenant's own setting if it has one, and otherwise to the blueprint's `defaultEnablement`.
 - `features.<x>.parameters.<p>` falls back to the blueprint's parameter `default`.
 - References keep their type, so `plan.autoscaling` is an object and `plan.replicas` is a number.
 
@@ -162,7 +164,7 @@ The stack lives under `deploy/platform/observability`.
 
 The platform is installed once per cluster, in this order, before the first Tenant is created:
 
-1. **Cluster**: a kind cluster with a CNI that enforces NetworkPolicy (Calico), plus Envoy Gateway, one shared `GatewayClass` and one shared `Gateway` that every tenant's HTTPRoute attaches to. The Gateway listens on HTTP (80) and HTTPS (443), and the HTTPS listener serves a wildcard certificate from `platform-ca`.
+1. **Cluster**: a kind cluster with a CNI that enforces NetworkPolicy (Calico), plus Envoy Gateway, one shared `GatewayClass` and one shared `Gateway` that every tenant's HTTPRoutes attach to. The Gateway listens on HTTP (80) and HTTPS (443), and the HTTPS listener serves a wildcard certificate from `platform-ca`, or from the optional Cloudflare DNS-01 issuer on a real domain.
 2. **Shared PKI**: cert-manager, the root CA and the `platform-ca` ClusterIssuer.
 3. **Observability**: kube-prometheus-stack, the OpenTelemetry Collector and Tempo. Mailpit, the SMTP server for invite emails in the demo, arrives with the invite emails in milestone 8, right after this step.
 4. **CRDs**: Tenant, ExtendedNamespace, ServiceBlueprint and the service kinds.
@@ -171,6 +173,8 @@ The platform is installed once per cluster, in this order, before the first Tena
 7. **Readiness check**: `hack/platform-check.sh` confirms that every step is healthy. The cluster is ready for tenants only when it passes.
 
 `make platform-up` runs all seven steps. We apply the shared Gateway after the shared PKI, because its HTTPS listener needs a certificate from `platform-ca`.
+
+On a real domain, we create a Secret in `platform-pki` that holds a Cloudflare API token with Zone DNS edit rights under the key `api-token`, then run `TLM_ROOT_DOMAIN=<domain> TLM_ACME_EMAIL=<contact> TLM_CLOUDFLARE_TOKEN_SECRET=<secret name> make platform-up`. `platform-up` then applies the ClusterIssuer `tlm-acme-cloudflare` from `deploy/platform/pki/acme/` and issues the Gateway's `*.<domain>` wildcard from it, while `platform-ca` keeps issuing every internal certificate. `hack/platform-up.sh --render-only` shows the manifests before anything is applied. See ADR 0001 decision 37.
 
 ## Data stores
 
@@ -254,17 +258,16 @@ The six services make up Nexus, the reference chat app that TLM deploys. Adopter
 
 ## Plans
 
-- **free**: 1 replica per service, no HPA, no HA. The crossTenantCommunication flag isn't allowed.
+- **free**: 1 replica per service, no HPA, no HA.
 - **subscription**: multiple replicas, a HorizontalPodAutoscaler per service, PodDisruptionBudgets, and pod anti-affinity for HA.
 
 ## Feature flags
 
-Features are entries in the Tenant's `spec.features` map, keyed by name. A feature is either a platform feature or the name of a ServiceBlueprint. The two built-in features are:
+Features are entries in the Tenant's `spec.features` map, keyed by ServiceBlueprint name. TLM defines no platform features, and tenants stay fully isolated from each other (ADR 0001 decision 36). The built-in opt-in feature is:
 
-- **crossTenantCommunication**: a platform feature that lets users in one tenant message users in another. It's subscription only, so the webhook rejects it on free. The workspace and messaging blueprints map it into their Helm values.
 - **video-calls**: the opt-in `video-calls` blueprint, which deploys the video service. It takes the parameter `maxParticipants`, which defaults to 50. A higher cap is set by raising the parameter on the Tenant.
 
-A blueprint feature's key is the blueprint's name. Kubernetes object names must be lowercase, so these keys are lowercase too, as in `video-calls`. Platform features aren't object names, so they keep their names, as in `crossTenantCommunication`.
+A feature's key is the blueprint's name. Kubernetes object names must be lowercase, so these keys are lowercase too, as in `video-calls`.
 
 Adopters add features by registering new blueprints. See Extensibility: ServiceBlueprint.
 
@@ -272,7 +275,7 @@ Adopters add features by registering new blueprints. See Extensibility: ServiceB
 
 - Go, Kubebuilder (controller-runtime), API group `tlm.quantaspace.com`, version `v1alpha1`, kind `Tenant`, cluster-scoped.
 - Microservices: small HTTP services in any language (Go, Python or Rust), each with `/healthz` and `/readyz`, each built into its own container image from the nexus repo. TLM depends only on the images, never on the language.
-- Ingress: Envoy Gateway and the Gateway API locally, with one shared Gateway, an HTTPRoute per tenant, and wildcard DNS such as `*.127.0.0.1.nip.io` for the demo. A deployment on a real domain points a wildcard DNS record at the cluster and gets the Gateway's certificate from a public ACME CA through the DNS-01 challenge (ADR 0001 decision 23).
+- Ingress: Envoy Gateway and the Gateway API locally, with one shared Gateway, an HTTPRoute per routed blueprint in each tenant, and wildcard DNS such as `*.127.0.0.1.nip.io` for the demo. A deployment on a real domain points a wildcard DNS record at the cluster and gets the Gateway's certificate from a public ACME CA through Cloudflare's DNS-01 challenge (ADR 0001 decisions 23 and 37).
 - Email: send through a local Mailpit/MailHog container for the demo.
 - Tests: envtest for controller tests, plus an e2e script on kind.
 
