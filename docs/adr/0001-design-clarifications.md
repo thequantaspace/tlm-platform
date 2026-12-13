@@ -67,7 +67,7 @@ Before writing any code, we reviewed `docs/architecture.md`, `docs/proposals/ten
     | --- | --- | --- |
     | quota `requests.cpu` / `requests.memory` | 1 / 1536Mi | 2 / 4Gi |
     | quota `limits.cpu` / `limits.memory` | 2 / 3Gi | 4 / 8Gi |
-    | quota `pods` | 10 | 30 |
+    | quota `pods` | 16 | 30 |
     | quota `persistentvolumeclaims` / `requests.storage` | 1 / 2560Mi | 3 / 10Gi |
     | quota `services.loadbalancers` / `services.nodeports` | 0 / 0 | 0 / 0 |
     | LimitRange `defaultRequest` cpu / memory | 25m / 32Mi | 50m / 64Mi |
@@ -77,6 +77,12 @@ Before writing any code, we reviewed `docs/architecture.md`, `docs/proposals/ten
 22. **Tenants can't reach each other in milestone 3.** The default-deny NetworkPolicies block traffic between tenant namespaces, which also blocks crossTenantCommunication. The extended namespace operator doesn't know a tenant's features, so the tenant operator, which does, opens a path for eligible tenants in milestone 6. Both operators run in the `tlm-system` namespace.
 
 23. **Each tenant gets one host, and real deployments get public certificates.** A tenant lives at `<subdomain>.<rootDomain>`, and its services share that host, routed by path. We keep this over a host per service (`app.<tenant>.<rootDomain>`, `auth.<tenant>.<rootDomain>`) because a wildcard certificate covers one DNS level: one `*.<rootDomain>` certificate on the shared Gateway serves every tenant, while a host per service would need a certificate and a Gateway listener for every tenant. The repository's default root domain stays `127.0.0.1.nip.io`, and a deployment sets its own, for example `tlm.example.com` with a wildcard DNS record pointing at the cluster. `platform-ca` stays private and signs only the internal mutual-TLS certificates. For a real domain, milestone 6 adds a second ClusterIssuer for a public ACME CA such as Let's Encrypt, using the DNS-01 challenge, because a local cluster can't answer HTTP-01 and only DNS-01 issues wildcards. The DNS provider's API credentials live only in a Kubernetes Secret that the person installing the platform creates.
+
+24. **Services serve mutual TLS from their first stub.** Each Nexus service listens on two ports. Port 8443 serves its API over TLS 1.3 and requires a client certificate that chains to the `ca.crt` in the service's own `<blueprint>-tls` Secret (decision 16). Port 9090 serves only `/healthz`, `/readyz` and `/metrics` over plain HTTP, because kubelet probes and Prometheus scrapes can't present client certificates, and the tenant NetworkPolicies already limit who reaches it. We do this in the milestone 4 stubs rather than later, so the routes and calls built in milestones 6 and 8 target the real port and protocol from the start.
+
+25. **A free tenant may run 16 pods.** Decision 21 set 10, but six services plus Postgres and Redis already take 8, which leaves no room for a rolling update. The CPU and memory caps don't change, so a free tenant still can't use more resources.
+
+26. **Auth reads its signing key from the Secret `auth-jwt`.** The auth doc says the key comes from a Secret the operator generates for each tenant, without naming either. The Secret is `auth-jwt`, with the key `JWT_SECRET`, and the tenant operator generates it in milestone 8 alongside the admin bootstrap. Until then the auth chart mounts it as optional. No key value ever appears in a chart, values file or the repository.
 
 ## Consequences
 
@@ -95,3 +101,6 @@ Before writing any code, we reviewed `docs/architecture.md`, `docs/proposals/ten
 - The ExtendedNamespace CRD gains a DNS-label rule on `spec.services` items and an immutability rule on `spec.tenantName`.
 - Milestone 4 charts use the ServiceAccount named after their blueprint, set `automountServiceAccountToken: false`, mount `<blueprint>-tls`, and fit the plan's LimitRange.
 - Milestone 6 adds an optional public ACME ClusterIssuer (DNS-01) and issues the shared Gateway's `*.<rootDomain>` certificate from it when a real root domain is configured; `platform-ca` keeps issuing it for `127.0.0.1.nip.io`.
+- Every Nexus chart exposes port 8443 (mTLS API) and port 9090 (health and metrics); probes and the ServiceMonitor use 9090.
+- The extended namespace operator's plan table allows 16 pods on the free plan.
+- The tenant operator generates `auth-jwt` in milestone 8.
