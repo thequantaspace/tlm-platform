@@ -66,10 +66,13 @@ check_daemonset_ready() {
     { echo "ds/${name} ready ${ready:-0}/${desired:-0}"; return 1; }
 }
 
+# A Deployment scaled to zero still reports Available, so we also require a ready replica.
 check_deployment_available() {
-  local ns="$1" name="$2" out
-  out="$(jsonpath -n "${ns}" get "deploy/${name}" -o 'jsonpath={.status.conditions[?(@.type=="Available")].status}')" || { echo "${out}"; return 1; }
-  [[ "${out}" == "True" ]] || { echo "deploy/${name} Available=${out:-unknown}"; return 1; }
+  local ns="$1" name="$2" out avail ready
+  out="$(jsonpath -n "${ns}" get "deploy/${name}" -o 'jsonpath={.status.conditions[?(@.type=="Available")].status} {.status.readyReplicas}')" || { echo "${out}"; return 1; }
+  read -r avail ready <<<"${out}"
+  [[ "${avail}" == "True" ]] || { echo "deploy/${name} Available=${avail:-unknown}"; return 1; }
+  [[ "${ready:-0}" -gt 0 ]] || { echo "deploy/${name} has no ready replicas"; return 1; }
 }
 
 check_crd_established() {
@@ -115,6 +118,40 @@ fetch_https_status() {
   [[ -s "${ca}" ]] || { echo "ca.crt is empty"; return 1; }
   curl -sS -o /dev/null -w '%{http_code}' --max-time 10 --cacert "${ca}" \
     --resolve check.127.0.0.1.nip.io:443:127.0.0.1 "${CHECK_HTTPS_URL}" 2>&1
+}
+
+CNPG_NAMESPACE="cnpg-system"
+CNPG_VERSION="1.31.0"
+
+# The running operator image tag must be the version platform-up pins.
+check_cnpg_image_version() {
+  local image
+  image="$(jsonpath -n "${CNPG_NAMESPACE}" get deploy/cnpg-controller-manager -o 'jsonpath={.spec.template.spec.containers[0].image}')" || { echo "${image}"; return 1; }
+  [[ "${image##*:}" == "${CNPG_VERSION}" ]] || { echo "image ${image}, want tag ${CNPG_VERSION}"; return 1; }
+}
+
+check_cnpg_webhooks() {
+  local out
+  out="$(jsonpath get mutatingwebhookconfiguration/cnpg-mutating-webhook-configuration validatingwebhookconfiguration/cnpg-validating-webhook-configuration -o name)" ||
+    { echo "${out}"; return 1; }
+}
+
+# Every ServiceBlueprint's spec.target group, version and kind is served by the API.
+# Passes with no blueprints; fails for a catalog whose operators are not installed.
+check_blueprint_targets() {
+  local targets served missing="" line
+  targets="$(jsonpath get serviceblueprints.tlm.quantaspace.com -o 'jsonpath={range .items[*]}{.metadata.name} {.spec.target.apiVersion} {.spec.target.kind}{"\n"}{end}')" ||
+    { echo "${targets}"; return 1; }
+  [[ -n "${targets}" ]] || return 0
+  # api-resources columns end with APIVERSION NAMESPACED KIND, whether or not SHORTNAMES is empty.
+  served="$(jsonpath api-resources --no-headers)" || { echo "${served}"; return 1; }
+  served="$(awk '{ print $(NF-2) " " $NF }' <<<"${served}")"
+  while read -r line; do
+    [[ -n "${line}" ]] || continue
+    read -r name gv kind <<<"${line}"
+    grep -qxF "${gv} ${kind}" <<<"${served}" || missing+=" ${name}(${gv} ${kind})"
+  done <<<"${targets}"
+  [[ -z "${missing}" ]] || { echo "target not served:${missing}"; return 1; }
 }
 
 check_statefulset_ready() {
@@ -163,7 +200,14 @@ main() {
   for crd in "${CRD_NAMES[@]}"; do
     run_check "CRD ${crd} established" check_crd_established "${crd}"
   done
+  run_check "cnpg-controller-manager available" check_deployment_available "${CNPG_NAMESPACE}" cnpg-controller-manager
+  for crd in clusters.postgresql.cnpg.io databases.postgresql.cnpg.io; do
+    run_check "CRD ${crd} established" check_crd_established "${crd}"
+  done
+  run_check "cnpg-controller-manager image tag ${CNPG_VERSION}" check_cnpg_image_version
+  run_check "CNPG webhook configurations exist" check_cnpg_webhooks
   run_check "tlm-extended-namespace-operator available" check_deployment_available tlm-system tlm-extended-namespace-operator
+  run_check "ServiceBlueprint targets are served" check_blueprint_targets
   if [[ "${FAILED}" -ne 0 ]]; then
     echo "platform-check: FAILED"
     exit 1

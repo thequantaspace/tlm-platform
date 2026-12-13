@@ -19,6 +19,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
@@ -52,6 +53,7 @@ type Reconciler struct {
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles;rolebindings,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;patch
+// +kubebuilder:rbac:groups=discovery.k8s.io,resources=endpointslices,verbs=get;list;watch,namespace=default
 // +kubebuilder:rbac:groups=cert-manager.io,resources=certificates,verbs=get;list;watch;create;patch;delete
 
 // Reconcile drives the cluster toward the state described by one ExtendedNamespace.
@@ -66,7 +68,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	cond, err := r.converge(ctx, en)
 	if err != nil {
-		cond = notReady(en.Generation, tlmv1alpha1.ExtendedNamespaceReasonApplyFailed, err.Error())
+		reason := tlmv1alpha1.ExtendedNamespaceReasonApplyFailed
+		if errors.Is(err, errNoAPIServerEndpoints) {
+			reason = reasonAPIServerEndpointsUnavailable
+		}
+		cond = notReady(en.Generation, reason, err.Error())
 		if statusErr := r.writeStatus(ctx, en, cond); statusErr != nil {
 			logf.FromContext(ctx).Error(statusErr, "writing ApplyFailed status")
 		}
@@ -94,7 +100,11 @@ func (r *Reconciler) converge(ctx context.Context, en *tlmv1alpha1.ExtendedNames
 		return metav1.Condition{}, err
 	}
 
-	desired, err := desiredState(en)
+	api, err := r.apiServerEndpointsNow(ctx)
+	if err != nil {
+		return metav1.Condition{}, err
+	}
+	desired, err := desiredState(en, api)
 	if err != nil {
 		return metav1.Condition{}, err
 	}
@@ -156,7 +166,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	cert := &unstructured.Unstructured{}
 	cert.SetGroupVersionKind(certificateGVK)
 
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&tlmv1alpha1.ExtendedNamespace{}).
 		Owns(&corev1.Namespace{}).
 		Owns(&corev1.ServiceAccount{}).
@@ -166,7 +176,8 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&rbacv1.Role{}).
 		Owns(&rbacv1.RoleBinding{}).
 		Owns(&networkingv1.NetworkPolicy{}).
-		Owns(cert).
+		Owns(cert)
+	return r.watchAPIServerSlice(b).
 		Named("extendednamespace").
 		Complete(r)
 }

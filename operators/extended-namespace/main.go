@@ -55,6 +55,7 @@ func main() {
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         leaderElect,
 		LeaderElectionID:       "extended-namespace.tlm.quantaspace.com",
+		Cache:                  controller.CacheOptions(),
 	})
 	if err != nil {
 		setupLog.Error(err, "creating manager")

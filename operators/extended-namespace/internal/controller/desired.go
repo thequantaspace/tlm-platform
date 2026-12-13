@@ -18,9 +18,11 @@ package controller
 
 import (
 	"fmt"
+	"net/netip"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -34,7 +36,11 @@ import (
 )
 
 // desiredState returns every object the ExtendedNamespace should own, Namespace first.
-func desiredState(en *tlmv1alpha1.ExtendedNamespace) ([]runtime.ApplyConfiguration, error) {
+// api is the API server's addresses; an egress rule with no destination would allow all egress, so it must not be empty.
+func desiredState(en *tlmv1alpha1.ExtendedNamespace, api apiServerEndpoints) ([]runtime.ApplyConfiguration, error) {
+	if len(api) == 0 {
+		return nil, errNoAPIServerEndpoints
+	}
 	sizing, err := sizingFor(en.Spec.Plan)
 	if err != nil {
 		return nil, err
@@ -45,7 +51,7 @@ func desiredState(en *tlmv1alpha1.ExtendedNamespace) ([]runtime.ApplyConfigurati
 	for _, svc := range en.Spec.Services {
 		out = append(out, b.serviceAccount(svc), b.role(svc), b.roleBinding(svc), b.certificate(svc))
 	}
-	out = append(out, b.networkPolicies()...)
+	out = append(out, b.networkPolicies(api)...)
 	out = append(out, b.collectorService(), b.resourceQuota(sizing), b.limitRange(sizing))
 	return out, nil
 }
@@ -177,7 +183,13 @@ func port(protocol corev1.Protocol, number int) *networkingac.NetworkPolicyPortA
 	return networkingac.NetworkPolicyPort().WithProtocol(protocol).WithPort(intstr.FromInt32(int32(number))) //nolint:gosec // constants
 }
 
-func (b builder) networkPolicies() []runtime.ApplyConfiguration {
+// cnpgPods selects the pods CloudNativePG labels with their cluster name.
+func cnpgPods() *metav1ac.LabelSelectorApplyConfiguration {
+	return metav1ac.LabelSelector().WithMatchExpressions(
+		metav1ac.LabelSelectorRequirement().WithKey(labelCNPGCluster).WithOperator(metav1.LabelSelectorOpExists))
+}
+
+func (b builder) networkPolicies(api apiServerEndpoints) []runtime.ApplyConfiguration {
 	both := []networkingv1.PolicyType{networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress}
 	ingress := []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}
 	egress := []networkingv1.PolicyType{networkingv1.PolicyTypeEgress}
@@ -212,9 +224,23 @@ func (b builder) networkPolicies() []runtime.ApplyConfiguration {
 		WithTo(podsIn(kubeSystemNamespace, map[string]string{"k8s-app": "kube-dns"})).
 		WithPorts(port(corev1.ProtocolUDP, dnsPort), port(corev1.ProtocolTCP, dnsPort)))
 
+	cnpgIngress := b.networkPolicy("allow-from-cnpg-operator", ingress...)
+	cnpgIngress.Spec.WithPodSelector(cnpgPods())
+	cnpgIngress.Spec.WithIngress(networkingac.NetworkPolicyIngressRule().
+		WithFrom(podsIn(cnpgNamespace, map[string]string{labelAppName: cnpgOperatorName})).
+		WithPorts(port(corev1.ProtocolTCP, cnpgStatusPort), port(corev1.ProtocolTCP, postgresPort)))
+
+	cnpgEgress := b.networkPolicy("allow-egress-kube-apiserver-cnpg", egress...)
+	cnpgEgress.Spec.WithPodSelector(cnpgPods())
+	for _, ep := range api {
+		cnpgEgress.Spec.WithEgress(networkingac.NetworkPolicyEgressRule().
+			WithTo(networkingac.NetworkPolicyPeer().WithIPBlock(networkingac.IPBlock().WithCIDR(netip.PrefixFrom(ep.Addr(), ep.Addr().BitLen()).String()))).
+			WithPorts(port(corev1.ProtocolTCP, int(ep.Port()))))
+	}
+
 	return []runtime.ApplyConfiguration{
 		b.networkPolicy("default-deny", both...),
-		allowSame, envoy, prometheus, otel, dns,
+		allowSame, envoy, prometheus, otel, dns, cnpgIngress, cnpgEgress,
 	}
 }
 

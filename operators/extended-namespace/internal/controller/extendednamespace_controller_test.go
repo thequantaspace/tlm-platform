@@ -26,6 +26,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -164,6 +165,33 @@ func resourceVersions(ns string) map[string]string {
 	return out
 }
 
+func apiServerSlice() *discoveryv1.EndpointSlice {
+	GinkgoHelper()
+	s := &discoveryv1.EndpointSlice{}
+	Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: apiServerSliceNamespace, Name: apiServerSliceName}, s)).To(Succeed())
+	return s
+}
+
+// restoreSlice returns orig with the live resourceVersion, so an Update puts the original addresses back.
+func restoreSlice(orig *discoveryv1.EndpointSlice) *discoveryv1.EndpointSlice {
+	GinkgoHelper()
+	s := orig.DeepCopy()
+	s.ResourceVersion = apiServerSlice().ResourceVersion
+	return s
+}
+
+// apiServerCIDRs is what the egress policy must list for the slice as it stands now.
+func apiServerCIDRs() []string {
+	GinkgoHelper()
+	eps, err := apiServerEndpointsFrom(apiServerSlice())
+	Expect(err).NotTo(HaveOccurred())
+	out := make([]string, 0, len(eps))
+	for _, ep := range eps {
+		out = append(out, fmt.Sprintf("%s/%d:%d", ep.Addr(), ep.Addr().BitLen(), ep.Port()))
+	}
+	return out
+}
+
 func qty(l corev1.ResourceList, n corev1.ResourceName) string {
 	v := l[n]
 	return v.String()
@@ -229,7 +257,12 @@ var _ = Describe("ExtendedNamespace controller", func() {
 				names = append(names, np.Name)
 			}
 			Expect(names).To(ConsistOf("default-deny", "allow-same-namespace", "allow-from-envoy-gateway",
-				"allow-from-prometheus", "allow-egress-otel-collector", "allow-egress-dns"))
+				"allow-from-prometheus", "allow-egress-otel-collector", "allow-egress-dns",
+				"allow-from-cnpg-operator", egressPolicy))
+
+			egress := &networkingv1.NetworkPolicy{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: egressPolicy}, egress)).To(Succeed())
+			Expect(egressTargets(egress)).To(Equal(apiServerCIDRs()))
 
 			otel := &corev1.Service{}
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "otel-collector"}, otel)).To(Succeed())
@@ -240,6 +273,7 @@ var _ = Describe("ExtendedNamespace controller", func() {
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "tenant-quota"}, quota)).To(Succeed())
 			Expect(qty(quota.Spec.Hard, corev1.ResourceRequestsMemory)).To(Equal("1536Mi"))
 			Expect(qty(quota.Spec.Hard, corev1.ResourcePods)).To(Equal("16"))
+			Expect(qty(quota.Spec.Hard, corev1.ResourceLimitsCPU)).To(Equal("3"))
 			lr := &corev1.LimitRange{}
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "tenant-limits"}, lr)).To(Succeed())
 			Expect(lr.Spec.Limits).To(HaveLen(1))
@@ -384,10 +418,64 @@ var _ = Describe("ExtendedNamespace controller", func() {
 				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "tenant-quota"}, quota)).To(Succeed())
 				g.Expect(qty(quota.Spec.Hard, corev1.ResourceRequestsMemory)).To(Equal("4Gi"))
 				g.Expect(qty(quota.Spec.Hard, corev1.ResourcePods)).To(Equal("30"))
+				g.Expect(qty(quota.Spec.Hard, corev1.ResourceLimitsCPU)).To(Equal("6"))
+				for _, name := range []string{"allow-from-cnpg-operator", egressPolicy} {
+					g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &networkingv1.NetworkPolicy{})).To(Succeed())
+				}
 				lr := &corev1.LimitRange{}
 				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "tenant-limits"}, lr)).To(Succeed())
 				g.Expect(qty(lr.Spec.Limits[0].Max, corev1.ResourceMemory)).To(Equal("1Gi"))
 			}, timeout, interval).Should(Succeed())
+		})
+	})
+
+	Describe("CloudNativePG policies", func() {
+		It("recreates a deleted policy", func() {
+			tenant := uniqueTenant()
+			ns := "tenant-" + tenant
+			create(tenant, tlmv1alpha1.PlanFree)
+			expectReason(tenant, metav1.ConditionTrue, tlmv1alpha1.ExtendedNamespaceReasonReady)
+
+			np := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: egressPolicy}}
+			Expect(k8sClient.Delete(ctx, np)).To(Succeed())
+			Eventually(func() bool { return exists(&networkingv1.NetworkPolicy{ObjectMeta: np.ObjectMeta}) }, timeout, interval).Should(BeTrue())
+		})
+
+		It("follows a change of the API server address in every tenant", func() {
+			tenant := uniqueTenant()
+			ns := "tenant-" + tenant
+			create(tenant, tlmv1alpha1.PlanFree)
+			expectReason(tenant, metav1.ConditionTrue, tlmv1alpha1.ExtendedNamespaceReasonReady)
+
+			slice := apiServerSlice()
+			orig := slice.DeepCopy()
+			DeferCleanup(func() { Expect(k8sClient.Update(ctx, restoreSlice(orig))).To(Succeed()) })
+			slice.Endpoints = []discoveryv1.Endpoint{{Addresses: []string{"10.200.0.7", "10.200.0.3"}}}
+			Expect(k8sClient.Update(ctx, slice)).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				np := &networkingv1.NetworkPolicy{}
+				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: egressPolicy}, np)).To(Succeed())
+				g.Expect(egressTargets(np)).To(Equal([]string{
+					fmt.Sprintf("10.200.0.3/32:%d", *slice.Ports[0].Port), fmt.Sprintf("10.200.0.7/32:%d", *slice.Ports[0].Port)}))
+			}, timeout, interval).Should(Succeed())
+		})
+
+		It("reports APIServerEndpointsUnavailable and applies nothing when the slice has no address", func() {
+			tenant := uniqueTenant()
+			ns := "tenant-" + tenant
+			slice := apiServerSlice()
+			orig := slice.DeepCopy()
+			DeferCleanup(func() { Expect(k8sClient.Update(ctx, restoreSlice(orig))).To(Succeed()) })
+			slice.Endpoints = nil
+			Expect(k8sClient.Update(ctx, slice)).To(Succeed())
+
+			create(tenant, tlmv1alpha1.PlanFree)
+			expectReason(tenant, metav1.ConditionFalse, reasonAPIServerEndpointsUnavailable)
+			Expect(exists(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}})).To(BeFalse())
+
+			Expect(k8sClient.Update(ctx, restoreSlice(orig))).To(Succeed())
+			expectReason(tenant, metav1.ConditionTrue, tlmv1alpha1.ExtendedNamespaceReasonReady)
 		})
 	})
 

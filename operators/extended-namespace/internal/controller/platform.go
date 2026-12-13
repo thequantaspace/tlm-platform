@@ -53,6 +53,17 @@ const (
 	otlpHTTPPort         = 4318
 	dnsPort              = 53
 
+	// CloudNativePG is platform infrastructure; its operator manages Postgres pods in tenant namespaces (ADR 0001 decision 28).
+	cnpgNamespace    = "cnpg-system"
+	labelCNPGCluster = "cnpg.io/cluster"
+	cnpgOperatorName = "cloudnative-pg"
+	cnpgStatusPort   = 8000
+	postgresPort     = 5432
+
+	// apiServerSlice* name the EndpointSlice the API server publishes for the kubernetes Service.
+	apiServerSliceNamespace = "default"
+	apiServerSliceName      = "kubernetes"
+
 	issuerName = "platform-ca"
 
 	certDuration    = "2160h" // 90 days

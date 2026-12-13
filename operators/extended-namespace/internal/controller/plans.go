@@ -40,13 +40,13 @@ func resources(cpu, memory string) corev1.ResourceList {
 	}
 }
 
-// planTable holds the sizes of ADR 0001 decision 21. A new plan is a new row.
+// planTable holds the sizes of ADR 0001 decisions 21 and 29. A new plan is a new row.
 var planTable = map[tlmv1alpha1.Plan]planSizing{
 	tlmv1alpha1.PlanFree: {
 		quota: corev1.ResourceList{
 			corev1.ResourceRequestsCPU:            resource.MustParse("1"),
 			corev1.ResourceRequestsMemory:         resource.MustParse("1536Mi"),
-			corev1.ResourceLimitsCPU:              resource.MustParse("2"),
+			corev1.ResourceLimitsCPU:              resource.MustParse("3"),
 			corev1.ResourceLimitsMemory:           resource.MustParse("3Gi"),
 			corev1.ResourcePods:                   resource.MustParse("16"),
 			corev1.ResourcePersistentVolumeClaims: resource.MustParse("1"),
@@ -62,7 +62,7 @@ var planTable = map[tlmv1alpha1.Plan]planSizing{
 		quota: corev1.ResourceList{
 			corev1.ResourceRequestsCPU:            resource.MustParse("2"),
 			corev1.ResourceRequestsMemory:         resource.MustParse("4Gi"),
-			corev1.ResourceLimitsCPU:              resource.MustParse("4"),
+			corev1.ResourceLimitsCPU:              resource.MustParse("6"),
 			corev1.ResourceLimitsMemory:           resource.MustParse("8Gi"),
 			corev1.ResourcePods:                   resource.MustParse("30"),
 			corev1.ResourcePersistentVolumeClaims: resource.MustParse("3"),

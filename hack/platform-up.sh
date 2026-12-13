@@ -32,6 +32,9 @@ TEMPO_CHART="oci://ghcr.io/grafana-community/helm-charts/tempo"
 OTEL_COLLECTOR_VERSION="0.184.3"
 OTEL_COLLECTOR_CHART="oci://ghcr.io/open-telemetry/opentelemetry-helm-charts/opentelemetry-collector"
 OBSERVABILITY_NAMESPACE="platform-observability"
+CNPG_VERSION="1.31.0"
+CNPG_URL="https://github.com/cloudnative-pg/cloudnative-pg/releases/download/v${CNPG_VERSION}/cnpg-${CNPG_VERSION}.yaml"
+CNPG_NAMESPACE="cnpg-system"
 PROMETHEUS_TARGET_QUERY='up{namespace="platform-observability",service="otel-collector"} == 1'
 WAIT_TIMEOUT="${WAIT_TIMEOUT:-300s}"
 
@@ -187,8 +190,22 @@ install_crds() {
   k wait --for=condition=Established "${crds[@]}" --timeout="${WAIT_TIMEOUT}"
 }
 
-# Builds the operator images, loads them into kind and applies config/<name>.
+# CloudNativePG is platform infrastructure: the data-store operators of an app create its Clusters.
+install_cnpg() {
+  log "installing CloudNativePG ${CNPG_VERSION}"
+  # Server-side apply: the CRDs exceed the client-side annotation size limit.
+  k apply --server-side --force-conflicts -f "${CNPG_URL}"
+  k -n "${CNPG_NAMESPACE}" wait --for=condition=Available deploy/cnpg-controller-manager \
+    --timeout="${WAIT_TIMEOUT}"
+  k wait --for=condition=Established crd/clusters.postgresql.cnpg.io crd/databases.postgresql.cnpg.io \
+    --timeout="${WAIT_TIMEOUT}"
+  # Needs the PodMonitor CRD from kube-prometheus-stack, which install_observability has installed.
+  k apply --server-side --force-conflicts -f "${ROOT}/deploy/platform/observability/cnpg-podmonitor.yaml"
+}
+
+# Installs CloudNativePG, then builds the operator images, loads them into kind and applies config/<name>.
 install_operators() {
+  install_cnpg
   log "installing the TLM operators"
   "${ROOT}/hack/deploy-operator.sh" extended-namespace
 }
