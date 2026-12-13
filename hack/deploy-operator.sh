@@ -53,9 +53,13 @@ content_tag() {
 # True when every kind node already has the image.
 image_on_all_nodes() {
   local image="$1" node
+  local nodes
+  # "kind get nodes" exits 0 with no output for a cluster that does not exist, so we check for that.
+  nodes="$(kind get nodes --name "${CLUSTER_NAME}")"
+  [[ -n "${nodes}" ]] || die "kind cluster '${CLUSTER_NAME}' has no nodes; check CLUSTER_NAME and that the cluster is up"
   while read -r node; do
     docker exec "${node}" crictl inspecti "docker.io/library/${image}" >/dev/null 2>&1 || return 1
-  done < <(kind get nodes --name "${CLUSTER_NAME}")
+  done <<<"${nodes}"
 }
 
 # Tags the dev image with the content tag and loads it into kind. A rerun with an unchanged image
