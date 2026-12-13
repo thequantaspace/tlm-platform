@@ -51,6 +51,12 @@ Before writing any code, we reviewed `docs/architecture.md`, `docs/proposals/ten
 
 15. **We make feature keys equal blueprint names, which are lowercase.** Kubernetes rejects `metadata.name: videoCalls`, because object names must be lowercase RFC 1123 subdomains, and we confirmed this on kind. The video blueprint and its Tenant feature key both become `video-calls`. Platform feature keys such as `crossTenantCommunication` aren't object names, so they keep their spelling.
 
+16. **Each service trusts the `ca.crt` in its own certificate Secret.** cert-manager writes `tls.crt`, `tls.key` and `ca.crt` into every certificate Secret it issues, and `platform-ca` signs every certificate directly with the root CA, so `ca.crt` is the root CA certificate. A service mounts its one Secret and has everything mutual TLS needs. We add no trust-manager and copy no CA into tenant namespaces. This holds while one root signs everything; decision 17 records what that costs.
+
+17. **We don't rotate the root CA.** cert-manager renews every service certificate before it expires, but the 10-year root CA in `platform-root-ca` has no rotation process. Replacing it safely needs a trust bundle with both roots and a staged reissue, which a demo cluster that lives for days doesn't need. We record it as a known limitation. If TLM targets long-lived clusters, we add a trust bundle and revisit decision 16 at the same time.
+
+18. **We don't connect tenant namespaces to the shared PKI over the network.** cert-manager is a controller: it reads `Certificate` objects through the Kubernetes API and writes Secrets, and no service ever connects to it. A tenant namespace therefore gets no `ExternalName` Service for the PKI and no egress rule to `platform-pki`. Opening that path would let every tenant reach the namespace that holds the root CA key, for traffic no one sends. The `ExternalName` Service and egress rule for the OpenTelemetry Collector stay, because services send it traces.
+
 ## Consequences
 
 - The ServiceBlueprint CRD gains `spec.ingress`, plus `spec.parameters`, the parameter schema the video blueprint already uses.
@@ -63,3 +69,5 @@ Before writing any code, we reviewed `docs/architecture.md`, `docs/proposals/ten
 - Platform readiness installs Envoy Gateway, the shared GatewayClass and the shared Gateway, and `platform-check` verifies them with a real request.
 - The video blueprint and feature key are `video-calls`.
 - Both repositories carry `LICENSE`, `NOTICE` and Apache-2.0 file headers.
+- Service charts mount one certificate Secret per service, and use its `ca.crt` to verify peers.
+- The extended namespace operator creates no PKI `ExternalName` Service and no egress rule to `platform-pki`.

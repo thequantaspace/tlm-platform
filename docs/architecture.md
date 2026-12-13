@@ -67,9 +67,9 @@ Every tenant runs in its own namespace, `tenant-<name>`. Kubernetes already has 
 | Namespace | `tenant-<name>`, labelled `tlm.quantaspace.com/tenant: <name>` and `tlm.quantaspace.com/plan: <plan>`. Pod Security Admission is set to `restricted`. The shared Gateway accepts HTTPRoutes only from namespaces that carry the tenant label. |
 | ServiceAccounts | One per service, so each service runs with its own identity. |
 | RBAC | A minimal Role and RoleBinding for each service account. |
-| NetworkPolicies | Deny all by default. Then allow traffic within the namespace, from the Envoy Gateway proxy pods in `envoy-gateway-system` and from Prometheus, and egress to the shared PKI, the OpenTelemetry Collector and cluster DNS. |
-| Certificates | One cert-manager Certificate per service from `platform-ca`, plus the CA bundle. |
-| Service connections | `ExternalName` Services that point to the shared PKI and the Collector. |
+| NetworkPolicies | Deny all by default. Then allow traffic within the namespace, from the Envoy Gateway proxy pods in `envoy-gateway-system` and from Prometheus, and egress to the OpenTelemetry Collector and cluster DNS. Services request certificates through the Kubernetes API, so no rule opens a path to `platform-pki`. |
+| Certificates | One cert-manager Certificate per service from `platform-ca`. Its Secret holds the service's certificate, key and `ca.crt`, the root CA certificate the service uses to verify peers. |
+| Service connections | An `ExternalName` Service that points to the Collector. |
 | ResourceQuota and LimitRange | Sized by plan, so a free tenant can't exhaust cluster capacity. |
 
 The service list comes from the blueprints that apply to the tenant. A new blueprint service gets its service account, RBAC and certificate with no change to this operator.
@@ -80,9 +80,8 @@ All traffic between services is encrypted with mutual TLS. A shared PKI, built o
 
 - **Issuer**: cert-manager runs in `platform-pki` with a root CA. That CA backs a cluster-wide `ClusterIssuer` called `platform-ca`.
 - **Per-tenant certificates**: the extended namespace operator creates a cert-manager `Certificate` for each service in `tenant-<name>`, issued by `platform-ca`. cert-manager stores them as Secrets and rotates them before they expire.
-- **Trust**: every service mounts the CA bundle, so it can verify the certificate presented by any peer, including services in other tenants when crossTenantCommunication is on.
-- **Network policy**: the extended namespace operator adds a NetworkPolicy that allows egress from the tenant's auth service to `platform-pki`. The full policy set is listed under Prerequisites per tenant namespace.
-- **Service connection**: an `ExternalName` Service in each tenant namespace points to the shared PKI endpoint, so services reach it by a stable local name.
+- **Trust**: every service mounts its own certificate Secret and verifies peers against the `ca.crt` in it, which is the root CA certificate. That covers services in other tenants too, when crossTenantCommunication is on, because one root signs every certificate. The root CA isn't rotated; see ADR 0001 decisions 16 and 17.
+- **No network path to the PKI**: cert-manager works through the Kubernetes API, and no service connects to it. Tenant namespaces get no `ExternalName` Service for the PKI and no egress rule to `platform-pki`, so nothing in a tenant can reach the namespace that holds the root CA key. See ADR 0001 decision 18.
 
 The shared PKI is installed once per cluster, before any tenant is created. It lives under `deploy/platform/pki`.
 
