@@ -76,6 +76,8 @@ Before writing any code, we reviewed `docs/architecture.md`, `docs/proposals/ten
 
 22. **Tenants can't reach each other in milestone 3.** The default-deny NetworkPolicies block traffic between tenant namespaces, which also blocks crossTenantCommunication. The extended namespace operator doesn't know a tenant's features, so the tenant operator, which does, opens a path for eligible tenants in milestone 6. Both operators run in the `tlm-system` namespace.
 
+23. **Each tenant gets one host, and real deployments get public certificates.** A tenant lives at `<subdomain>.<rootDomain>`, and its services share that host, routed by path. We keep this over a host per service (`app.<tenant>.<rootDomain>`, `auth.<tenant>.<rootDomain>`) because a wildcard certificate covers one DNS level: one `*.<rootDomain>` certificate on the shared Gateway serves every tenant, while a host per service would need a certificate and a Gateway listener for every tenant. The repository's default root domain stays `127.0.0.1.nip.io`, and a deployment sets its own, for example `tlm.example.com` with a wildcard DNS record pointing at the cluster. `platform-ca` stays private and signs only the internal mutual-TLS certificates. For a real domain, milestone 6 adds a second ClusterIssuer for a public ACME CA such as Let's Encrypt, using the DNS-01 challenge, because a local cluster can't answer HTTP-01 and only DNS-01 issues wildcards. The DNS provider's API credentials live only in a Kubernetes Secret that the person installing the platform creates.
+
 ## Consequences
 
 - The ServiceBlueprint CRD gains `spec.ingress`, plus `spec.parameters`, the parameter schema the video blueprint already uses.
@@ -92,3 +94,4 @@ Before writing any code, we reviewed `docs/architecture.md`, `docs/proposals/ten
 - The extended namespace operator creates no PKI `ExternalName` Service and no egress rule to `platform-pki`.
 - The ExtendedNamespace CRD gains a DNS-label rule on `spec.services` items and an immutability rule on `spec.tenantName`.
 - Milestone 4 charts use the ServiceAccount named after their blueprint, set `automountServiceAccountToken: false`, mount `<blueprint>-tls`, and fit the plan's LimitRange.
+- Milestone 6 adds an optional public ACME ClusterIssuer (DNS-01) and issues the shared Gateway's `*.<rootDomain>` certificate from it when a real root domain is configured; `platform-ca` keeps issuing it for `127.0.0.1.nip.io`.

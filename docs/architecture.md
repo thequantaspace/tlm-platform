@@ -271,7 +271,7 @@ Adopters add features by registering new blueprints. See Extensibility: ServiceB
 
 - Go, Kubebuilder (controller-runtime), API group `tlm.quantaspace.com`, version `v1alpha1`, kind `Tenant`, cluster-scoped.
 - Microservices: small HTTP services in any language (Go, Python or Rust), each with `/healthz` and `/readyz`, each built into its own container image from the nexus repo. TLM depends only on the images, never on the language.
-- Ingress: Envoy Gateway and the Gateway API locally, with one shared Gateway, an HTTPRoute per tenant, and wildcard DNS such as `*.127.0.0.1.nip.io` for the demo.
+- Ingress: Envoy Gateway and the Gateway API locally, with one shared Gateway, an HTTPRoute per tenant, and wildcard DNS such as `*.127.0.0.1.nip.io` for the demo. A deployment on a real domain points a wildcard DNS record at the cluster and gets the Gateway's certificate from a public ACME CA through the DNS-01 challenge (ADR 0001 decision 23).
 - Email: send through a local Mailpit/MailHog container for the demo.
 - Tests: envtest for controller tests, plus an e2e script on kind.
 

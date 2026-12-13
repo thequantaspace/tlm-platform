@@ -19,7 +19,7 @@ Status legend: Not started / In progress / In review / Verified / Blocked.
 
 ## Open questions
 
-Design gaps found before milestone 1 are settled in docs/adr/0001-design-clarifications.md (decisions 1–22).
+Design gaps found before milestone 1 are settled in docs/adr/0001-design-clarifications.md (decisions 1–23).
 
 1. Blueprint names `video-calls` and `video.calls` map to the same condition `VideoCallsServiceReady`; whether the milestone 7 webhook rejects such collisions.
 2. Opening a network path between tenants for crossTenantCommunication is decided in milestone 6 (ADR 0001 decision 22).
