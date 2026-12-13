@@ -57,6 +57,25 @@ Before writing any code, we reviewed `docs/architecture.md`, `docs/proposals/ten
 
 18. **We don't connect tenant namespaces to the shared PKI over the network.** cert-manager is a controller: it reads `Certificate` objects through the Kubernetes API and writes Secrets, and no service ever connects to it. A tenant namespace therefore gets no `ExternalName` Service for the PKI and no egress rule to `platform-pki`. Opening that path would let every tenant reach the namespace that holds the root CA key, for traffic no one sends. The `ExternalName` Service and egress rule for the OpenTelemetry Collector stay, because services send it traces.
 
+19. **We validate ExtendedNamespace service names and pin its tenant.** Each `spec.services` entry becomes a ServiceAccount, Role, RoleBinding and Certificate name, so the schema requires a lowercase DNS label of at most 63 characters. `spec.tenantName` decides which namespace the operator manages, so a CEL rule makes it immutable; repointing it would orphan one namespace and adopt another.
+
+20. **Per-service Roles grant nothing, and charts mount Secrets through the pod spec.** Granting a service account read access to even its own TLS Secret would require the extended namespace operator to read every Secret in the cluster, including the root CA key in `platform-pki`, because Kubernetes only lets you grant permissions you hold. The grant would also be unused: the kubelet mounts Secrets into pods without any service-account permission, and the tenant NetworkPolicies block egress to the API server. So each service keeps its own ServiceAccount and an empty Role and RoleBinding, which a later service that needs API access can extend through its blueprint, and charts set `automountServiceAccountToken: false`.
+
+21. **We size tenant quotas for a small kind cluster.** The docs ask for a ResourceQuota and LimitRange sized by plan but give no numbers, so we start small and revisit once the milestone 4 stub services report real usage. The values live in one Go table in the extended namespace operator:
+
+    | Value | free | subscription |
+    | --- | --- | --- |
+    | quota `requests.cpu` / `requests.memory` | 1 / 1536Mi | 2 / 4Gi |
+    | quota `limits.cpu` / `limits.memory` | 2 / 3Gi | 4 / 8Gi |
+    | quota `pods` | 10 | 30 |
+    | quota `persistentvolumeclaims` / `requests.storage` | 1 / 2560Mi | 3 / 10Gi |
+    | quota `services.loadbalancers` / `services.nodeports` | 0 / 0 | 0 / 0 |
+    | LimitRange `defaultRequest` cpu / memory | 25m / 32Mi | 50m / 64Mi |
+    | LimitRange `default` cpu / memory | 250m / 128Mi | 500m / 256Mi |
+    | LimitRange `max` cpu / memory | 500m / 512Mi | 1 / 1Gi |
+
+22. **Tenants can't reach each other in milestone 3.** The default-deny NetworkPolicies block traffic between tenant namespaces, which also blocks crossTenantCommunication. The extended namespace operator doesn't know a tenant's features, so the tenant operator, which does, opens a path for eligible tenants in milestone 6. Both operators run in the `tlm-system` namespace.
+
 ## Consequences
 
 - The ServiceBlueprint CRD gains `spec.ingress`, plus `spec.parameters`, the parameter schema the video blueprint already uses.
@@ -71,3 +90,5 @@ Before writing any code, we reviewed `docs/architecture.md`, `docs/proposals/ten
 - Both repositories carry `LICENSE`, `NOTICE` and Apache-2.0 file headers.
 - Service charts mount one certificate Secret per service, and use its `ca.crt` to verify peers.
 - The extended namespace operator creates no PKI `ExternalName` Service and no egress rule to `platform-pki`.
+- The ExtendedNamespace CRD gains a DNS-label rule on `spec.services` items and an immutability rule on `spec.tenantName`.
+- Milestone 4 charts use the ServiceAccount named after their blueprint, set `automountServiceAccountToken: false`, mount `<blueprint>-tls`, and fit the plan's LimitRange.

@@ -188,7 +188,7 @@ Credentials for both data stores live only in Kubernetes Secrets in the tenant's
 
 - **Postgres**: CloudNativePG generates a Secret for each application database: `pg-auth-app`, `pg-workspace-app` and `pg-messaging-app`. Each holds the host, port, database, username and password.
 - **Redis**: the Redis Helm operator generates a random password at install and stores it in the Secret `redis-auth`, along with the host and port.
-- **Consumption**: each service's Helm chart mounts only the Secrets it needs, as environment variables. The service account RBAC from the extended namespace operator allows reading only those Secrets.
+- **Consumption**: each service's Helm chart mounts only the Secrets it needs, as environment variables or volumes. The kubelet mounts them, so service accounts need no Secret permissions, and the extended namespace operator gives each one an empty Role (ADR 0001 decision 20).
 - **Readiness**: a data store blueprint reports Ready only once its Secret exists, so dependent services never start without credentials.
 
 ### Default blueprints
