@@ -38,6 +38,7 @@ help: ## Display this help.
 .PHONY: manifests
 manifests: controller-gen ## Generate CustomResourceDefinition objects.
 	"$(CONTROLLER_GEN)" crd paths="./api/..." output:crd:artifacts:config=config/crd/bases
+	"$(CONTROLLER_GEN)" rbac:roleName=tlm-extended-namespace-operator paths="./operators/extended-namespace/..." output:rbac:artifacts:config=config/extended-namespace/rbac
 
 .PHONY: generate
 generate: controller-gen ## Generate code containing DeepCopy, DeepCopyInto, and DeepCopyObject method implementations.
@@ -74,6 +75,19 @@ build: manifests generate fmt vet ## Compile every package.
 	go build ./...
 
 ##@ Deployment
+
+OPERATOR ?= extended-namespace
+
+# Default host: the Docker bridge resolver on this VM refuses Go's DNS queries, so "go mod download" fails on the bridge.
+DOCKER_BUILD_NETWORK ?= host
+
+.PHONY: docker-build
+docker-build: ## Build the operator image (OPERATOR=extended-namespace).
+	docker build --network $(DOCKER_BUILD_NETWORK) -f operators/$(OPERATOR)/Dockerfile -t tlm-$(OPERATOR)-operator:dev .
+
+.PHONY: deploy
+deploy: manifests ## Build, load and deploy the operator on the kind cluster.
+	hack/deploy-operator.sh $(OPERATOR)
 
 ifndef ignore-not-found
   ignore-not-found = false

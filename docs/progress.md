@@ -8,7 +8,7 @@ Status legend: Not started / In progress / In review / Verified / Blocked.
 |---|-----------|--------|-------|---------|
 | 1 | Scaffold the repo, plus the Tenant, ExtendedNamespace and ServiceBlueprint APIs | Verified | Senior Software Engineer | Kubebuilder scaffold, the Tenant, ExtendedNamespace and ServiceBlueprint APIs with schema validation, envtest suite, and minimal platform-up/platform-check (kind, Calico, Envoy Gateway); amended with ADR decisions 11–15. |
 | 2 | Install the shared PKI: cert-manager, the root CA and the `platform-ca` ClusterIssuer | Verified | Senior Platform Engineer, Senior DevOps Engineer | cert-manager v1.21.3, root CA and platform-ca ClusterIssuer, HTTPS on the shared Gateway, and the observability stack (kube-prometheus-stack, OTel Collector, Tempo, Grafana) with no alerting. |
-| 3 | Build the extended namespace operator: the namespace, service accounts, network policies, the PKI connection and certificates | In progress | Senior Software Engineer | Go operator for the extended namespace. |
+| 3 | Build the extended namespace operator: the namespace, service accounts, network policies, the PKI connection and certificates | Verified | Senior Software Engineer, Senior Platform Engineer | Extended namespace operator in tlm-system: namespace with tenant/plan labels and restricted PSA, per-service ServiceAccount, empty Role, RoleBinding and Certificate, default-deny NetworkPolicies, Collector ExternalName, and plan-sized quota and limits. |
 | 4 | Write the six stub services, their Dockerfiles and their Helm charts | Not started | Senior Platform Engineer | Six stub services with Dockerfiles and charts, built in the nexus repo as stubs per ADR 0001. |
 | 5 | Build one Helm operator per service kind, plus the default ServiceBlueprints | Not started | Senior Platform Engineer | One Helm operator per service kind and the default blueprints, built in the nexus repo as stubs per ADR 0001. |
 | 6 | Build the tenant reconciler: the ExtendedNamespace, blueprint resolution, ordering by dependsOn, the child CRs, the tenant's HTTPRoute and the status roll-up | Not started | Senior Software Engineer | Tenant reconciler with blueprint resolution, dependsOn ordering, an HTTPRoute on the shared Gateway, and per-blueprint ServiceReady conditions rolling up into TenantReady. |
@@ -22,9 +22,12 @@ Status legend: Not started / In progress / In review / Verified / Blocked.
 Design gaps found before milestone 1 are settled in docs/adr/0001-design-clarifications.md (decisions 1–22).
 
 1. Blueprint names `video-calls` and `video.calls` map to the same condition `VideoCallsServiceReady`; whether the milestone 7 webhook rejects such collisions.
+2. Opening a network path between tenants for crossTenantCommunication is decided in milestone 6 (ADR 0001 decision 22).
 
 ## Known limitations
 
 On single-node kind, slow etcd disk writes during the install burst can stall the control plane briefly; leader-elected components restart once and recover.
 
 The root CA isn't rotated; cert-manager renews service certificates, but replacing the root needs a trust bundle we haven't built (ADR 0001 decision 17).
+
+On a host without Docker buildx, deploying an operator image to kind flattens it first, because the legacy builder's images can't be exported whole.

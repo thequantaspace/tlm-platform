@@ -24,13 +24,29 @@ import (
 // ExtendedNamespaceConditionReady is the condition type that reports readiness.
 const ExtendedNamespaceConditionReady = "Ready"
 
+// Reasons of the ExtendedNamespace Ready condition.
+const (
+	// ExtendedNamespaceReasonReady means the namespace and every prerequisite are ready.
+	ExtendedNamespaceReasonReady = "Ready"
+	// ExtendedNamespaceReasonNamespaceConflict means tenant-<tenantName> exists and another object controls it.
+	ExtendedNamespaceReasonNamespaceConflict = "NamespaceConflict"
+	// ExtendedNamespaceReasonApplyFailed means an apply or prune call failed.
+	ExtendedNamespaceReasonApplyFailed = "ApplyFailed"
+	// ExtendedNamespaceReasonNamespaceNotReady means the namespace is not Active.
+	ExtendedNamespaceReasonNamespaceNotReady = "NamespaceNotReady"
+	// ExtendedNamespaceReasonCertificatesNotReady means a service certificate is not Ready.
+	ExtendedNamespaceReasonCertificatesNotReady = "CertificatesNotReady"
+)
+
 // ExtendedNamespaceSpec defines the desired state of an ExtendedNamespace.
 type ExtendedNamespaceSpec struct {
 	// TenantName is the owning Tenant; the namespace is tenant-<tenantName>, so it is a
 	// DNS label of at most 56 characters (63 minus the "tenant-" prefix).
+	// It cannot change after creation.
 	// +required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=56
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="tenantName is immutable"
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	TenantName string `json:"tenantName"`
 
@@ -38,10 +54,13 @@ type ExtendedNamespaceSpec struct {
 	// +required
 	Plan Plan `json:"plan"`
 
-	// Services are the names of the ServiceBlueprints that apply to the tenant.
+	// Services are the names of the ServiceBlueprints that apply to the tenant. Each becomes a
+	// ServiceAccount, Role, RoleBinding and Certificate name, so it is a DNS label.
 	// +optional
 	// +listType=set
 	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=63
+	// +kubebuilder:validation:items:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	Services []string `json:"services,omitempty"`
 }
 

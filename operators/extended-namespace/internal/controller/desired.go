@@ -1,0 +1,259 @@
+/*
+Copyright 2026 The TLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"fmt"
+
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	corev1ac "k8s.io/client-go/applyconfigurations/core/v1"
+	metav1ac "k8s.io/client-go/applyconfigurations/meta/v1"
+	networkingac "k8s.io/client-go/applyconfigurations/networking/v1"
+	rbacac "k8s.io/client-go/applyconfigurations/rbac/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	tlmv1alpha1 "github.com/thequantaspace/tlm-platform/api/v1alpha1"
+)
+
+// desiredState returns every object the ExtendedNamespace should own, Namespace first.
+func desiredState(en *tlmv1alpha1.ExtendedNamespace) ([]runtime.ApplyConfiguration, error) {
+	sizing, err := sizingFor(en.Spec.Plan)
+	if err != nil {
+		return nil, err
+	}
+	b := builder{en: en, ns: tenantNamespace(en.Spec.TenantName)}
+
+	out := []runtime.ApplyConfiguration{b.namespace()}
+	for _, svc := range en.Spec.Services {
+		out = append(out, b.serviceAccount(svc), b.role(svc), b.roleBinding(svc), b.certificate(svc))
+	}
+	out = append(out, b.networkPolicies()...)
+	out = append(out, b.collectorService(), b.resourceQuota(sizing), b.limitRange(sizing))
+	return out, nil
+}
+
+type builder struct {
+	en *tlmv1alpha1.ExtendedNamespace
+	ns string
+}
+
+func (b builder) labels(extra ...string) map[string]string {
+	l := map[string]string{
+		labelManagedBy: fieldOwner,
+		labelTenant:    b.en.Spec.TenantName,
+	}
+	for i := 0; i+1 < len(extra); i += 2 {
+		l[extra[i]] = extra[i+1]
+	}
+	return l
+}
+
+func (b builder) serviceLabels(svc string) map[string]string {
+	return b.labels(labelService, svc)
+}
+
+func (b builder) ownerRef() *metav1ac.OwnerReferenceApplyConfiguration {
+	return metav1ac.OwnerReference().
+		WithAPIVersion(tlmv1alpha1.GroupVersion.String()).
+		WithKind("ExtendedNamespace").
+		WithName(b.en.Name).
+		WithUID(b.en.UID).
+		WithController(true).
+		WithBlockOwnerDeletion(true)
+}
+
+func (b builder) namespace() *corev1ac.NamespaceApplyConfiguration {
+	return corev1ac.Namespace(b.ns).
+		WithLabels(b.labels(
+			labelPlan, string(b.en.Spec.Plan),
+			labelPSAEnforce, psaLevel,
+			labelPSAEnforceVersion, psaVersion,
+		)).
+		WithOwnerReferences(b.ownerRef())
+}
+
+func (b builder) serviceAccount(svc string) *corev1ac.ServiceAccountApplyConfiguration {
+	return corev1ac.ServiceAccount(svc, b.ns).
+		WithLabels(b.serviceLabels(svc)).
+		WithOwnerReferences(b.ownerRef())
+}
+
+// role has no rules: ADR 0001 decision 20.
+func (b builder) role(svc string) *rbacac.RoleApplyConfiguration {
+	return rbacac.Role(svc, b.ns).
+		WithLabels(b.serviceLabels(svc)).
+		WithOwnerReferences(b.ownerRef())
+}
+
+func (b builder) roleBinding(svc string) *rbacac.RoleBindingApplyConfiguration {
+	return rbacac.RoleBinding(svc, b.ns).
+		WithLabels(b.serviceLabels(svc)).
+		WithOwnerReferences(b.ownerRef()).
+		WithRoleRef(rbacac.RoleRef().WithAPIGroup("rbac.authorization.k8s.io").WithKind("Role").WithName(svc)).
+		WithSubjects(rbacac.Subject().WithKind("ServiceAccount").WithName(svc).WithNamespace(b.ns))
+}
+
+func (b builder) certificate(svc string) runtime.ApplyConfiguration {
+	labels := make(map[string]any)
+	for k, v := range b.serviceLabels(svc) {
+		labels[k] = v
+	}
+	obj := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": certificateGVK.GroupVersion().String(),
+		keyKind:      certificateGVK.Kind,
+		"metadata": map[string]any{
+			keyName:     svc,
+			"namespace": b.ns,
+			"labels":    labels,
+			"ownerReferences": []any{map[string]any{
+				"apiVersion":         tlmv1alpha1.GroupVersion.String(),
+				keyKind:              "ExtendedNamespace",
+				keyName:              b.en.Name,
+				"uid":                string(b.en.UID),
+				"controller":         true,
+				"blockOwnerDeletion": true,
+			}},
+		},
+		"spec": map[string]any{
+			"secretName": svc + "-tls",
+			"dnsNames": []any{
+				svc,
+				fmt.Sprintf("%s.%s.svc", svc, b.ns),
+				fmt.Sprintf("%s.%s.svc.cluster.local", svc, b.ns),
+			},
+			"duration":    certDuration,
+			"renewBefore": certRenewBefore,
+			"usages":      []any{"digital signature", "server auth", "client auth"},
+			"privateKey": map[string]any{
+				"algorithm":      "ECDSA",
+				"size":           int64(256),
+				"rotationPolicy": "Always",
+			},
+			"secretTemplate": map[string]any{"labels": labels},
+			"issuerRef": map[string]any{
+				"group": "cert-manager.io",
+				keyKind: "ClusterIssuer",
+				keyName: issuerName,
+			},
+		},
+	}}
+	return client.ApplyConfigurationFromUnstructured(obj)
+}
+
+func (b builder) networkPolicy(name string, types ...networkingv1.PolicyType) *networkingac.NetworkPolicyApplyConfiguration {
+	return networkingac.NetworkPolicy(name, b.ns).
+		WithLabels(b.labels()).
+		WithOwnerReferences(b.ownerRef()).
+		WithSpec(networkingac.NetworkPolicySpec().
+			WithPodSelector(metav1ac.LabelSelector()).
+			WithPolicyTypes(types...))
+}
+
+func podsIn(namespace string, podLabels map[string]string) *networkingac.NetworkPolicyPeerApplyConfiguration {
+	return networkingac.NetworkPolicyPeer().
+		WithNamespaceSelector(metav1ac.LabelSelector().WithMatchLabels(map[string]string{labelNamespaceName: namespace})).
+		WithPodSelector(metav1ac.LabelSelector().WithMatchLabels(podLabels))
+}
+
+func port(protocol corev1.Protocol, number int) *networkingac.NetworkPolicyPortApplyConfiguration {
+	return networkingac.NetworkPolicyPort().WithProtocol(protocol).WithPort(intstr.FromInt32(int32(number))) //nolint:gosec // constants
+}
+
+func (b builder) networkPolicies() []runtime.ApplyConfiguration {
+	both := []networkingv1.PolicyType{networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress}
+	ingress := []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}
+	egress := []networkingv1.PolicyType{networkingv1.PolicyTypeEgress}
+
+	sameNS := networkingac.NetworkPolicyPeer().WithPodSelector(metav1ac.LabelSelector())
+
+	allowSame := b.networkPolicy("allow-same-namespace", both...)
+	allowSame.Spec.WithIngress(networkingac.NetworkPolicyIngressRule().WithFrom(sameNS))
+	allowSame.Spec.WithEgress(networkingac.NetworkPolicyEgressRule().WithTo(sameNS))
+
+	envoy := b.networkPolicy("allow-from-envoy-gateway", ingress...)
+	envoy.Spec.WithIngress(networkingac.NetworkPolicyIngressRule().WithFrom(podsIn(envoyNamespace, map[string]string{
+		labelAppName:                  "envoy",
+		"app.kubernetes.io/component": "proxy",
+	})))
+
+	prometheus := b.networkPolicy("allow-from-prometheus", ingress...)
+	prometheus.Spec.WithIngress(networkingac.NetworkPolicyIngressRule().WithFrom(podsIn(observabilityNS, map[string]string{
+		labelAppName: "prometheus",
+	})))
+
+	otel := b.networkPolicy("allow-egress-otel-collector", egress...)
+	otel.Spec.WithEgress(networkingac.NetworkPolicyEgressRule().
+		WithTo(podsIn(observabilityNS, map[string]string{
+			labelAppName:                 "opentelemetry-collector",
+			"app.kubernetes.io/instance": "otel-collector",
+		})).
+		WithPorts(port(corev1.ProtocolTCP, otlpGRPCPort), port(corev1.ProtocolTCP, otlpHTTPPort)))
+
+	dns := b.networkPolicy("allow-egress-dns", egress...)
+	dns.Spec.WithEgress(networkingac.NetworkPolicyEgressRule().
+		WithTo(podsIn(kubeSystemNamespace, map[string]string{"k8s-app": "kube-dns"})).
+		WithPorts(port(corev1.ProtocolUDP, dnsPort), port(corev1.ProtocolTCP, dnsPort)))
+
+	return []runtime.ApplyConfiguration{
+		b.networkPolicy("default-deny", both...),
+		allowSame, envoy, prometheus, otel, dns,
+	}
+}
+
+func (b builder) collectorService() *corev1ac.ServiceApplyConfiguration {
+	return corev1ac.Service(collectorName, b.ns).
+		WithLabels(b.labels()).
+		WithOwnerReferences(b.ownerRef()).
+		WithSpec(corev1ac.ServiceSpec().
+			WithType(corev1.ServiceTypeExternalName).
+			WithExternalName(collectorExternalDNS).
+			WithPorts(
+				corev1ac.ServicePort().WithName("otlp").WithPort(otlpGRPCPort).WithProtocol(corev1.ProtocolTCP),
+				corev1ac.ServicePort().WithName("otlp-http").WithPort(otlpHTTPPort).WithProtocol(corev1.ProtocolTCP),
+			))
+}
+
+func (b builder) resourceQuota(s planSizing) *corev1ac.ResourceQuotaApplyConfiguration {
+	return corev1ac.ResourceQuota(quotaName, b.ns).
+		WithLabels(b.labels()).
+		WithOwnerReferences(b.ownerRef()).
+		WithSpec(corev1ac.ResourceQuotaSpec().WithHard(s.quota))
+}
+
+func (b builder) limitRange(s planSizing) *corev1ac.LimitRangeApplyConfiguration {
+	return corev1ac.LimitRange(limitRangeName, b.ns).
+		WithLabels(b.labels()).
+		WithOwnerReferences(b.ownerRef()).
+		WithSpec(corev1ac.LimitRangeSpec().WithLimits(corev1ac.LimitRangeItem().
+			WithType(corev1.LimitTypeContainer).
+			WithDefaultRequest(s.defaultRequest).
+			WithDefault(s.defaultLimit).
+			WithMax(s.max)))
+}
+
+// serviceSet returns the service names as a set.
+func serviceSet(services []string) map[string]struct{} {
+	set := make(map[string]struct{}, len(services))
+	for _, s := range services {
+		set[s] = struct{}{}
+	}
+	return set
+}

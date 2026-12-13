@@ -22,6 +22,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -73,6 +74,35 @@ var _ = Describe("ExtendedNamespace validation", func() {
 		})
 	})
 
+	Context("services", func() {
+		It("accepts a 63-character DNS label", func() {
+			expectValid(extendedNamespaceWithName("long-service", set([]any{strings.Repeat("a", 63)}, "spec", "services")))
+		})
+	})
+
+	Context("tenantName immutability", func() {
+		It("rejects a change of tenantName and names the field", func() {
+			createForReal(extendedNamespaceWithName("immutable"))
+
+			ns := &tlmv1alpha1.ExtendedNamespace{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "immutable"}, ns)).To(Succeed())
+			ns.Spec.TenantName = "other"
+			err := k8sClient.Update(ctx, ns)
+			Expect(err).To(HaveOccurred())
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected an Invalid error, got: %v", err)
+			Expect(err.Error()).To(ContainSubstring("spec.tenantName"))
+		})
+
+		It("still accepts a change of plan", func() {
+			createForReal(extendedNamespaceWithName("plan-change"))
+
+			ns := &tlmv1alpha1.ExtendedNamespace{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "plan-change"}, ns)).To(Succeed())
+			ns.Spec.Plan = tlmv1alpha1.PlanFree
+			Expect(k8sClient.Update(ctx, ns)).To(Succeed())
+		})
+	})
+
 	Context("invalid objects", func() {
 		DescribeTable("are rejected and name the offending field",
 			func(field string, m mutation) {
@@ -85,6 +115,10 @@ var _ = Describe("ExtendedNamespace validation", func() {
 			Entry("5 unknown plan", "spec.plan", set("gold", "spec", "plan")),
 			Entry("6 empty service name", "spec.services[0]", set([]any{""}, "spec", "services")),
 			Entry("7 duplicate services", "spec.services", set([]any{"a", "a"}, "spec", "services")),
+			Entry("8 uppercase service name", "spec.services[0]", set([]any{"Echo"}, "spec", "services")),
+			Entry("9 dotted service name", "spec.services[0]", set([]any{"video.calls"}, "spec", "services")),
+			Entry("10 service name with leading dash", "spec.services[0]", set([]any{"-echo"}, "spec", "services")),
+			Entry("11 64-character service name", "spec.services[0]", set([]any{strings.Repeat("a", 64)}, "spec", "services")),
 		)
 	})
 })

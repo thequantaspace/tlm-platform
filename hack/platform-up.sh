@@ -187,6 +187,12 @@ install_crds() {
   k wait --for=condition=Established "${crds[@]}" --timeout="${WAIT_TIMEOUT}"
 }
 
+# Builds the operator images, loads them into kind and applies config/<name>.
+install_operators() {
+  log "installing the TLM operators"
+  "${ROOT}/hack/deploy-operator.sh" extended-namespace
+}
+
 main() {
   preflight
   create_cluster
@@ -196,6 +202,7 @@ main() {
   install_gateway
   install_observability
   install_crds
+  install_operators
   log "running platform-check"
   CLUSTER_NAME="${CLUSTER_NAME}" "${ROOT}/hack/platform-check.sh"
 }

@@ -163,6 +163,7 @@ main() {
   for crd in "${CRD_NAMES[@]}"; do
     run_check "CRD ${crd} established" check_crd_established "${crd}"
   done
+  run_check "tlm-extended-namespace-operator available" check_deployment_available tlm-system tlm-extended-namespace-operator
   if [[ "${FAILED}" -ne 0 ]]; then
     echo "platform-check: FAILED"
     exit 1

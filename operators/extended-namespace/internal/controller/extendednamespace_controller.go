@@ -1,0 +1,172 @@
+/*
+Copyright 2026 The TLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package controller reconciles ExtendedNamespaces into tenant namespaces.
+package controller
+
+import (
+	"context"
+	"fmt"
+
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+
+	tlmv1alpha1 "github.com/thequantaspace/tlm-platform/api/v1alpha1"
+)
+
+// Reconciler reconciles an ExtendedNamespace into tenant-<tenantName> and its prerequisites.
+type Reconciler struct {
+	client.Client
+	// APIReader reads the Namespace live, so the check right after an apply sees the new object.
+	APIReader client.Reader
+}
+
+// +kubebuilder:rbac:groups=tlm.quantaspace.com,resources=extendednamespaces,verbs=get;list;watch
+// +kubebuilder:rbac:groups=tlm.quantaspace.com,resources=extendednamespaces/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=tlm.quantaspace.com,resources=extendednamespaces/finalizers,verbs=update
+// +kubebuilder:rbac:groups="",resources=namespaces;services;resourcequotas;limitranges,verbs=get;list;watch;create;patch
+// +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;patch;delete
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles;rolebindings,verbs=get;list;watch;create;patch;delete
+// +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;patch
+// +kubebuilder:rbac:groups=cert-manager.io,resources=certificates,verbs=get;list;watch;create;patch;delete
+
+// Reconcile drives the cluster toward the state described by one ExtendedNamespace.
+func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	en := &tlmv1alpha1.ExtendedNamespace{}
+	if err := r.Get(ctx, req.NamespacedName, en); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if !en.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
+
+	cond, err := r.converge(ctx, en)
+	if err != nil {
+		cond = notReady(en.Generation, tlmv1alpha1.ExtendedNamespaceReasonApplyFailed, err.Error())
+		if statusErr := r.writeStatus(ctx, en, cond); statusErr != nil {
+			logf.FromContext(ctx).Error(statusErr, "writing ApplyFailed status")
+		}
+		return ctrl.Result{}, err
+	}
+	if err := r.writeStatus(ctx, en, cond); err != nil {
+		return ctrl.Result{}, err
+	}
+	logf.FromContext(ctx).V(1).Info("reconciled", "ready", cond.Status, "reason", cond.Reason)
+	return ctrl.Result{}, nil
+}
+
+// converge applies the desired state and returns the Ready condition it observes.
+func (r *Reconciler) converge(ctx context.Context, en *tlmv1alpha1.ExtendedNamespace) (metav1.Condition, error) {
+	nsName := tenantNamespace(en.Spec.TenantName)
+
+	existing := &corev1.Namespace{}
+	switch err := r.APIReader.Get(ctx, types.NamespacedName{Name: nsName}, existing); {
+	case err == nil:
+		if !metav1.IsControlledBy(existing, en) {
+			return notReady(en.Generation, tlmv1alpha1.ExtendedNamespaceReasonNamespaceConflict,
+				fmt.Sprintf("namespace %s exists and is not controlled by this ExtendedNamespace", nsName)), nil
+		}
+	case !apierrors.IsNotFound(err):
+		return metav1.Condition{}, err
+	}
+
+	desired, err := desiredState(en)
+	if err != nil {
+		return metav1.Condition{}, err
+	}
+	if err := r.apply(ctx, desired[:1]); err != nil {
+		return metav1.Condition{}, err
+	}
+
+	ns := &corev1.Namespace{}
+	if err := r.APIReader.Get(ctx, types.NamespacedName{Name: nsName}, ns); err != nil {
+		return metav1.Condition{}, err
+	}
+	if ns.Status.Phase != corev1.NamespaceActive {
+		return readyCondition(en.Generation, ns.Status.Phase, en.Spec.Services, nil), nil
+	}
+
+	if err := r.apply(ctx, desired[1:]); err != nil {
+		return metav1.Condition{}, err
+	}
+	if err := r.prune(ctx, en); err != nil {
+		return metav1.Condition{}, err
+	}
+
+	certs := certificateList()
+	if err := r.List(ctx, certs, client.InNamespace(nsName)); err != nil {
+		return metav1.Condition{}, err
+	}
+	return readyCondition(en.Generation, ns.Status.Phase, en.Spec.Services, certs.Items), nil
+}
+
+func (r *Reconciler) apply(ctx context.Context, objs []runtime.ApplyConfiguration) error {
+	for _, ac := range objs {
+		if err := r.Apply(ctx, ac, client.FieldOwner(fieldOwner), client.ForceOwnership); err != nil {
+			return fmt.Errorf("applying desired state: %w", err)
+		}
+	}
+	return nil
+}
+
+// writeStatus patches the status only when it differs from the stored one.
+func (r *Reconciler) writeStatus(ctx context.Context, en *tlmv1alpha1.ExtendedNamespace, cond metav1.Condition) error {
+	old := en.DeepCopy()
+	en.Status.ObservedGeneration = en.Generation
+	meta.SetStatusCondition(&en.Status.Conditions, cond)
+	if equality.Semantic.DeepEqual(old.Status, en.Status) {
+		return nil
+	}
+	if err := r.Status().Patch(ctx, en, client.MergeFrom(old)); err != nil {
+		return err
+	}
+	if prev := meta.FindStatusCondition(old.Status.Conditions, cond.Type); prev == nil ||
+		prev.Status != cond.Status || prev.Reason != cond.Reason || prev.Message != cond.Message {
+		logf.FromContext(ctx).Info("ready condition changed", "status", cond.Status, "reason", cond.Reason, "message", cond.Message)
+	}
+	return nil
+}
+
+// SetupWithManager registers the reconciler and the watches on everything it owns.
+func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
+	cert := &unstructured.Unstructured{}
+	cert.SetGroupVersionKind(certificateGVK)
+
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&tlmv1alpha1.ExtendedNamespace{}).
+		Owns(&corev1.Namespace{}).
+		Owns(&corev1.ServiceAccount{}).
+		Owns(&corev1.Service{}).
+		Owns(&corev1.ResourceQuota{}).
+		Owns(&corev1.LimitRange{}).
+		Owns(&rbacv1.Role{}).
+		Owns(&rbacv1.RoleBinding{}).
+		Owns(&networkingv1.NetworkPolicy{}).
+		Owns(cert).
+		Named("extendednamespace").
+		Complete(r)
+}
