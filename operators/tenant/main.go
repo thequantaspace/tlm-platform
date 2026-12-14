@@ -17,6 +17,7 @@ limitations under the License.
 package main
 
 import (
+	"crypto/tls"
 	"flag"
 	"os"
 
@@ -26,20 +27,42 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	ctrlwebhook "sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	tlmv1alpha1 "github.com/thequantaspace/tlm-platform/api/v1alpha1"
+	"github.com/thequantaspace/tlm-platform/operators/tenant/internal/admission"
 	"github.com/thequantaspace/tlm-platform/operators/tenant/internal/config"
 	"github.com/thequantaspace/tlm-platform/operators/tenant/internal/controller"
 	"github.com/thequantaspace/tlm-platform/operators/tenant/internal/ingress"
+	"github.com/thequantaspace/tlm-platform/operators/tenant/internal/webhook"
 )
 
+// The metrics endpoint authenticates and authorizes every scrape.
+// +kubebuilder:rbac:groups=authentication.k8s.io,resources=tokenreviews,verbs=create
+// +kubebuilder:rbac:groups=authorization.k8s.io,resources=subjectaccessreviews,verbs=create
+
+// tlsOptions apply to the webhook and metrics servers: TLS 1.3 (ADR 0001 decision 24), and HTTP/1.1
+// only, which keeps them clear of the HTTP/2 stream-reset CVEs.
+func tlsOptions() []func(*tls.Config) {
+	return []func(*tls.Config){func(c *tls.Config) {
+		c.MinVersion = tls.VersionTLS13
+		c.NextProtos = []string{"http/1.1"}
+	}}
+}
+
 func main() {
-	var probeAddr, metricsAddr string
+	var probeAddr, metricsAddr, certDir string
+	var webhookPort int
 	var leaderElect bool
 	var opts config.Options
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "Address the health probe endpoint binds to.")
-	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "Address the metrics endpoint binds to; 0 disables it.")
+	flag.StringVar(&metricsAddr, "metrics-bind-address", "0",
+		"Address the HTTPS metrics endpoint binds to; 0 disables it.")
+	flag.IntVar(&webhookPort, "webhook-port", 9443, "Port the validating webhook server listens on.")
+	flag.StringVar(&certDir, "webhook-cert-dir", "/tmp/k8s-webhook-server/serving-certs",
+		"Directory holding tls.crt and tls.key, for the webhook server and the metrics endpoint.")
 	flag.BoolVar(&leaderElect, "leader-elect", false, "Enable leader election for the manager.")
 	flag.StringVar(&opts.ConfigFile, "config-file", "/etc/tlm-tenant/config.yaml", "Path of the configuration file.")
 	flag.StringVar(&opts.RootDomain, "root-domain", os.Getenv("TLM_ROOT_DOMAIN"),
@@ -65,8 +88,19 @@ func main() {
 	utilruntime.Must(tlmv1alpha1.AddToScheme(scheme))
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
-		Scheme:                 scheme,
-		Metrics:                metricsserver.Options{BindAddress: metricsAddr},
+		Scheme: scheme,
+		Metrics: metricsserver.Options{
+			BindAddress:    metricsAddr,
+			SecureServing:  true,
+			FilterProvider: filters.WithAuthenticationAndAuthorization,
+			CertDir:        certDir,
+			TLSOpts:        tlsOptions(),
+		},
+		WebhookServer: ctrlwebhook.NewServer(ctrlwebhook.Options{
+			Port:    webhookPort,
+			CertDir: certDir,
+			TLSOpts: tlsOptions(),
+		}),
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         leaderElect,
 		LeaderElectionID:       "tenant.tlm.quantaspace.com",
@@ -75,6 +109,12 @@ func main() {
 	})
 	if err != nil {
 		setupLog.Error(err, "creating manager")
+		os.Exit(1)
+	}
+
+	ctx := ctrl.SetupSignalHandler()
+	if err := admission.IndexSubdomain(ctx, mgr.GetFieldIndexer()); err != nil {
+		setupLog.Error(err, "indexing Tenants by subdomain")
 		os.Exit(1)
 	}
 
@@ -92,17 +132,30 @@ func main() {
 		setupLog.Error(err, "setting up controller")
 		os.Exit(1)
 	}
+	if err := webhook.Setup(mgr, mgr.GetClient(), cfg.Plans); err != nil {
+		setupLog.Error(err, "setting up webhooks")
+		os.Exit(1)
+	}
+	cacheReady := &webhook.CacheReadiness{Cache: mgr.GetCache()}
+	if err := mgr.Add(cacheReady); err != nil {
+		setupLog.Error(err, "adding the cache readiness check")
+		os.Exit(1)
+	}
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		setupLog.Error(err, "adding healthz check")
 		os.Exit(1)
 	}
-	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
-		setupLog.Error(err, "adding readyz check")
+	if err := mgr.AddReadyzCheck("webhook", mgr.GetWebhookServer().StartedChecker()); err != nil {
+		setupLog.Error(err, "adding the webhook readyz check")
+		os.Exit(1)
+	}
+	if err := mgr.AddReadyzCheck("cache", cacheReady.Check); err != nil {
+		setupLog.Error(err, "adding the cache readyz check")
 		os.Exit(1)
 	}
 
 	setupLog.Info("starting manager", "rootDomain", cfg.RootDomain, "readinessKinds", len(cfg.ReadinessKinds))
-	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
+	if err := mgr.Start(ctx); err != nil {
 		setupLog.Error(err, "running manager")
 		os.Exit(1)
 	}

@@ -1,0 +1,26 @@
+# Copyright 2026 The TLM Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Test blueprint for milestone 7 AC 20: one number (bounds 0 to 1), one string and one boolean parameter.
+# optIn and a made-up kind with no CRD, so it never applies unless a Tenant enables it.
+apiVersion: tlm.quantaspace.com/v1alpha1
+kind: ServiceBlueprint
+metadata:
+  name: e2e-param-types
+  labels:
+    tlm.quantaspace.com/e2e: "true"
+spec:
+  target: {apiVersion: e2e.example.test/v1alpha1, kind: E2eWidget}
+  eligibility:
+    plans: [free, subscription]
+  defaultEnablement: optIn
+  parameters:
+    ratio: {type: number, default: 0.5, minimum: 0, maximum: 1}
+    label: {type: string, default: x}
+    flag: {type: boolean, default: true}
+  valueMapping:
+    tenantName: tenant.name
+    ratio: features.e2e-param-types.parameters.ratio
+    label: features.e2e-param-types.parameters.label
+    flag: features.e2e-param-types.parameters.flag
+  readiness: {condition: Deployed}

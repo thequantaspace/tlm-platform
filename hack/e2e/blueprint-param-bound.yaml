@@ -1,0 +1,23 @@
+# Copyright 2026 The TLM Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Test blueprint for milestone 7 AC 30 and decision 43: a bounded parameter whose child kind IS served, through
+# the test CRD in e2e-gadget-crd.yaml. The e2e lowers the maximum below a stored Tenant's value and expects
+# E2eBoundedServiceReady=False/ParameterInvalid with the child left as it was.
+apiVersion: tlm.quantaspace.com/v1alpha1
+kind: ServiceBlueprint
+metadata:
+  name: e2e-bounded
+  labels:
+    tlm.quantaspace.com/e2e: "true"
+spec:
+  target: {apiVersion: e2e.example.test/v1alpha1, kind: E2eGadget}
+  eligibility:
+    plans: [free, subscription]
+  defaultEnablement: optIn
+  parameters:
+    limit: {type: integer, default: 10, minimum: 1, maximum: 100}
+  valueMapping:
+    tenantName: tenant.name
+    limit: features.e2e-bounded.parameters.limit
+  readiness: {condition: Ready}

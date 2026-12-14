@@ -49,6 +49,9 @@ const (
 	ReasonTargetKindNotServed     = "TargetKindNotServed"
 	ReasonDependenciesNotReady    = "DependenciesNotReady"
 	ReasonChildConflict           = "ChildConflict"
+	// ReasonParameterInvalid means a Tenant parameter breaks the blueprint's parameter schema, which
+	// happens only when the blueprint changed after the Tenant was admitted.
+	ReasonParameterInvalid = "ParameterInvalid"
 )
 
 // Reasons of TenantReady.
@@ -70,12 +73,14 @@ var failureReasons = map[string]bool{
 	ReasonValueMappingFailed:                  true,
 	ReasonTargetKindNotServed:                 true,
 	ReasonChildConflict:                       true,
+	ReasonParameterInvalid:                    true,
 	readiness.ReasonIrreconcilable:            true,
 	readiness.ReasonManifestUnreadable:        true,
 	ingress.ReasonPathConflict:                true,
 	ingress.ReasonRouteNotAccepted:            true,
 	ingress.ReasonBackendTLSPolicyNotAccepted: true,
 	ingress.ReasonRouteConflict:               true,
+	ingress.ReasonSubdomainConflict:           true,
 }
 
 // IsFailure reports whether reason is a failure rather than a wait.

@@ -36,6 +36,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -101,7 +102,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	r.logUnknownFeatures(ctx, t, run.catalog)
 
 	in, err := run.converge(ctx)
-	if statusErr := r.writeStatus(ctx, t, in); statusErr != nil {
+	url := "https://" + t.Spec.Subdomain + "." + r.Config.RootDomain
+	if run.subdomainHeldBy != "" {
+		url = ""
+	}
+	if statusErr := r.writeStatus(ctx, t, in, url); statusErr != nil {
 		return ctrl.Result{}, errors.Join(err, statusErr)
 	}
 	// Our own status write doesn't trigger a reconcile, so we come back for the unblocked dependents.
@@ -125,6 +130,9 @@ type run struct {
 	applicable []string
 	isApplic   map[string]bool
 	invalid    map[string]error
+	unmet      []blueprint.UnmetDependency
+	// subdomainHeldBy names the older Tenant that holds this Tenant's subdomain, if any.
+	subdomainHeldBy string
 
 	targets   map[string]schema.GroupVersionKind
 	targetErr map[string]readiness.Result
@@ -138,8 +146,9 @@ type run struct {
 	// namespaceNotOurs is set when another owner controls the Tenant's ExtendedNamespace, so
 	// nothing in tenant-<t> is read as ours.
 	namespaceNotOurs bool
-	// unpersisted is set when a dependency turned ServiceReady in this reconcile. Its dependents wait
-	// until the status records it, so no child CR predates its dependency's ServiceReady transition.
+	// unpersisted is set when NamespaceReady or a dependency's ServiceReady turned True in this
+	// reconcile. What it unblocks waits until the status records it, so no child CR or route predates
+	// the transition that allowed it.
 	unpersisted bool
 
 	errs      []error
@@ -151,7 +160,6 @@ func newRun(r *Reconciler, t *tlmv1alpha1.Tenant, items []tlmv1alpha1.ServiceBlu
 		r: r, t: t,
 		catalog:   make(map[string]*tlmv1alpha1.ServiceBlueprint, len(items)),
 		isApplic:  map[string]bool{},
-		invalid:   map[string]error{},
 		targets:   map[string]schema.GroupVersionKind{},
 		targetErr: map[string]readiness.Result{},
 		cycleOf:   map[string][]string{},
@@ -161,15 +169,10 @@ func newRun(r *Reconciler, t *tlmv1alpha1.Tenant, items []tlmv1alpha1.ServiceBlu
 	for i := range items {
 		rn.catalog[items[i].Name] = &items[i]
 	}
-	for _, name := range slices.Sorted(maps.Keys(rn.catalog)) {
-		ok, err := blueprint.Applies(rn.catalog[name], t)
-		if err != nil {
-			rn.invalid[name] = err
-		}
-		if ok {
-			rn.applicable = append(rn.applicable, name)
-			rn.isApplic[name] = true
-		}
+	res := blueprint.Resolve(rn.catalog, t)
+	rn.applicable, rn.invalid, rn.unmet = res.Applicable, res.InvalidSelector, res.Unmet
+	for _, name := range rn.applicable {
+		rn.isApplic[name] = true
 	}
 	return rn
 }
@@ -192,6 +195,9 @@ func (rn *run) converge(ctx context.Context) (rollup.Inputs, error) {
 	in.Namespace, in.DesiredChanged, err = rn.r.applyExtendedNamespace(ctx, t, existingEN, rn.applicable, kinds)
 	rn.addErr(err)
 	nsReady := in.Namespace.Status == metav1.ConditionTrue
+	if nsReady && !meta.IsStatusConditionTrue(t.Status.Conditions, tlmv1alpha1.TenantConditionNamespaceReady) {
+		nsReady, rn.unpersisted = false, true
+	}
 	rn.namespaceNotOurs = in.Namespace.Reason == rollup.ReasonNamespaceConflict
 
 	rn.walk(ctx, nsReady)
@@ -207,12 +213,20 @@ func (rn *run) converge(ctx context.Context) (rollup.Inputs, error) {
 		}
 	}
 
-	if nsReady {
+	holder, err := rn.r.subdomainHolder(ctx, t)
+	switch {
+	case err != nil:
+		rn.addErr(err)
+		in.Ingress = rollup.Condition(tlmv1alpha1.TenantConditionIngressReady, false, rollup.ReasonApplyFailed, err.Error(), t.Generation)
+	case holder != t.Name:
+		rn.subdomainHeldBy = holder
+		in.Ingress = rn.yieldSubdomain(ctx, holder)
+	case nsReady:
 		cond, inProgress, err := rn.r.reconcileIngress(ctx, t, rn.declaresIngress(), rn.routed())
 		in.IngressInProgress = inProgress
 		rn.addErr(err)
 		in.Ingress = cond
-	} else {
+	default:
 		cond, inProgress, err := rn.r.observeIngress(ctx, t, rn.declaresIngress() && !rn.namespaceNotOurs)
 		rn.addErr(err)
 		in.Ingress, in.IngressInProgress = cond, inProgress
@@ -350,6 +364,14 @@ func (rn *run) service(ctx context.Context, name string, nsReady bool) readiness
 		rn.configErr = true
 		return failed(rollup.ReasonChildConflict, id+" exists and is not controlled by this Tenant")
 	}
+	// The webhook admits only valid parameters, so this catches a blueprint changed afterwards. We
+	// leave an existing child as it is rather than pass the invalid value on.
+	paramPath := field.NewPath("spec", "features").Key(name).Child("parameters")
+	if errs := blueprint.CheckParameters(paramPath, bp, rn.t.Spec.Features[name].Parameters); len(errs) > 0 {
+		rn.configErr = true
+		rn.children[name] = found
+		return failed(rollup.ReasonParameterInvalid, "parameters: "+errs.ToAggregate().Error())
+	}
 
 	desired := desiredChild(rn.t, name, gvk, spec)
 	waiting := []string{tlmv1alpha1.TenantConditionNamespaceReady}
@@ -398,9 +420,9 @@ func (rn *run) staticChecks(name string) (readiness.Result, bool) {
 		rn.configErr = true
 		return failed(rollup.ReasonDependencyCycle, "dependsOn cycle: "+strings.Join(c, ", ")), true
 	}
-	for _, dep := range slices.Sorted(slices.Values(rn.catalog[name].Spec.DependsOn)) {
-		if !rn.isApplic[dep] {
-			return failed(rollup.ReasonDependencyNotApplicable, fmt.Sprintf("depends on %s, which does not apply to this tenant", dep)), true
+	for _, u := range rn.unmet {
+		if u.Dependent == name {
+			return failed(rollup.ReasonDependencyNotApplicable, fmt.Sprintf("depends on %s, which does not apply to this tenant", u.Dependency)), true
 		}
 	}
 	return readiness.Result{}, false
@@ -462,9 +484,9 @@ func (rn *run) routed() []ingress.RoutedService {
 // writeStatus patches the Tenant status only when it differs from the stored one. t was read live,
 // and the patch carries its resourceVersion, so a newer write makes it fail and retry instead of
 // being overwritten or compared against a stale copy.
-func (r *Reconciler) writeStatus(ctx context.Context, t *tlmv1alpha1.Tenant, in rollup.Inputs) error {
+func (r *Reconciler) writeStatus(ctx context.Context, t *tlmv1alpha1.Tenant, in rollup.Inputs, url string) error {
 	old := t.DeepCopy()
-	rollup.Apply(&t.Status, in, "https://"+t.Spec.Subdomain+"."+r.Config.RootDomain)
+	rollup.Apply(&t.Status, in, url)
 	if equality.Semantic.DeepEqual(old.Status, t.Status) {
 		return nil
 	}
@@ -476,8 +498,9 @@ func (r *Reconciler) writeStatus(ctx context.Context, t *tlmv1alpha1.Tenant, in 
 	return nil
 }
 
-// logUnknownFeatures logs, once per Tenant generation, feature keys that name no blueprint.
-// Rejecting them is the milestone 7 webhook's job.
+// logUnknownFeatures logs, once per Tenant generation, feature keys that name no blueprint. The
+// webhook rejects them, but a Tenant admitted while no webhook ran, or before a blueprint was
+// deleted, can still carry them.
 func (r *Reconciler) logUnknownFeatures(ctx context.Context, t *tlmv1alpha1.Tenant, catalog map[string]*tlmv1alpha1.ServiceBlueprint) {
 	var unknown []string
 	for key := range t.Spec.Features {

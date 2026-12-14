@@ -1,0 +1,7 @@
+{"metadata": {"name": "beta", "generation": 2},
+ "spec": {"subdomain": "shared"},
+ "status": {"observedGeneration": 2, "phase": "Degraded",
+  "conditions": [
+   {"type": "NamespaceReady", "status": "True", "reason": "NamespaceReady", "message": "namespace tenant-beta and its prerequisites are ready", "observedGeneration": 2},
+   {"type": "IngressReady", "status": "False", "reason": "SubdomainConflict", "message": "subdomain shared is held by Tenant alpha, which was created first; this Tenant gets no HTTPRoute until alpha is deleted", "observedGeneration": 2},
+   {"type": "TenantReady", "status": "False", "reason": "SubdomainConflict", "message": "ingress is not ready", "observedGeneration": 2}]}}

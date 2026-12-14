@@ -17,6 +17,8 @@
 # Usage: hack/deploy-operator.sh <name>      (extended-namespace or tenant)
 # The image tag is the first 12 hex digits of the image ID, so an unchanged build deploys
 # nothing new. Safe to rerun.
+# When config/<name> renders a ValidatingWebhookConfiguration (the tenant operator, milestone 7),
+# we return only once the API server reaches the webhooks: see wait_for_tenant_webhooks.
 # Env: TLM_ROOT_DOMAIN, for tenant only: replaces the default rootDomain in its ConfigMap.
 set -euo pipefail
 
@@ -27,6 +29,16 @@ DOCKER_BUILD_NETWORK="${DOCKER_BUILD_NETWORK:-host}"
 OPERATOR_NAMESPACE="tlm-system"
 DEFAULT_ROOT_DOMAIN="127.0.0.1.nip.io"
 CONFIG_HASH_ANNOTATION="tlm.quantaspace.com/config-hash"
+# The tenant operator's webhook objects (milestone 7 brief, sections 1.2 and 2.1).
+WEBHOOK_CONFIG="tlm-tenant-operator"
+WEBHOOK_SERVICE="tlm-tenant-operator"
+WEBHOOK_PORT="9443"
+WEBHOOK_CERTIFICATES=(tlm-tenant-operator-ca tlm-tenant-operator-serving)
+TENANT_WEBHOOK="vtenant.tlm.quantaspace.com"
+BLUEPRINT_WEBHOOK="vserviceblueprint.tlm.quantaspace.com"
+# The denials the probes below must get: brief section 4 T-feature-unknown and section 5.3 B-vm-ref.
+TENANT_PROBE_DENIAL='spec.features[tlm-webhook-probe-unknown]: Invalid value: "tlm-webhook-probe-unknown": no ServiceBlueprint has this name'
+BLUEPRINT_PROBE_DENIAL='spec.valueMapping[x]: Invalid value: "tenant.nope": unknown reference "tenant.nope"'
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONTEXT="kind-${CLUSTER_NAME}"
@@ -105,14 +117,36 @@ render_root_domain() {
   sed "s|${line//./\\.}|rootDomain: \"${TLM_ROOT_DOMAIN}\"|" <<<"${rendered}"
 }
 
-apply_manifests() {
+# Prints config/<name> as we apply it: the content-tagged image and, for tenant, the root domain.
+render_manifests() {
   local name="$1" image="$2" rendered
   rendered="$(kubectl kustomize "${ROOT}/config/${name}")"
   grep -q "image: tlm-${name}-operator:dev" <<<"${rendered}" ||
     die "config/${name} has no image tlm-${name}-operator:dev to replace"
   rendered="$(render_root_domain "${name}" "${rendered}")"
-  sed "s|image: tlm-${name}-operator:dev|image: ${image}|" <<<"${rendered}" |
-    k apply --server-side --force-conflicts -f -
+  sed "s|image: tlm-${name}-operator:dev|image: ${image}|" <<<"${rendered}"
+}
+
+has_webhook_configuration() { grep -q '^kind: ValidatingWebhookConfiguration$' <<<"$1"; }
+
+# The cainjector owns caBundle. A rendered caBundle would make our forced apply take the field over
+# and blank it on every rerun, which under failurePolicy Fail refuses every Tenant write.
+check_webhook_manifests() {
+  local name="$1" rendered="$2" object
+  has_webhook_configuration "${rendered}" || return 0
+  [[ "${name}" == tenant ]] ||
+    die "config/${name} renders a ValidatingWebhookConfiguration, but only the tenant operator's webhooks have a readiness wait"
+  ! grep -q 'caBundle:' <<<"${rendered}" || die "config/${name} renders a caBundle; leave it to the cert-manager cainjector"
+  for object in "name: ${WEBHOOK_CONFIG}" "name: ${TENANT_WEBHOOK}" "name: ${BLUEPRINT_WEBHOOK}" \
+    "cert-manager.io/inject-ca-from: ${OPERATOR_NAMESPACE}/tlm-tenant-operator-serving" \
+    "${WEBHOOK_CERTIFICATES[@]/#/name: }"; do
+    grep -qF "${object}" <<<"${rendered}" ||
+      die "config/${name} has no '${object}'; the webhook wait expects the milestone 7 names"
+  done
+}
+
+apply_manifests() {
+  k apply --server-side --force-conflicts -f - <<<"$1"
 }
 
 # An operator that reads its ConfigMap once at startup (the tenant operator, decision 6) must
@@ -128,20 +162,141 @@ roll_on_config_change() {
     -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"${CONFIG_HASH_ANNOTATION}\":\"${hash}\"}}}}}"
 }
 
+# Polls a check function until it succeeds or WAIT_TIMEOUT passes. The function prints its
+# reason on failure; we show the last one in the error.
+poll() {
+  local what="$1" deadline=$((SECONDS + ${WAIT_TIMEOUT%s})) reason
+  shift
+  until reason="$("$@" 2>&1)"; do
+    ((SECONDS < deadline)) || die "${what} after ${WAIT_TIMEOUT}: ${reason//$'\n'/ }"
+    sleep 3
+  done
+}
+
+# Every webhook in the configuration has a caBundle. We never print the bundle itself.
+webhook_ca_bundles_set() {
+  local out names=() line
+  out="$(k get "validatingwebhookconfiguration/${WEBHOOK_CONFIG}" \
+    -o 'jsonpath={range .webhooks[*]}{.name} {.clientConfig.caBundle}{"\n"}{end}')" || return 1
+  while read -r line; do
+    [[ -n "${line}" ]] || continue
+    [[ "${line}" == *" "?* ]] || { echo "webhook ${line% *} has an empty caBundle"; return 1; }
+    names+=("${line%% *}")
+  done <<<"${out}"
+  [[ " ${names[*]} " == *" ${TENANT_WEBHOOK} "* && " ${names[*]} " == *" ${BLUEPRINT_WEBHOOK} "* ]] ||
+    { echo "webhooks '${names[*]}', want ${TENANT_WEBHOOK} and ${BLUEPRINT_WEBHOOK}"; return 1; }
+}
+
+# An EndpointSlice of the Service lists the webhook port and at least one ready address.
+webhook_endpoints_ready() {
+  local out
+  out="$(k -n "${OPERATOR_NAMESPACE}" get endpointslices -l "kubernetes.io/service-name=${WEBHOOK_SERVICE}" \
+    -o 'jsonpath={range .items[*]}{.ports[*].port}|{.endpoints[*].conditions.ready}{"\n"}{end}')" || return 1
+  grep -qE "(^| )${WEBHOOK_PORT}( [^|]*)?\|.*true" <<<"${out}" ||
+    { echo "Service ${WEBHOOK_SERVICE} has no ready endpoint on port ${WEBHOOK_PORT}"; return 1; }
+}
+
+# A Tenant whose only fault is an unknown feature key: only the webhook denies it.
+denied_tenant_probe() {
+  cat <<'YAML'
+apiVersion: tlm.quantaspace.com/v1alpha1
+kind: Tenant
+metadata:
+  name: tlm-webhook-probe
+spec:
+  displayName: Webhook probe
+  subdomain: tlm-webhook-probe
+  admin:
+    firstName: Webhook
+    lastName: Probe
+    email: probe@webhook-probe.test
+  features:
+    tlm-webhook-probe-unknown:
+      enabled: false
+YAML
+}
+
+# The same Tenant without the fault: the webhook must admit it, so it answers from a full cache.
+admitted_tenant_probe() { denied_tenant_probe | sed '/^  features:$/,$d'; }
+
+# A ServiceBlueprint whose only fault is a valueMapping reference the grammar refuses.
+denied_blueprint_probe() {
+  cat <<'YAML'
+apiVersion: tlm.quantaspace.com/v1alpha1
+kind: ServiceBlueprint
+metadata:
+  name: tlm-webhook-probe
+spec:
+  target:
+    apiVersion: tlm.quantaspace.com/v1alpha1
+    kind: WebhookProbe
+  eligibility:
+    plans: [free]
+  defaultEnablement: optIn
+  valueMapping:
+    x: tenant.nope
+  readiness:
+    condition: Ready
+YAML
+}
+
+# Server dry-runs persist nothing. The webhook answers a field error with reason Invalid, and
+# kubectl prints that as 'The <Kind> "<name>" is invalid: <field>: <message>', without the webhook's
+# name. So we match the field and the rule's own message, which only the webhook's Go code produces:
+# no CRD rule can see the catalog or parse a valueMapping reference.
+probe_denied() {
+  local probe="$1" expected="$2" out
+  if out="$("${probe}" | k create --dry-run=server -o name -f - 2>&1)"; then
+    echo "${probe} was admitted: ${out}"
+    return 1
+  fi
+  [[ "${out}" == *"${expected}"* ]] || { echo "${probe}: ${out}"; return 1; }
+}
+
+probe_admitted() {
+  local out
+  out="$(admitted_tenant_probe | k create --dry-run=server -o name -f - 2>&1)" ||
+    { echo "admitted_tenant_probe was refused: ${out}"; return 1; }
+}
+
+webhooks_answer() {
+  probe_denied denied_tenant_probe "${TENANT_PROBE_DENIAL}" &&
+    probe_denied denied_blueprint_probe "${BLUEPRINT_PROBE_DENIAL}" &&
+    probe_admitted
+}
+
+# The API server trusts the webhook's CA, reaches a ready pod and gets a full answer (brief 2.2).
+# Tenant and ServiceBlueprint writes wait on this; nothing before it writes either kind.
+wait_for_tenant_webhooks() {
+  log "waiting for the tenant operator's webhooks"
+  local certs=("${WEBHOOK_CERTIFICATES[@]/#/certificate/}")
+  k -n "${OPERATOR_NAMESPACE}" wait --for=condition=Ready "${certs[@]}" --timeout="${WAIT_TIMEOUT}" ||
+    die "webhook Certificates ${WEBHOOK_CERTIFICATES[*]} are not Ready after ${WAIT_TIMEOUT}; see 'kubectl -n ${OPERATOR_NAMESPACE} describe certificate'"
+  poll "the cainjector has not filled the caBundle of validatingwebhookconfiguration/${WEBHOOK_CONFIG}" webhook_ca_bundles_set
+  poll "Service ${OPERATOR_NAMESPACE}/${WEBHOOK_SERVICE} has no ready endpoint" webhook_endpoints_ready
+  poll "the webhooks do not answer server dry-runs as expected" webhooks_answer
+  log "webhooks ${TENANT_WEBHOOK} and ${BLUEPRINT_WEBHOOK} answer"
+}
+
 main() {
   [[ $# -eq 1 ]] || usage
-  local name="$1" image
+  local name="$1" image rendered
   [[ -f "${ROOT}/operators/${name}/Dockerfile" ]] || die "operators/${name}/Dockerfile not found"
   [[ -d "${ROOT}/config/${name}" ]] || die "config/${name} not found"
   log "building tlm-${name}-operator"
   build_image "${name}"
   image="$(content_tag "${name}")"
+  rendered="$(render_manifests "${name}" "${image}")"
+  check_webhook_manifests "${name}" "${rendered}"
   log "loading ${image} into kind cluster ${CLUSTER_NAME}"
   load_image "${name}" "${image}"
   log "applying config/${name}"
-  apply_manifests "${name}" "${image}"
+  apply_manifests "${rendered}"
   roll_on_config_change "${name}"
   k -n "${OPERATOR_NAMESPACE}" rollout status "deploy/tlm-${name}-operator" --timeout="${WAIT_TIMEOUT}"
+  if has_webhook_configuration "${rendered}"; then
+    wait_for_tenant_webhooks
+  fi
 }
 
 main "$@"

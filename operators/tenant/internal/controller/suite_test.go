@@ -36,6 +36,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	tlmv1alpha1 "github.com/thequantaspace/tlm-platform/api/v1alpha1"
+	"github.com/thequantaspace/tlm-platform/operators/tenant/internal/admission"
 	"github.com/thequantaspace/tlm-platform/operators/tenant/internal/config"
 	"github.com/thequantaspace/tlm-platform/operators/tenant/internal/ingress"
 )
@@ -105,6 +106,7 @@ var _ = BeforeSuite(func() {
 		},
 		Gateway: testGateway,
 	}
+	Expect(admission.IndexSubdomain(ctx, mgr.GetFieldIndexer())).To(Succeed())
 	Expect(reconciler.SetupWithManager(mgr)).To(Succeed())
 
 	go func() {

@@ -13,15 +13,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Milestone 6 end-to-end run of the tenant reconciler on the kind cluster.
+# End-to-end run of the tenant reconciler (milestone 6) and its webhooks (milestone 7) on the kind cluster.
 #
 # Usage: hack/tenant-e2e.sh [group ...]     or     hack/tenant-e2e.sh --self-test (offline helper tests)
 #   Groups, run in this order when none is given:
 #     contract provision state traffic mtls observability idempotency isolation plan catalog drift
-#     testblueprints deletion
-#   Each group writes one evidence file into .verification/m06-tenant-reconciler/ (40 to 54), and the run
-#   ends with 69-e2e-summary.txt, a PASS/FAIL tally. Every command we run is recorded on a line that
-#   starts with "$ ". In those lines "k" means "kubectl --context <context>".
+#     testblueprints deletion                       (milestone 6, unchanged: evidence 40 to 54)
+#     webhooks conflict                             (milestone 7, hack/e2e/m07-groups.sh: evidence 55 to 67)
+#   Each group writes its evidence files into the evidence directory, and the run ends with
+#   69-e2e-summary.txt, a PASS/FAIL tally. Every command we run is recorded on a line that starts with "$ ".
+#   In those lines "k" means "kubectl --context <context>".
 #
 # Environment:
 #   CLUSTER_NAME (tlm), KUBE_CONTEXT (kind-$CLUSTER_NAME), NEXUS_DIR (../nexus), TLM_ROOT_DOMAIN (127.0.0.1.nip.io)
@@ -31,10 +32,12 @@
 #   E2E_ORDER_SLACK_SECONDS (0)      tolerated seconds by which a child may precede its dependency's
 #                                    ServiceReady lastTransitionTime (AC 23); 0 is the strict criterion
 #   E2E_GATEWAY_SERVICE_NAME (tlm-gateway)  the service.name Envoy puts on its spans (AC 53)
-#   E2E_EVIDENCE_DIR (.verification/m06-tenant-reconciler)  where the evidence files go
+#   E2E_MILESTONE (m07-webhooks)     the .verification/ directory the evidence goes to by default
+#   E2E_EVIDENCE_DIR (.verification/$E2E_MILESTONE)  where the evidence files go
 #
 # Hygiene: the e2e reads Secrets only for their public ca.crt key (through a pipe, into a private temp file
-# or sha256sum) and, for AC 22, the pg-auth-app creationTimestamp. It never reads or decodes any other
+# or sha256sum), the webhook serving Secret's public tls.crt (its serial), and, for AC 22, the pg-auth-app
+# creationTimestamp. It never reads or decodes any other
 # Secret data. At the end we pattern-scan every evidence file and the collected tenant operator log for
 # secret-looking content (private keys, passwords, tokens, credentials in URIs, JWTs, long key=value runs),
 # and print only file:line positions of any hit, never the line.
@@ -46,7 +49,7 @@ CLUSTER_NAME="${CLUSTER_NAME:-tlm}"
 CONTEXT="${KUBE_CONTEXT:-kind-${CLUSTER_NAME}}"
 NEXUS_DIR="$(cd "${NEXUS_DIR:-${ROOT}/../nexus}" 2>/dev/null && pwd || echo "${NEXUS_DIR:-${ROOT}/../nexus}")"
 ROOT_DOMAIN="${TLM_ROOT_DOMAIN:-127.0.0.1.nip.io}"
-EVIDENCE_DIR="${E2E_EVIDENCE_DIR:-${ROOT}/.verification/m06-tenant-reconciler}"
+EVIDENCE_DIR="${E2E_EVIDENCE_DIR:-${ROOT}/.verification/${E2E_MILESTONE:-m07-webhooks}}"
 QUIET_SECONDS="${E2E_QUIET_SECONDS:-300}"
 RESTART_SETTLE="${E2E_RESTART_SETTLE_SECONDS:-60}"
 READY_TIMEOUT="${E2E_READY_TIMEOUT:-900}"
@@ -60,7 +63,8 @@ OP_SELECTOR=app.kubernetes.io/name=tlm-tenant-operator
 OBS_NS=platform-observability
 T1=acme   # deploy/samples/tenant-free.yaml
 T2=bravo  # hack/e2e/tenant-bravo.yaml
-ALL_GROUPS=(contract provision state traffic mtls observability idempotency isolation plan catalog drift testblueprints deletion)
+ALL_GROUPS=(contract provision state traffic mtls observability idempotency isolation plan catalog drift testblueprints deletion
+  webhooks conflict)
 
 # AC 46: "<method> <path> <service>" for every routed path, then the video-calls paths.
 # AC 40: "<service> <path type> <path> <port>" for every rule the tenant's HTTPRoutes must hold (D33).
@@ -493,6 +497,7 @@ scale_operator() {
 }
 
 cleanup() {
+  declare -F m07_cleanup >/dev/null && m07_cleanup
   if [[ -n "${PROBER_PID}" ]]; then
     rm -f "${TMP}/prober.on"
     kill "${PROBER_PID}" 2>/dev/null
@@ -505,6 +510,7 @@ cleanup() {
   rm -rf "${TMP}"
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM HUP   # so the EXIT trap restores what we changed
 
 # save_operator_log: appends the log (since the run started) of every current tenant operator pod that we
 # have not saved yet. We call it right before each pod is killed (AC 45, 61, 59) and at the end, so the
@@ -520,7 +526,8 @@ save_operator_log() {
 
 # secret_scan <file ...>: prints file:line of every line that looks like secret material, and never the line.
 # Patterns: a private key header; a password assignment; an API token; a URI with user:password@; a JWT;
-# a key/secret/token/credential field whose value is a long base64 or hex run.
+# a key/secret/token/credential field whose value is a long base64 or hex run. A value that starts with "/" is a
+# file path (controller-runtime's certwatcher logs "key":"/tmp/k8s-webhook-server/serving-certs/tls.key"), not a key.
 secret_scan() {
   local q="[\"']?"
   grep -nHiE \
@@ -529,9 +536,13 @@ secret_scan() {
     -e 'api[-_]?token' \
     -e '[a-z][a-z0-9+.-]*://[^/[:space:]:@"]+:[^/[:space:]@"]+@' \
     -e 'eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}' \
-    -e "(secret|token|key|credential)[a-z_-]*${q}[[:space:]]*[=:][[:space:]]*${q}([A-Za-z0-9+/_-]{32,}={0,2}|[0-9a-f]{32,})" \
+    -e "(secret|token|key|credential)[a-z_-]*${q}[[:space:]]*[=:][[:space:]]*${q}([A-Za-z0-9+_-][A-Za-z0-9+/_-]{31,}={0,2}|[0-9a-f]{32,})" \
     "$@" 2>/dev/null | cut -d: -f1,2
 }
+
+# redact_admin_yaml < Tenant YAML: replaces the values of spec.admin's email, firstName and lastName (the only
+# keys of those names in a Tenant), then any other email address or fixture admin name (redact_pii).
+redact_admin_yaml() { sed -E 's/^([[:space:]]+(email|firstName|lastName):).*/\1 <redacted>/' | redact_pii; }
 
 # ---------------------------------------------------------------------------------------------------
 # Groups
@@ -562,7 +573,7 @@ group_provision() {
   for t in "${T1}" "${T2}"; do
     if ! wait_until "${READY_TIMEOUT}" "Tenant ${t} Ready" tenant_ready "${t}"; then
       check "AC 33" "Tenant ${t} reaches TenantReady" 1
-      cmd "k get tenant ${t} -o yaml"
+      cmd "k get tenant ${t} -o yaml | redact_admin_yaml"
       return 1
     fi
     note "Tenant ${t} Ready $(( $(date -u +%s) - t0 ))s after apply (AC 33 wants under 600s)"
@@ -688,8 +699,8 @@ group_state() {
   local t ns tj r name ok out sa="system:serviceaccount:${OP_NS}:tlm-tenant-operator"
   for t in "${T1}" "${T2}"; do
     ns="tenant-${t}"
-    note "## Tenant ${t}"
-    cmd "k get tenant ${t} -o yaml"
+    note "## Tenant ${t} (spec.admin redacted)"
+    cmd "k get tenant ${t} -o yaml | redact_admin_yaml"
     tj="$(tenant_json "${t}")"
 
     note "## AC 6: server-side apply managers (manager, operation, apiVersion, subresource; fieldsV1 not printed)"
@@ -1370,6 +1381,11 @@ summary() {
   note "  ${hits:-none}"
   [[ -z "${hits}" ]]
   check "hygiene" "no secret-looking content (private key, password, token, credential URI, JWT, long key=value run) in any evidence file" $?
+  printf '$ %s\n' "pii_scan [4-6]?-*.txt 53-operator.log 65-httproute.*   # any email address or admin name; file:line only" >>"${EV}"
+  hits="$(cd "${EVIDENCE_DIR}" && pii_scan $(ls [4-6]?-*.txt 53-operator.log 65-httproute.* 2>/dev/null | grep -v '^69-') | tr '\n' ' ')"
+  note "  ${hits:-none}"
+  [[ -z "${hits}" ]]
+  check "hygiene" "no email address or admin name (${PII_NAMES}) in any evidence file" $?
   note ""
   note "file | PASS | FAIL"
   for f in "${FILES[@]}"; do
@@ -1429,6 +1445,10 @@ self_test() {
   printf '%s\n' 'x' 'DATABASE_URL=postgresql://app:s3cretpass@pg-rw:5432/app' >"${h}.dirty"
   t "secret_scan on clean text" fail test -n "$(secret_scan "${h}.clean")"
   t "secret_scan on a credential URI" pass test -n "$(secret_scan "${h}.dirty")"
+  printf '%s\n' '{"logger":"controller-runtime.certwatcher","msg":"Updated current TLS certificate","cert":"/tmp/k8s-webhook-server/serving-certs/tls.crt","key":"/tmp/k8s-webhook-server/serving-certs/tls.key"}' >"${h}.path"
+  printf '%s\n' '{"msg":"x","key":"Zm9vYmFyYmF6cXV4cXV1eHF1dXhxdXV4cXV1eHF1dXg="}' >"${h}.b64"
+  t "secret_scan on the certwatcher's key file path" fail test -n "$(secret_scan "${h}.path")"
+  t "secret_scan on a base64 key value" pass test -n "$(secret_scan "${h}.b64")"
 
   # The state group's jq rules (AC 6, 12, 13, 35, 36, 38) on inline fixtures, each in both directions.
   local fx="${ROOT}/hack/e2e/selftest" want tenant ens
@@ -1458,6 +1478,15 @@ self_test() {
   t "AC 38: invitationSent present" fail jq -e "${JQ_NO_ADMIN}" <(jq '.status.invitationSent=false' "${tenant}")
   t "AC 38: an AdminProvisioned condition" fail jq -e "${JQ_NO_ADMIN}" <(jq '.status.conditions+=[{"type":"AdminProvisioned","status":"False"}]' "${tenant}")
 
+  local ty
+  ty="$(printf '%s\n' 'spec:' '  admin:' '    email: admin@acme.example.com' '    firstName: Ada' '    lastName: Lovelace' '  displayName: Acme' '  subdomain: acme' |
+    redact_admin_yaml)"
+  t "redact_admin_yaml hides the admin email and names" fail grep -qE 'example|Ada|Lovelace' <<<"${ty}"
+  t "redact_admin_yaml keeps the rest of the spec" pass grep -qx '  subdomain: acme' <<<"${ty}"
+  t "redact_admin_yaml keeps the keys" pass test "$(grep -c '<redacted>' <<<"${ty}")" -eq 3
+
+  m07_self_test
+
   echo "self-test: ${n} tests, ${fails} failed"
   [[ "${fails}" -eq 0 ]]
 }
@@ -1473,6 +1502,9 @@ main() {
     command -v "${tool}" >/dev/null || { echo "missing tool: ${tool}" >&2; exit 2; }
   done
   python3 -I -c 'import yaml' 2>/dev/null || { echo "python3 needs PyYAML (for the golden comparison)" >&2; exit 2; }
+  if [[ " ${groups[*]} " == *" webhooks "* ]]; then
+    command -v openssl >/dev/null || { echo "missing tool: openssl (webhooks group, certificate serials)" >&2; exit 2; }
+  fi
   k get --raw /readyz >/dev/null || { echo "cluster ${CONTEXT} is not reachable" >&2; exit 2; }
   operator_available || { echo "deploy/${OP_DEPLOY} in ${OP_NS} is not Available" >&2; exit 2; }
   mkdir -p "${EVIDENCE_DIR}"
@@ -1487,8 +1519,13 @@ main() {
     fi
   done
   operator_log_report
+  [[ "${WEBHOOK_GROUPS_RAN}" -eq 1 ]] && webhook_log_report
   summary
 }
+
+# The milestone 7 groups, helpers and self-tests. They use the helpers above.
+# shellcheck source=hack/e2e/m07-groups.sh
+source "${E2E}/m07-groups.sh"
 
 # Sourcing the file (for a dry run of its helpers) defines the functions without running anything.
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

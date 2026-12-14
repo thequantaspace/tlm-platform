@@ -36,10 +36,11 @@ help: ## Display this help.
 ##@ Development
 
 .PHONY: manifests
-manifests: controller-gen ## Generate CustomResourceDefinition objects.
+manifests: controller-gen ## Generate CustomResourceDefinition, RBAC and webhook configuration objects.
 	"$(CONTROLLER_GEN)" crd paths="./api/..." output:crd:artifacts:config=config/crd/bases
 	"$(CONTROLLER_GEN)" rbac:roleName=tlm-extended-namespace-operator paths="./operators/extended-namespace/..." output:rbac:artifacts:config=config/extended-namespace/rbac
 	"$(CONTROLLER_GEN)" rbac:roleName=tlm-tenant-operator paths="./operators/tenant/..." output:rbac:artifacts:config=config/tenant/rbac
+	"$(CONTROLLER_GEN)" webhook paths="./operators/tenant/..." output:webhook:artifacts:config=config/tenant/webhook
 
 .PHONY: generate
 generate: controller-gen ## Generate code containing DeepCopy, DeepCopyInto, and DeepCopyObject method implementations.

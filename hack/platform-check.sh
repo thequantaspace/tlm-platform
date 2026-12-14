@@ -15,7 +15,9 @@
 
 # Read-only platform readiness check. Prints PASS or FAIL per check and exits 1 if any FAIL.
 # To add a check, write a check_* function that returns non-zero with a reason on stdout,
-# and add one run_check line in main().
+# and add one run_check line in main(), or run_ready_check for a state that may flap briefly.
+# Env: CHECK_WAIT_SECONDS (default 120): how long run_ready_check retries a Ready or Available
+# check before it fails; 0 checks once.
 # Env: CLUSTER_NAME, and the platform-up TLS settings TLM_ROOT_DOMAIN, TLM_ACME_EMAIL and
 # TLM_CLOUDFLARE_TOKEN_SECRET, so the checks expect the same host and issuer platform-up used.
 set -uo pipefail
@@ -39,19 +41,56 @@ if [[ -n "${TLM_ACME_EMAIL:-}" && -n "${TLM_CLOUDFLARE_TOKEN_SECRET:-}" ]]; then
   WILDCARD_ISSUER="tlm-acme-cloudflare"
 fi
 OPERATOR_NAMESPACE="tlm-system"
+# The tenant operator's webhook objects (milestone 7 brief, sections 1.2, 2.1 and 2.2).
+WEBHOOK_CONFIG="tlm-tenant-operator"
+WEBHOOK_SERVICE="tlm-tenant-operator"
+WEBHOOK_PORT="9443"
+TENANT_WEBHOOK="vtenant.tlm.quantaspace.com"
+BLUEPRINT_WEBHOOK="vserviceblueprint.tlm.quantaspace.com"
+# The denials the probes below must get: brief section 4 T-feature-unknown and section 5.3 B-vm-ref.
+TENANT_PROBE_DENIAL='spec.features[tlm-webhook-probe-unknown]: Invalid value: "tlm-webhook-probe-unknown": no ServiceBlueprint has this name'
+BLUEPRINT_PROBE_DENIAL='spec.valueMapping[x]: Invalid value: "tenant.nope": unknown reference "tenant.nope"'
+CHECK_WAIT_SECONDS="${CHECK_WAIT_SECONDS:-120}"
+CHECK_POLL_SECONDS=5
 FAILED=0
 
 k() { kubectl --context "${CONTEXT}" --request-timeout=20s "$@"; }
 
+# A passing check may print a note, such as how long it waited; we show it after PASS.
 run_check() {
   local name="$1" reason
   shift
   if reason="$("$@" 2>&1)"; then
-    printf 'PASS %s\n' "${name}"
+    printf 'PASS %s%s\n' "${name}" "${reason:+ (${reason//$'\n'/ })}"
   else
     printf 'FAIL %s: %s\n' "${name}" "${reason//$'\n'/ }"
     FAILED=1
   fi
+}
+
+# Retries a check until it passes or CHECK_WAIT_SECONDS of polling have gone by. On a busy
+# single-node kind, etcd stalls can make a controller lose its lease and restart, so a Deployment
+# is briefly unavailable (milestone 7 evidence 85). We count polls instead of reading a clock,
+# because SECONDS and date follow the wall clock, which jumps across a VM suspend. The wait is
+# therefore at least polls x CHECK_POLL_SECONDS, plus the time the kubectl calls took.
+wait_for() {
+  local max=$(((CHECK_WAIT_SECONDS + CHECK_POLL_SECONDS - 1) / CHECK_POLL_SECONDS)) polls=0 reason first
+  until reason="$("$@" 2>&1)"; do
+    first="${first:-${reason}}"
+    if ((polls >= max)); then
+      echo "${reason}; still failing after ${polls} retries ${CHECK_POLL_SECONDS}s apart"
+      return 1
+    fi
+    polls=$((polls + 1))
+    sleep "${CHECK_POLL_SECONDS}"
+  done
+  ((polls == 0)) || echo "passed after ${polls} retries ${CHECK_POLL_SECONDS}s apart; first failure: ${first}"
+}
+
+run_ready_check() {
+  local name="$1"
+  shift
+  run_check "${name}" wait_for "$@"
 }
 
 # Runs kubectl and keeps stderr in the output so a FAIL carries the reason.
@@ -223,47 +262,139 @@ check_prometheus_envoy_target_up() {
     { echo "no up result for job platform-observability/envoy-proxy"; return 1; }
 }
 
+# Both webhooks are present and the cainjector filled each caBundle. We print no bundle.
+check_webhook_ca_bundles() {
+  local out names=() line
+  out="$(jsonpath get "validatingwebhookconfiguration/${WEBHOOK_CONFIG}" \
+    -o 'jsonpath={range .webhooks[*]}{.name} {.clientConfig.caBundle}{"\n"}{end}')" || { echo "${out}"; return 1; }
+  while read -r line; do
+    [[ -n "${line}" ]] || continue
+    [[ "${line}" == *" "?* ]] || { echo "webhook ${line% *} has an empty caBundle"; return 1; }
+    names+=("${line%% *}")
+  done <<<"${out}"
+  [[ " ${names[*]} " == *" ${TENANT_WEBHOOK} "* && " ${names[*]} " == *" ${BLUEPRINT_WEBHOOK} "* ]] ||
+    { echo "webhooks '${names[*]}', want ${TENANT_WEBHOOK} and ${BLUEPRINT_WEBHOOK}"; return 1; }
+}
+
+check_webhook_endpoints() {
+  local out
+  out="$(jsonpath -n "${OPERATOR_NAMESPACE}" get endpointslices -l "kubernetes.io/service-name=${WEBHOOK_SERVICE}" \
+    -o 'jsonpath={range .items[*]}{.ports[*].port}|{.endpoints[*].conditions.ready}{"\n"}{end}')" || { echo "${out}"; return 1; }
+  grep -qE "(^| )${WEBHOOK_PORT}( [^|]*)?\|.*true" <<<"${out}" ||
+    { echo "Service ${WEBHOOK_SERVICE} has no ready endpoint on port ${WEBHOOK_PORT}"; return 1; }
+}
+
+# The probes match hack/deploy-operator.sh. Each one's only fault is a rule only the webhook checks.
+denied_tenant_probe() {
+  cat <<'YAML'
+apiVersion: tlm.quantaspace.com/v1alpha1
+kind: Tenant
+metadata:
+  name: tlm-webhook-probe
+spec:
+  displayName: Webhook probe
+  subdomain: tlm-webhook-probe
+  admin:
+    firstName: Webhook
+    lastName: Probe
+    email: probe@webhook-probe.test
+  features:
+    tlm-webhook-probe-unknown:
+      enabled: false
+YAML
+}
+
+admitted_tenant_probe() { denied_tenant_probe | sed '/^  features:$/,$d'; }
+
+denied_blueprint_probe() {
+  cat <<'YAML'
+apiVersion: tlm.quantaspace.com/v1alpha1
+kind: ServiceBlueprint
+metadata:
+  name: tlm-webhook-probe
+spec:
+  target:
+    apiVersion: tlm.quantaspace.com/v1alpha1
+    kind: WebhookProbe
+  eligibility:
+    plans: [free]
+  defaultEnablement: optIn
+  valueMapping:
+    x: tenant.nope
+  readiness:
+    condition: Ready
+YAML
+}
+
+# Server dry-runs persist nothing. One attempt, no retry: platform-up waits for the webhooks. The webhook answers a field error with reason Invalid, and
+# kubectl prints that as 'The <Kind> "<name>" is invalid: <field>: <message>', without the webhook's
+# name. So we match the field and the rule's own message, which only the webhook's Go code produces:
+# no CRD rule can see the catalog or parse a valueMapping reference.
+check_probe_denied() {
+  local probe="$1" expected="$2" out
+  if out="$("${probe}" | k create --dry-run=server -o name -f - 2>&1)"; then
+    echo "${probe} was admitted: ${out}"
+    return 1
+  fi
+  [[ "${out}" == *"${expected}"* ]] || { echo "${probe}: ${out}"; return 1; }
+}
+
+check_probe_admitted() {
+  local out
+  out="$(admitted_tenant_probe | k create --dry-run=server -o name -f - 2>&1)" || { echo "${out}"; return 1; }
+}
+
 main() {
-  run_check "node Ready" check_nodes_ready
-  run_check "calico-node ready" check_daemonset_ready kube-system calico-node
-  run_check "calico-kube-controllers available" check_deployment_available kube-system calico-kube-controllers
-  run_check "envoy-gateway available" check_deployment_available "${GATEWAY_NAMESPACE}" envoy-gateway
-  run_check "GatewayClass tlm accepted" check_condition gatewayclass/tlm Accepted
-  run_check "Gateway tlm-gateway programmed" check_condition gateway/tlm-gateway Programmed "${GATEWAY_NAMESPACE}"
+  [[ "${CHECK_WAIT_SECONDS}" =~ ^[0-9]+$ ]] || { echo "CHECK_WAIT_SECONDS must be a whole number of seconds"; exit 2; }
+  run_ready_check "node Ready" check_nodes_ready
+  run_ready_check "calico-node ready" check_daemonset_ready kube-system calico-node
+  run_ready_check "calico-kube-controllers available" check_deployment_available kube-system calico-kube-controllers
+  run_ready_check "envoy-gateway available" check_deployment_available "${GATEWAY_NAMESPACE}" envoy-gateway
+  run_ready_check "GatewayClass tlm accepted" check_condition gatewayclass/tlm Accepted
+  run_ready_check "Gateway tlm-gateway programmed" check_condition gateway/tlm-gateway Programmed "${GATEWAY_NAMESPACE}"
   local cm
   for cm in cert-manager cert-manager-webhook cert-manager-cainjector; do
-    run_check "${cm} available" check_deployment_available "${PKI_NAMESPACE}" "${cm}"
+    run_ready_check "${cm} available" check_deployment_available "${PKI_NAMESPACE}" "${cm}"
   done
-  run_check "Certificate platform-root-ca ready" check_condition certificate/platform-root-ca Ready "${PKI_NAMESPACE}"
-  run_check "ClusterIssuer platform-ca ready" check_condition clusterissuer/platform-ca Ready
-  run_check "Certificate tlm-gateway-wildcard ready" check_condition certificate/tlm-gateway-wildcard Ready "${GATEWAY_NAMESPACE}"
+  run_ready_check "Certificate platform-root-ca ready" check_condition certificate/platform-root-ca Ready "${PKI_NAMESPACE}"
+  run_ready_check "ClusterIssuer platform-ca ready" check_condition clusterissuer/platform-ca Ready
+  run_ready_check "Certificate tlm-gateway-wildcard ready" check_condition certificate/tlm-gateway-wildcard Ready "${GATEWAY_NAMESPACE}"
   run_check "Certificate tlm-gateway-wildcard is *.${ROOT_DOMAIN} from ${WILDCARD_ISSUER}" check_wildcard_certificate
-  run_check "Certificate tlm-gateway-client ready" check_condition certificate/tlm-gateway-client Ready "${GATEWAY_NAMESPACE}"
+  run_ready_check "Certificate tlm-gateway-client ready" check_condition certificate/tlm-gateway-client Ready "${GATEWAY_NAMESPACE}"
   run_check "Certificate tlm-gateway-client is client auth from platform-ca" check_gateway_client_certificate
   run_check "EnvoyProxy tlm-proxy presents tlm-gateway-client-tls, TLS 1.3 minimum" check_envoyproxy_backend_tls
   run_check "HTTP ${CHECK_URL} returns 404" check_gateway_http_404
   run_check "HTTPS ${CHECK_HTTPS_URL} returns 404" check_gateway_https_404
   local obs
   for obs in kps-operator kps-grafana kps-kube-state-metrics; do
-    run_check "${obs} available" check_deployment_available "${OBSERVABILITY_NAMESPACE}" "${obs}"
+    run_ready_check "${obs} available" check_deployment_available "${OBSERVABILITY_NAMESPACE}" "${obs}"
   done
-  run_check "Prometheus kps-prometheus available" check_condition prometheus/kps-prometheus Available "${OBSERVABILITY_NAMESPACE}"
-  run_check "Tempo ready" check_statefulset_ready "${OBSERVABILITY_NAMESPACE}" tempo
-  run_check "otel-collector available" check_deployment_available "${OBSERVABILITY_NAMESPACE}" otel-collector
+  run_ready_check "Prometheus kps-prometheus available" check_condition prometheus/kps-prometheus Available "${OBSERVABILITY_NAMESPACE}"
+  run_ready_check "Tempo ready" check_statefulset_ready "${OBSERVABILITY_NAMESPACE}" tempo
+  run_ready_check "otel-collector available" check_deployment_available "${OBSERVABILITY_NAMESPACE}" otel-collector
   run_check "Prometheus target otel-collector up" check_prometheus_target_up
   run_check "Prometheus target envoy-proxy up" check_prometheus_envoy_target_up
   local crd
   for crd in "${CRD_NAMES[@]}"; do
-    run_check "CRD ${crd} established" check_crd_established "${crd}"
+    run_ready_check "CRD ${crd} established" check_crd_established "${crd}"
   done
-  run_check "cnpg-controller-manager available" check_deployment_available "${CNPG_NAMESPACE}" cnpg-controller-manager
+  run_ready_check "cnpg-controller-manager available" check_deployment_available "${CNPG_NAMESPACE}" cnpg-controller-manager
   for crd in clusters.postgresql.cnpg.io databases.postgresql.cnpg.io; do
-    run_check "CRD ${crd} established" check_crd_established "${crd}"
+    run_ready_check "CRD ${crd} established" check_crd_established "${crd}"
   done
   run_check "cnpg-controller-manager image tag ${CNPG_VERSION}" check_cnpg_image_version
   run_check "CNPG webhook configurations exist" check_cnpg_webhooks
-  run_check "tlm-extended-namespace-operator available" check_deployment_available "${OPERATOR_NAMESPACE}" tlm-extended-namespace-operator
-  run_check "tlm-tenant-operator available" check_deployment_available "${OPERATOR_NAMESPACE}" tlm-tenant-operator
+  run_ready_check "tlm-extended-namespace-operator available" check_deployment_available "${OPERATOR_NAMESPACE}" tlm-extended-namespace-operator
+  run_ready_check "tlm-tenant-operator available" check_deployment_available "${OPERATOR_NAMESPACE}" tlm-tenant-operator
+  local cert
+  for cert in tlm-tenant-operator-ca tlm-tenant-operator-serving; do
+    run_ready_check "Certificate ${cert} ready" check_condition "certificate/${cert}" Ready "${OPERATOR_NAMESPACE}"
+  done
+  run_check "ValidatingWebhookConfiguration ${WEBHOOK_CONFIG} has both webhooks with a caBundle" check_webhook_ca_bundles
+  run_ready_check "Service ${WEBHOOK_SERVICE} has a ready webhook endpoint" check_webhook_endpoints
+  run_check "Tenant probe denied by ${TENANT_WEBHOOK}" check_probe_denied denied_tenant_probe "${TENANT_PROBE_DENIAL}"
+  run_check "ServiceBlueprint probe denied by ${BLUEPRINT_WEBHOOK}" check_probe_denied denied_blueprint_probe "${BLUEPRINT_PROBE_DENIAL}"
+  run_check "valid Tenant probe admitted" check_probe_admitted
   run_check "ServiceBlueprint targets are served" check_blueprint_targets
   if [[ "${FAILED}" -ne 0 ]]; then
     echo "platform-check: FAILED"

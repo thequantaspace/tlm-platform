@@ -1,0 +1,56 @@
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: validating-webhook-configuration
+webhooks:
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-tlm-quantaspace-com-v1alpha1-serviceblueprint
+  failurePolicy: Fail
+  matchConditions:
+  - expression: '!has(object.metadata.deletionTimestamp)'
+    name: not-being-deleted
+  matchPolicy: Equivalent
+  name: vserviceblueprint.tlm.quantaspace.com
+  rules:
+  - apiGroups:
+    - tlm.quantaspace.com
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - serviceblueprints
+  sideEffects: None
+  timeoutSeconds: 5
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-tlm-quantaspace-com-v1alpha1-tenant
+  failurePolicy: Fail
+  matchConditions:
+  - expression: '!has(object.metadata.deletionTimestamp)'
+    name: not-being-deleted
+  matchPolicy: Equivalent
+  name: vtenant.tlm.quantaspace.com
+  rules:
+  - apiGroups:
+    - tlm.quantaspace.com
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - tenants
+  sideEffects: None
+  timeoutSeconds: 5

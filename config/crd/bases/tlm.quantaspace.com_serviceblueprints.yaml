@@ -60,7 +60,9 @@ spec:
                 description: DependsOn lists ServiceBlueprint names that must be Ready
                   first.
                 items:
+                  maxLength: 63
                   minLength: 1
+                  pattern: ^[a-z][a-z0-9]*(-[a-z][a-z0-9]*)*$
                   type: string
                 type: array
                 x-kubernetes-list-type: set
@@ -195,16 +197,31 @@ spec:
                   required:
                   - type
                   type: object
+                  x-kubernetes-validations:
+                  - message: minimum must be less than or equal to maximum
+                    rule: '!has(self.minimum) || !has(self.maximum) || self.minimum
+                      <= self.maximum'
+                  - message: minimum and maximum apply only to integer and number
+                      parameters
+                    rule: (!has(self.minimum) && !has(self.maximum)) || self.type
+                      in ['integer', 'number']
                 description: Parameters is the schema for the tenant's features.<name>.parameters,
                   keyed by parameter name.
                 type: object
+                x-kubernetes-validations:
+                - message: parameter names are letters and digits starting with a
+                    letter, so valueMapping can reference them
+                  rule: self.all(k, k.size() <= 63 && k.matches('^[A-Za-z][A-Za-z0-9]*$'))
               readiness:
                 description: Readiness says how to tell that the child CR is ready.
                 properties:
                   condition:
-                    description: Condition is the status condition type on the child
-                      CR that means Ready.
+                    description: |-
+                      Condition is the status condition type on the child CR that means Ready.
+                      It has the shape of a metav1.Condition type.
+                    maxLength: 316
                     minLength: 1
+                    pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
                     type: string
                 required:
                 - condition
@@ -217,6 +234,7 @@ spec:
                     description: APIVersion is the apiVersion of the child CR, for
                       example example.com/v1.
                     minLength: 1
+                    pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?v[0-9]+((alpha|beta)[0-9]+)?$
                     type: string
                   kind:
                     description: Kind is the kind of the child CR.
@@ -243,6 +261,13 @@ spec:
         required:
         - spec
         type: object
+        x-kubernetes-validations:
+        - message: metadata.name must be lowercase segments joined by single '-',
+            each starting with a letter, at most 63 characters (ADR 0001 decision
+            41)
+          rule: self.metadata.name.size() <= 63 && self.metadata.name.matches('^[a-z][a-z0-9]*(-[a-z][a-z0-9]*)*$')
+        - message: spec.dependsOn must not list the blueprint itself
+          rule: '!has(self.spec.dependsOn) || !(self.metadata.name in self.spec.dependsOn)'
     served: true
     storage: true
     subresources: {}

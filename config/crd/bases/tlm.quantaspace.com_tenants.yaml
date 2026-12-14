@@ -110,11 +110,14 @@ spec:
               subdomain:
                 description: |-
                   Subdomain is a DNS label; the tenant is served at <subdomain>.<rootDomain>.
-                  Immutability and uniqueness are enforced by the validating webhook.
+                  The schema makes it immutable; the validating webhook checks that it is unique.
                 maxLength: 63
                 minLength: 1
                 pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                 type: string
+                x-kubernetes-validations:
+                - message: subdomain is immutable
+                  rule: self == oldSelf
             required:
             - admin
             - displayName
@@ -248,6 +251,10 @@ spec:
         required:
         - spec
         type: object
+        x-kubernetes-validations:
+        - message: metadata.name must be a DNS label of at most 56 characters, so
+            that tenant-<name> is a namespace name (ADR 0001 decision 10)
+          rule: self.metadata.name.size() <= 56 && self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')
     served: true
     storage: true
     subresources:

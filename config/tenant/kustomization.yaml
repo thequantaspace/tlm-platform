@@ -22,3 +22,5 @@ resources:
   - rbac
   - operator-config.yaml
   - manager.yaml
+  - webhook
+  - monitoring

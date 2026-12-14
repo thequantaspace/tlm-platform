@@ -56,14 +56,14 @@ func Values(bp *tlmv1alpha1.ServiceBlueprint, vc ValueContext) (map[string]any, 
 	for i, key := range keys {
 		ref := bp.Spec.ValueMapping[key]
 		var value any = ref
-		if isReference(ref) {
+		if IsReference(ref) {
 			v, err := resolve(ref, vc)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", key, err)
 			}
 			value = v
 		}
-		if other, bad := collides(key, keys[:i]); bad {
+		if other, bad := KeyCollision(key, keys[:i]); bad {
 			return nil, fmt.Errorf("key %q %w %q", key, errPathCollision, other)
 		}
 		setPath(spec, key, value)
@@ -71,7 +71,8 @@ func Values(bp *tlmv1alpha1.ServiceBlueprint, vc ValueContext) (map[string]any, 
 	return spec, nil
 }
 
-func isReference(v string) bool {
+// IsReference reports whether a valueMapping value is a reference rather than a literal string.
+func IsReference(v string) bool {
 	for _, p := range referencePrefixes {
 		if strings.HasPrefix(v, p) {
 			return true
@@ -80,23 +81,61 @@ func isReference(v string) bool {
 	return false
 }
 
-func resolve(ref string, vc ValueContext) (any, error) {
+// RefKind is the kind of a valueMapping reference (ADR 0001 decision 13).
+type RefKind int
+
+const (
+	RefTenantName RefKind = iota + 1
+	RefPlan
+	RefFeatureEnabled
+	RefFeatureParameter
+)
+
+// Reference is a parsed valueMapping reference: tenant.name, plan.<Key>,
+// features.<Feature>.enabled or features.<Feature>.parameters.<Parameter>.
+type Reference struct {
+	Kind                    RefKind
+	Key, Feature, Parameter string
+}
+
+// ParseReference parses ref, which IsReference accepts, by the decision 13 grammar.
+func ParseReference(ref string) (Reference, error) {
 	parts := strings.Split(ref, ".")
+	if slices.Contains(parts, "") {
+		return Reference{}, fmt.Errorf("unknown reference %q", ref)
+	}
 	switch {
 	case len(parts) == 2 && parts[0] == "tenant" && parts[1] == "name":
-		return vc.TenantName, nil
+		return Reference{Kind: RefTenantName}, nil
 	case len(parts) == 2 && parts[0] == "plan":
-		v, ok := vc.PlanValues[parts[1]]
+		return Reference{Kind: RefPlan, Key: parts[1]}, nil
+	case len(parts) == 3 && parts[0] == "features" && parts[2] == "enabled":
+		return Reference{Kind: RefFeatureEnabled, Feature: parts[1]}, nil
+	case len(parts) == 4 && parts[0] == "features" && parts[2] == "parameters":
+		return Reference{Kind: RefFeatureParameter, Feature: parts[1], Parameter: parts[3]}, nil
+	}
+	return Reference{}, fmt.Errorf("unknown reference %q", ref)
+}
+
+func resolve(ref string, vc ValueContext) (any, error) {
+	r, err := ParseReference(ref)
+	if err != nil {
+		return nil, err
+	}
+	switch r.Kind {
+	case RefTenantName:
+		return vc.TenantName, nil
+	case RefPlan:
+		v, ok := vc.PlanValues[r.Key]
 		if !ok {
-			return nil, fmt.Errorf("plan has no key %q", parts[1])
+			return nil, fmt.Errorf("plan has no key %q", r.Key)
 		}
 		return runtime.DeepCopyJSONValue(v), nil
-	case len(parts) == 3 && parts[0] == "features" && parts[2] == "enabled":
-		return featureEnabled(parts[1], vc), nil
-	case len(parts) == 4 && parts[0] == "features" && parts[2] == "parameters":
-		return parameter(parts[1], parts[3], vc)
+	case RefFeatureEnabled:
+		return featureEnabled(r.Feature, vc), nil
+	default:
+		return parameter(r.Feature, r.Parameter, vc)
 	}
-	return nil, fmt.Errorf("unknown reference %q", ref)
 }
 
 // featureEnabled uses the blueprint's defaultEnablement for a blueprint name, and false when unset otherwise.
@@ -148,8 +187,8 @@ func decodeJSON(raw []byte) (any, error) {
 
 var errPathCollision = errors.New("collides with another key")
 
-// collides reports whether key writes onto, into or over a key already written.
-func collides(key string, written []string) (string, bool) {
+// KeyCollision reports whether key writes onto, into or over a key already written, and which.
+func KeyCollision(key string, written []string) (string, bool) {
 	for _, w := range written {
 		if w == key || strings.HasPrefix(key, w+".") || strings.HasPrefix(w, key+".") {
 			return w, true

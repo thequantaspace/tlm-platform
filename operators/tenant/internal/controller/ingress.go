@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -28,6 +29,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	tlmv1alpha1 "github.com/thequantaspace/tlm-platform/api/v1alpha1"
+	"github.com/thequantaspace/tlm-platform/operators/tenant/internal/admission"
 	"github.com/thequantaspace/tlm-platform/operators/tenant/internal/ingress"
 	"github.com/thequantaspace/tlm-platform/operators/tenant/internal/rollup"
 )
@@ -211,4 +213,31 @@ func (r *Reconciler) deleteOwned(ctx context.Context, t *tlmv1alpha1.Tenant, gvk
 		logf.FromContext(ctx).Info("deleted ingress object", "kind", gvk.Kind, "name", item.GetName())
 	}
 	return nil
+}
+
+// subdomainHolder returns the Tenant that holds t's subdomain (ADR 0001 decision 42). We read t
+// live, so it replaces any cached copy of itself; the cache may not have it yet.
+func (r *Reconciler) subdomainHolder(ctx context.Context, t *tlmv1alpha1.Tenant) (string, error) {
+	list := &tlmv1alpha1.TenantList{}
+	if err := r.List(ctx, list, client.MatchingFields{admission.SubdomainIndex: t.Spec.Subdomain}); err != nil {
+		return "", fmt.Errorf("listing Tenants with subdomain %s: %w", t.Spec.Subdomain, err)
+	}
+	claimants := slices.DeleteFunc(list.Items, func(c tlmv1alpha1.Tenant) bool { return c.Name == t.Name })
+	return admission.SubdomainHolder(append(claimants, *t)), nil
+}
+
+// yieldSubdomain removes the routes and policies of a Tenant whose subdomain an older Tenant
+// holds. Its namespace and child CRs stay, so it can take over the host when the holder goes.
+func (rn *run) yieldSubdomain(ctx context.Context, holder string) metav1.Condition {
+	t := rn.t
+	for _, gvk := range []schema.GroupVersionKind{ingress.HTTPRouteGVK, ingress.BackendTLSPolicyGVK} {
+		if err := rn.r.deleteOwned(ctx, t, gvk, nil); err != nil {
+			rn.addErr(err)
+			return rollup.Condition(tlmv1alpha1.TenantConditionIngressReady, false, rollup.ReasonApplyFailed, err.Error(), t.Generation)
+		}
+	}
+	// No error and no requeue: the Tenant watch enqueues us when a claimant is created or deleted.
+	return rollup.Condition(tlmv1alpha1.TenantConditionIngressReady, false, ingress.ReasonSubdomainConflict,
+		fmt.Sprintf("subdomain %s is held by Tenant %s, which was created first; this Tenant gets no HTTPRoute until %s is deleted",
+			t.Spec.Subdomain, holder, holder), t.Generation)
 }

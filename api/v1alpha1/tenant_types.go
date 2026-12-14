@@ -70,8 +70,9 @@ type TenantSpec struct {
 	DisplayName string `json:"displayName"`
 
 	// Subdomain is a DNS label; the tenant is served at <subdomain>.<rootDomain>.
-	// Immutability and uniqueness are enforced by the validating webhook.
+	// The schema makes it immutable; the validating webhook checks that it is unique.
 	// +required
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="subdomain is immutable"
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
@@ -189,6 +190,7 @@ type ServiceStatus struct {
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="URL",type=string,JSONPath=`.status.url`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+// +kubebuilder:validation:XValidation:rule="self.metadata.name.size() <= 56 && self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')",message="metadata.name must be a DNS label of at most 56 characters, so that tenant-<name> is a namespace name (ADR 0001 decision 10)"
 
 // Tenant is the Schema for the tenants API.
 type Tenant struct {

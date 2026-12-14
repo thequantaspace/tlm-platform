@@ -47,7 +47,7 @@ spec:
           imagePullPolicy: IfNotPresent
           args:
             - --health-probe-bind-address=:8081
-            - --metrics-bind-address=0
+            - --metrics-bind-address=:8443
             - --leader-elect=false
             - --config-file=/etc/tlm-tenant/config.yaml
             - --gateway-namespace=envoy-gateway-system
@@ -56,6 +56,10 @@ spec:
           ports:
             - name: health
               containerPort: 8081
+            - name: webhook
+              containerPort: 9443
+            - name: metrics
+              containerPort: 8443
           livenessProbe:
             httpGet: {path: /healthz, port: health}
             initialDelaySeconds: 5
@@ -76,7 +80,14 @@ spec:
             - name: config
               mountPath: /etc/tlm-tenant
               readOnly: true
+            # The webhook server and the metrics endpoint both serve this certificate, and reload it on renewal.
+            - name: serving-cert
+              mountPath: /tmp/k8s-webhook-server/serving-certs
+              readOnly: true
       volumes:
         - name: config
           configMap:
             name: tlm-tenant-operator
+        - name: serving-cert
+          secret:
+            secretName: tlm-tenant-operator-tls

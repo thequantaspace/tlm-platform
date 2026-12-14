@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	tlmv1alpha1 "github.com/thequantaspace/tlm-platform/api/v1alpha1"
@@ -158,6 +159,49 @@ var _ = Describe("Tenant validation", func() {
 			err := k8sClient.Status().Update(ctx, obj)
 			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected an Invalid error, got: %v", err)
 			Expect(err.Error()).To(ContainSubstring("status.phase"))
+		})
+	})
+})
+
+const tenantNameMessage = "metadata.name must be a DNS label of at most 56 characters, " +
+	"so that tenant-<name> is a namespace name (ADR 0001 decision 10)"
+
+var _ = Describe("Tenant schema rules (milestone 7)", func() {
+	It("accepts a 56-character name", func() {
+		expectValid(tenantWithName(strings.Repeat("a", 56)))
+	})
+
+	DescribeTable("denies a name that can't form tenant-<name>",
+		func(name string) {
+			expectInvalid(tenantWithName(name), tenantNameMessage)
+		},
+		Entry("57 characters", strings.Repeat("a", 57)),
+		Entry("a dot", "acme.corp"),
+	)
+
+	Context("subdomain", func() {
+		var stored *unstructured.Unstructured
+
+		BeforeEach(func() {
+			stored = tenantWithName("immutable-sub")
+			createForReal(stored)
+		})
+
+		It("is immutable", func() {
+			patch := []byte(`{"spec":{"subdomain":"other"}}`)
+			err := k8sClient.Patch(ctx, stored.DeepCopy(), client.RawPatch(types.MergePatchType, patch))
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected an Invalid error, got: %v", err)
+			Expect(err.Error()).To(ContainSubstring("spec.subdomain: Invalid value: \"other\": subdomain is immutable"))
+
+			got := &tlmv1alpha1.Tenant{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "immutable-sub"}, got)).To(Succeed())
+			Expect(got.Spec.Subdomain).To(Equal("case"))
+			Expect(got.Generation).To(Equal(int64(1)))
+		})
+
+		It("accepts a patch that sets the same value", func() {
+			patch := []byte(`{"spec":{"subdomain":"case","displayName":"Renamed"}}`)
+			Expect(k8sClient.Patch(ctx, stored.DeepCopy(), client.RawPatch(types.MergePatchType, patch))).To(Succeed())
 		})
 	})
 })

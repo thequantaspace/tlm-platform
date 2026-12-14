@@ -1,0 +1,102 @@
+# Copyright 2026 The TLM Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Test blueprints for milestone 7 AC 19 and decision 43, applied by the webhooks group of hack/tenant-e2e.sh
+# and deleted right after. Each depends on one blueprint that may not apply to a Tenant:
+#   e2e-needs-notification           subscription only, optOut: a plan change to subscription makes it apply.
+#   e2e-labelled-needs-notification  optOut, gated by a label: adding the label makes it apply.
+#   e2e-needs-optin                  depends on e2e-optin-dep, which is optIn (D43 a).
+#   e2e-needs-subscription           depends on e2e-subscription-only, not eligible on free (D43 b).
+#   e2e-needs-selected               depends on e2e-selected, gated by a label (D43 c).
+# The target kind is made up and has no CRD, so nothing is installed.
+apiVersion: tlm.quantaspace.com/v1alpha1
+kind: ServiceBlueprint
+metadata:
+  name: e2e-needs-notification
+  labels:
+    tlm.quantaspace.com/e2e: "true"
+spec:
+  target: {apiVersion: e2e.example.test/v1alpha1, kind: E2eWidget}
+  dependsOn: [notification]
+  eligibility:
+    plans: [subscription]
+  defaultEnablement: optOut
+  valueMapping: {tenantName: tenant.name}
+  readiness: {condition: Deployed}
+---
+apiVersion: tlm.quantaspace.com/v1alpha1
+kind: ServiceBlueprint
+metadata:
+  name: e2e-labelled-needs-notification
+  labels:
+    tlm.quantaspace.com/e2e: "true"
+spec:
+  target: {apiVersion: e2e.example.test/v1alpha1, kind: E2eWidget}
+  dependsOn: [notification]
+  eligibility:
+    plans: [free, subscription]
+    tenantSelector:
+      matchLabels:
+        e2e.tlm.quantaspace.com/needs-notification: "true"
+  defaultEnablement: optOut
+  valueMapping: {tenantName: tenant.name}
+  readiness: {condition: Deployed}
+---
+apiVersion: tlm.quantaspace.com/v1alpha1
+kind: ServiceBlueprint
+metadata:
+  name: e2e-optin-dep
+  labels:
+    tlm.quantaspace.com/e2e: "true"
+spec:
+  target: {apiVersion: e2e.example.test/v1alpha1, kind: E2eWidget}
+  eligibility:
+    plans: [free, subscription]
+  defaultEnablement: optIn
+  valueMapping: {tenantName: tenant.name}
+  readiness: {condition: Deployed}
+---
+apiVersion: tlm.quantaspace.com/v1alpha1
+kind: ServiceBlueprint
+metadata:
+  name: e2e-needs-optin
+  labels:
+    tlm.quantaspace.com/e2e: "true"
+spec:
+  target: {apiVersion: e2e.example.test/v1alpha1, kind: E2eWidget}
+  dependsOn: [e2e-optin-dep]
+  eligibility:
+    plans: [free, subscription]
+  defaultEnablement: optIn
+  valueMapping: {tenantName: tenant.name}
+  readiness: {condition: Deployed}
+---
+apiVersion: tlm.quantaspace.com/v1alpha1
+kind: ServiceBlueprint
+metadata:
+  name: e2e-needs-subscription
+  labels:
+    tlm.quantaspace.com/e2e: "true"
+spec:
+  target: {apiVersion: e2e.example.test/v1alpha1, kind: E2eWidget}
+  dependsOn: [e2e-subscription-only]
+  eligibility:
+    plans: [free, subscription]
+  defaultEnablement: optIn
+  valueMapping: {tenantName: tenant.name}
+  readiness: {condition: Deployed}
+---
+apiVersion: tlm.quantaspace.com/v1alpha1
+kind: ServiceBlueprint
+metadata:
+  name: e2e-needs-selected
+  labels:
+    tlm.quantaspace.com/e2e: "true"
+spec:
+  target: {apiVersion: e2e.example.test/v1alpha1, kind: E2eWidget}
+  dependsOn: [e2e-selected]
+  eligibility:
+    plans: [free, subscription]
+  defaultEnablement: optIn
+  valueMapping: {tenantName: tenant.name}
+  readiness: {condition: Deployed}

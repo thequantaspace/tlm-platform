@@ -1,0 +1,39 @@
+# Copyright 2026 The TLM Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# The platform Prometheus scrapes the tenant operator's HTTPS metrics endpoint. It trusts the
+# operator's own webhook CA and authenticates with its service account token, which the metrics
+# endpoint checks with a TokenReview and a SubjectAccessReview.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: tlm-tenant-operator
+  namespace: tlm-system
+  labels:
+    app.kubernetes.io/name: tlm-tenant-operator
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tlm-tenant-operator
+  endpoints:
+    - port: metrics
+      scheme: https
+      path: /metrics
+      bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+      tlsConfig:
+        serverName: tlm-tenant-operator.tlm-system.svc
+        ca:
+          secret:
+            name: tlm-tenant-operator-tls
+            key: ca.crt

@@ -311,6 +311,10 @@ install_cnpg() {
 }
 
 # Installs CloudNativePG, then builds the operator images, loads them into kind and applies config/<name>.
+# deploy-operator.sh tenant returns only when the API server reaches the tenant operator's webhooks,
+# so we report success, and the Nexus catalog may be applied, only after that. The webhook's
+# Certificates need cert-manager and its cainjector (install_pki) and its ServiceMonitor needs the
+# Prometheus CRDs (install_observability); main() installs both first.
 install_operators() {
   install_cnpg
   log "installing the TLM operators"

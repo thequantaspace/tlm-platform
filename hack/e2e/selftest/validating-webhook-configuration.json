@@ -1,0 +1,102 @@
+{
+ "apiVersion": "admissionregistration.k8s.io/v1",
+ "kind": "ValidatingWebhookConfiguration",
+ "metadata": {
+  "name": "tlm-tenant-operator",
+  "annotations": {
+   "cert-manager.io/inject-ca-from": "tlm-system/tlm-tenant-operator-serving"
+  }
+ },
+ "webhooks": [
+  {
+   "name": "vtenant.tlm.quantaspace.com",
+   "admissionReviewVersions": [
+    "v1"
+   ],
+   "failurePolicy": "Fail",
+   "matchPolicy": "Equivalent",
+   "sideEffects": "None",
+   "timeoutSeconds": 5,
+   "namespaceSelector": {},
+   "objectSelector": {},
+   "clientConfig": {
+    "caBundle": "bm90LWEtcmVhbC1idW5kbGU=",
+    "service": {
+     "name": "tlm-tenant-operator",
+     "namespace": "tlm-system",
+     "path": "/validate-tlm-quantaspace-com-v1alpha1-tenant",
+     "port": 443
+    }
+   },
+   "rules": [
+    {
+     "apiGroups": [
+      "tlm.quantaspace.com"
+     ],
+     "apiVersions": [
+      "v1alpha1"
+     ],
+     "operations": [
+      "CREATE",
+      "UPDATE"
+     ],
+     "resources": [
+      "tenants"
+     ],
+     "scope": "*"
+    }
+   ],
+   "matchConditions": [
+    {
+     "name": "not-being-deleted",
+     "expression": "!has(object.metadata.deletionTimestamp)"
+    }
+   ]
+  },
+  {
+   "name": "vserviceblueprint.tlm.quantaspace.com",
+   "admissionReviewVersions": [
+    "v1"
+   ],
+   "failurePolicy": "Fail",
+   "matchPolicy": "Equivalent",
+   "sideEffects": "None",
+   "timeoutSeconds": 5,
+   "namespaceSelector": {},
+   "objectSelector": {},
+   "clientConfig": {
+    "caBundle": "bm90LWEtcmVhbC1idW5kbGU=",
+    "service": {
+     "name": "tlm-tenant-operator",
+     "namespace": "tlm-system",
+     "path": "/validate-tlm-quantaspace-com-v1alpha1-serviceblueprint",
+     "port": 443
+    }
+   },
+   "rules": [
+    {
+     "apiGroups": [
+      "tlm.quantaspace.com"
+     ],
+     "apiVersions": [
+      "v1alpha1"
+     ],
+     "operations": [
+      "UPDATE",
+      "CREATE"
+     ],
+     "resources": [
+      "serviceblueprints"
+     ],
+     "scope": "*"
+    }
+   ],
+   "matchConditions": [
+    {
+     "name": "not-being-deleted",
+     "expression": "!has(object.metadata.deletionTimestamp)"
+    }
+   ]
+  }
+ ]
+}

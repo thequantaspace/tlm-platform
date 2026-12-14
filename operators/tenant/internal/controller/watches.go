@@ -34,12 +34,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	tlmv1alpha1 "github.com/thequantaspace/tlm-platform/api/v1alpha1"
+	"github.com/thequantaspace/tlm-platform/operators/tenant/internal/admission"
 	"github.com/thequantaspace/tlm-platform/operators/tenant/internal/ingress"
 )
 
@@ -119,6 +121,33 @@ func (r *Reconciler) allTenants(ctx context.Context, _ client.Object) []reconcil
 	return reqs
 }
 
+// sameSubdomain enqueues the other Tenants that claim o's subdomain. On a create, an earlier
+// claimant re-checks who holds the host; on a delete, the next claimant takes it over.
+func (r *Reconciler) sameSubdomain(ctx context.Context, o client.Object) []reconcile.Request {
+	t, ok := o.(*tlmv1alpha1.Tenant)
+	if !ok {
+		return nil
+	}
+	list := &tlmv1alpha1.TenantList{}
+	if err := r.List(ctx, list, client.MatchingFields{admission.SubdomainIndex: t.Spec.Subdomain}); err != nil {
+		ctrl.LoggerFrom(ctx).Error(err, "listing Tenants with the same subdomain", "tenant", t.Name, "subdomain", t.Spec.Subdomain)
+		return nil
+	}
+	var reqs []reconcile.Request
+	for i := range list.Items {
+		if name := list.Items[i].Name; name != t.Name {
+			reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Name: name}})
+		}
+	}
+	return reqs
+}
+
+// createOrDelete passes Tenant creates and deletes; an update can't change the subdomain.
+var createOrDelete = predicate.Funcs{
+	UpdateFunc:  func(event.UpdateEvent) bool { return false },
+	GenericFunc: func(event.GenericEvent) bool { return false },
+}
+
 // tenantLogConstructor gives every log line of a reconcile, controller-runtime's own included (such
 // as "Reconciler error"), the key tenant=<name>, next to the fields controller-runtime sets itself.
 // Reconcile logs through this logger, so it adds no tenant key of its own.
@@ -154,6 +183,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(route).
 		Owns(policy).
 		Watches(&tlmv1alpha1.ServiceBlueprint{}, handler.EnqueueRequestsFromMapFunc(r.allTenants)).
+		Watches(&tlmv1alpha1.Tenant{}, handler.EnqueueRequestsFromMapFunc(r.sameSubdomain), builder.WithPredicates(createOrDelete)).
 		Watches(&appsv1.Deployment{}, r.namespaceHandler()).
 		Watches(&appsv1.StatefulSet{}, r.namespaceHandler()).
 		Named(controllerName).

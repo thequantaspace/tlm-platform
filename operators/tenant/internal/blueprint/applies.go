@@ -28,24 +28,73 @@ import (
 	tlmv1alpha1 "github.com/thequantaspace/tlm-platform/api/v1alpha1"
 )
 
-// Applies reports whether bp runs for t: the plan is eligible, the feature is enabled and the
-// tenantSelector matches. An invalid tenantSelector returns true with the error, so the caller
-// reports it instead of hiding the blueprint.
-func Applies(bp *tlmv1alpha1.ServiceBlueprint, t *tlmv1alpha1.Tenant) (bool, error) {
-	if !slices.Contains(bp.Spec.Eligibility.Plans, t.Spec.Plan) {
-		return false, nil
+// Exclusion says why a blueprint doesn't apply to a Tenant; Included means it applies.
+type Exclusion string
+
+const (
+	Included         Exclusion = ""
+	PlanIneligible   Exclusion = "PlanIneligible"
+	Disabled         Exclusion = "Disabled"   // features.<name>.enabled is false
+	NotEnabled       Exclusion = "NotEnabled" // optIn and features.<name>.enabled is unset
+	SelectorMismatch Exclusion = "SelectorMismatch"
+	// NotRegistered is a dependsOn name with no ServiceBlueprint; Explain never returns it.
+	NotRegistered Exclusion = "NotRegistered"
+)
+
+// Explain says whether bp runs for t, checking the plan, then enablement, then the tenantSelector.
+// An invalid tenantSelector returns Included with the error, so the caller reports it instead of
+// hiding the blueprint.
+func Explain(bp *tlmv1alpha1.ServiceBlueprint, t *tlmv1alpha1.Tenant) (Exclusion, error) {
+	if !PlanEligible(bp, t.Spec.Plan) {
+		return PlanIneligible, nil
 	}
 	if !Enabled(bp.Name, bp.Spec.DefaultEnablement, t.Spec.Features) {
-		return false, nil
+		if f, ok := t.Spec.Features[bp.Name]; ok && f.Enabled != nil {
+			return Disabled, nil
+		}
+		return NotEnabled, nil
 	}
+	matches, err := SelectorMatches(bp, t.Labels)
+	if err != nil {
+		return Included, err
+	}
+	if !matches {
+		return SelectorMismatch, nil
+	}
+	return Included, nil
+}
+
+// PlanEligible reports whether bp's eligibility lists plan.
+func PlanEligible(bp *tlmv1alpha1.ServiceBlueprint, plan tlmv1alpha1.Plan) bool {
+	return slices.Contains(bp.Spec.Eligibility.Plans, plan)
+}
+
+// SelectorMatches reports whether bp's tenantSelector matches a Tenant's labels. An invalid
+// selector returns the error.
+func SelectorMatches(bp *tlmv1alpha1.ServiceBlueprint, tenantLabels map[string]string) (bool, error) {
+	sel, err := Selector(bp)
+	if err != nil {
+		return false, err
+	}
+	return sel.Matches(labels.Set(tenantLabels)), nil
+}
+
+// Applies reports whether bp runs for t; see Explain.
+func Applies(bp *tlmv1alpha1.ServiceBlueprint, t *tlmv1alpha1.Tenant) (bool, error) {
+	e, err := Explain(bp, t)
+	return e == Included, err
+}
+
+// Selector parses bp's tenantSelector; a blueprint without one selects every Tenant.
+func Selector(bp *tlmv1alpha1.ServiceBlueprint) (labels.Selector, error) {
 	if bp.Spec.Eligibility.TenantSelector == nil {
-		return true, nil
+		return labels.Everything(), nil
 	}
 	sel, err := metav1.LabelSelectorAsSelector(bp.Spec.Eligibility.TenantSelector)
 	if err != nil {
-		return true, fmt.Errorf("invalid tenantSelector: %w", err)
+		return nil, fmt.Errorf("invalid tenantSelector: %w", err)
 	}
-	return sel.Matches(labels.Set(t.Labels)), nil
+	return sel, nil
 }
 
 // Enabled is features.<name>.enabled: the tenant's own setting, else true when def is optOut.

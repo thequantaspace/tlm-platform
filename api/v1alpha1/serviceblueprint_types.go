@@ -65,6 +65,8 @@ type ServiceBlueprintSpec struct {
 	// +optional
 	// +listType=set
 	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=63
+	// +kubebuilder:validation:items:Pattern=`^[a-z][a-z0-9]*(-[a-z][a-z0-9]*)*$`
 	DependsOn []string `json:"dependsOn,omitempty"`
 
 	// Eligibility says which tenants may use the service.
@@ -77,6 +79,7 @@ type ServiceBlueprintSpec struct {
 
 	// Parameters is the schema for the tenant's features.<name>.parameters, keyed by parameter name.
 	// +optional
+	// +kubebuilder:validation:XValidation:rule="self.all(k, k.size() <= 63 && k.matches('^[A-Za-z][A-Za-z0-9]*$'))",message="parameter names are letters and digits starting with a letter, so valueMapping can reference them"
 	Parameters map[string]ParameterSpec `json:"parameters,omitempty"`
 
 	// ValueMapping maps a child CR value path to a source expression such as plan.replicas.
@@ -99,6 +102,7 @@ type BlueprintTarget struct {
 	// APIVersion is the apiVersion of the child CR, for example example.com/v1.
 	// +required
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:Pattern=`^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?v[0-9]+((alpha|beta)[0-9]+)?$`
 	APIVersion string `json:"apiVersion"`
 
 	// Kind is the kind of the child CR.
@@ -123,6 +127,8 @@ type Eligibility struct {
 }
 
 // ParameterSpec describes one tenant-settable parameter.
+// +kubebuilder:validation:XValidation:rule="!has(self.minimum) || !has(self.maximum) || self.minimum <= self.maximum",message="minimum must be less than or equal to maximum"
+// +kubebuilder:validation:XValidation:rule="(!has(self.minimum) && !has(self.maximum)) || self.type in ['integer', 'number']",message="minimum and maximum apply only to integer and number parameters"
 type ParameterSpec struct {
 	// Type is the value type of the parameter.
 	// +required
@@ -145,8 +151,11 @@ type ParameterSpec struct {
 // Readiness says how to tell that a child CR is ready.
 type Readiness struct {
 	// Condition is the status condition type on the child CR that means Ready.
+	// It has the shape of a metav1.Condition type.
 	// +required
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=316
+	// +kubebuilder:validation:Pattern=`^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$`
 	Condition string `json:"condition"`
 }
 
@@ -175,6 +184,8 @@ type IngressPath struct {
 // +kubebuilder:printcolumn:name="Kind",type=string,JSONPath=`.spec.target.kind`
 // +kubebuilder:printcolumn:name="Default",type=string,JSONPath=`.spec.defaultEnablement`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+// +kubebuilder:validation:XValidation:rule="self.metadata.name.size() <= 63 && self.metadata.name.matches('^[a-z][a-z0-9]*(-[a-z][a-z0-9]*)*$')",message="metadata.name must be lowercase segments joined by single '-', each starting with a letter, at most 63 characters (ADR 0001 decision 41)"
+// +kubebuilder:validation:XValidation:rule="!has(self.spec.dependsOn) || !(self.metadata.name in self.spec.dependsOn)",message="spec.dependsOn must not list the blueprint itself"
 
 // ServiceBlueprint is the Schema for the serviceblueprints API.
 type ServiceBlueprint struct {
