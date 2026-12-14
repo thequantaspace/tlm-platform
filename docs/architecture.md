@@ -267,7 +267,7 @@ Features are entries in the Tenant's `spec.features` map, keyed by ServiceBluepr
 
 - **video-calls**: the opt-in `video-calls` blueprint, which deploys the video service. It takes the parameter `maxParticipants`, which defaults to 50. A higher cap is set by raising the parameter on the Tenant.
 
-A feature's key is the blueprint's name. Kubernetes object names must be lowercase, so these keys are lowercase too, as in `video-calls`.
+A feature's key is the blueprint's name. Blueprint names are DNS labels made of lowercase letters, digits and single hyphens, where every segment starts with a letter, so these keys are too, as in `video-calls` (ADR 0001 decision 41).
 
 Adopters add features by registering new blueprints. See Extensibility: ServiceBlueprint.
 

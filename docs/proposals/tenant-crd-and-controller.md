@@ -68,7 +68,10 @@ Set owner references on every child CR. Use server-side apply so reconciles are 
 ## Webhooks
 
 - Defaulting: the plan defaults to free.
-- Validation: every `features` key must match a registered blueprint. Blueprint names are lowercase, so a feature key is lowercase too, such as `video-calls`. Features must be eligible for the plan, so subscription-only blueprints are rejected on free. The subdomain can't change and must be unique, and the admin email must be valid. Parameters are validated against the blueprint's optional parameter schema.
+- Validation: every `features` key must match a registered blueprint. Blueprint names are DNS labels, so a feature key is one too, such as `video-calls`. Features must be eligible for the plan, so subscription-only blueprints are rejected on free. The subdomain can't change and must be unique, and the admin email must be valid. Parameters are validated against the blueprint's optional parameter schema.
+- Dependencies: a feature can't be disabled while an applicable blueprint depends on it, and a blueprint can't be enabled when a dependency of it wouldn't apply to the Tenant (ADR 0001 decisions 4 and 43).
+- Blueprint names: a ServiceBlueprint name matches `^[a-z][a-z0-9]*(-[a-z][a-z0-9]*)*$` and has at most 63 characters, so it has no dots, no repeated hyphens and no segment that starts with a digit. The ServiceBlueprint CRD enforces this on `metadata.name`, so it holds without a webhook, and two blueprints can never share a `<Blueprint>ServiceReady` condition (ADR 0001 decision 41).
+- Subdomain conflicts: two Tenants created at the same moment can both pass the uniqueness check. The tenant operator therefore gives the host only to the oldest Tenant that claims it, by `creationTimestamp` and then by name, and every other claimant shows `IngressReady=False` with reason `SubdomainConflict` until the holder is deleted, or until the claimant is deleted and created again with a free subdomain, because the subdomain stays immutable (ADR 0001 decision 42).
 
 ## Deletion
 
