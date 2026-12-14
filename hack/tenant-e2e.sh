@@ -13,13 +13,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# End-to-end run of the tenant reconciler (milestone 6) and its webhooks (milestone 7) on the kind cluster.
+# End-to-end run of the tenant reconciler (milestone 6), its webhooks (milestone 7) and the admin bootstrap
+# (milestone 8) on the kind cluster.
 #
 # Usage: hack/tenant-e2e.sh [group ...]     or     hack/tenant-e2e.sh --self-test (offline helper tests)
 #   Groups, run in this order when none is given:
 #     contract provision state traffic mtls observability idempotency isolation plan catalog drift
 #     testblueprints deletion                       (milestone 6, unchanged: evidence 40 to 54)
 #     webhooks conflict                             (milestone 7, hack/e2e/m07-groups.sh: evidence 55 to 67)
+#     bootstrap                                     (milestone 8, hack/e2e/m08-groups.sh: evidence 70 to 88)
+#   bootstrap:<step,...> runs only those bootstrap steps, named by evidence number (bootstrap:74,83), plus
+#   the steps they need: 70 and 72 always (the clean slate and the fixture Tenants), 73 for the setup links,
+#   and the steps whose Tenants or counters a later step reads (m8_select_steps). 82, 87 and the summary always run.
 #   Each group writes its evidence files into the evidence directory, and the run ends with
 #   69-e2e-summary.txt, a PASS/FAIL tally. Every command we run is recorded on a line that starts with "$ ".
 #   In those lines "k" means "kubectl --context <context>".
@@ -32,13 +37,17 @@
 #   E2E_ORDER_SLACK_SECONDS (0)      tolerated seconds by which a child may precede its dependency's
 #                                    ServiceReady lastTransitionTime (AC 23); 0 is the strict criterion
 #   E2E_GATEWAY_SERVICE_NAME (tlm-gateway)  the service.name Envoy puts on its spans (AC 53)
-#   E2E_MILESTONE (m07-webhooks)     the .verification/ directory the evidence goes to by default
+#   E2E_MILESTONE (m08-admin-bootstrap)  the .verification/ directory the evidence goes to by default
 #   E2E_EVIDENCE_DIR (.verification/$E2E_MILESTONE)  where the evidence files go
+#   bootstrap only: E2E_PRODUCT_NAME (Nexus), E2E_SETUP_LINK_FORM (query, or fragment after D47's switch),
+#   E2E_ACTIVATION_SECONDS (60), E2E_RECONCILE_SETTLE_SECONDS (20), E2E_POLL_FLAT_SECONDS (90),
+#   E2E_BOOTSTRAP_TIMEOUT (420)
 #
 # Hygiene: the e2e reads Secrets only for their public ca.crt key (through a pipe, into a private temp file
 # or sha256sum), the webhook serving Secret's public tls.crt (its serial), and, for AC 22, the pg-auth-app
 # creationTimestamp. It never reads or decodes any other
-# Secret data. At the end we pattern-scan every evidence file and the collected tenant operator log for
+# Secret data, except in the bootstrap group (hack/e2e/m08-groups.sh, whose header lists what it reads and how
+# every value it must not show is kept out of the evidence). At the end we pattern-scan every evidence file and the collected tenant operator log for
 # secret-looking content (private keys, passwords, tokens, credentials in URIs, JWTs, long key=value runs),
 # and print only file:line positions of any hit, never the line.
 set -uo pipefail
@@ -49,7 +58,7 @@ CLUSTER_NAME="${CLUSTER_NAME:-tlm}"
 CONTEXT="${KUBE_CONTEXT:-kind-${CLUSTER_NAME}}"
 NEXUS_DIR="$(cd "${NEXUS_DIR:-${ROOT}/../nexus}" 2>/dev/null && pwd || echo "${NEXUS_DIR:-${ROOT}/../nexus}")"
 ROOT_DOMAIN="${TLM_ROOT_DOMAIN:-127.0.0.1.nip.io}"
-EVIDENCE_DIR="${E2E_EVIDENCE_DIR:-${ROOT}/.verification/${E2E_MILESTONE:-m07-webhooks}}"
+EVIDENCE_DIR="${E2E_EVIDENCE_DIR:-${ROOT}/.verification/${E2E_MILESTONE:-m08-admin-bootstrap}}"
 QUIET_SECONDS="${E2E_QUIET_SECONDS:-300}"
 RESTART_SETTLE="${E2E_RESTART_SETTLE_SECONDS:-60}"
 READY_TIMEOUT="${E2E_READY_TIMEOUT:-900}"
@@ -64,7 +73,7 @@ OBS_NS=platform-observability
 T1=acme   # deploy/samples/tenant-free.yaml
 T2=bravo  # hack/e2e/tenant-bravo.yaml
 ALL_GROUPS=(contract provision state traffic mtls observability idempotency isolation plan catalog drift testblueprints deletion
-  webhooks conflict)
+  webhooks conflict bootstrap)
 
 # AC 46: "<method> <path> <service>" for every routed path, then the video-calls paths.
 # AC 40: "<service> <path type> <path> <port>" for every rule the tenant's HTTPRoutes must hold (D33).
@@ -77,6 +86,11 @@ FREE_SERVICES=(auth messaging notification postgres realtime-gateway redis works
 ROUTE_CASES=("POST /login auth" "POST /setup auth" "GET /channels workspace" "POST /channels/abc/members workspace"
   "GET /members workspace" "POST /messages messaging" "GET /channels/abc/messages messaging" "GET /ws realtime-gateway")
 VIDEO_CASES=("POST /rooms video-calls" "GET /rooms/abc video-calls")
+# AC 46, 52: the answer each routed case must get, as "<code>/<source>" (answer_src). A stub answers
+# "501/<service>". Since M8, auth implements POST /setup, and our body-less POST is a made-up token:
+# 400 {"error":"invalid_token"} (nexus docs/auth.md, M8 AC 25). Envoy never writes that body.
+declare -A ROUTE_ANSWER=(["POST /setup"]="400/error=invalid_token")
+route_want() { local w="${ROUTE_ANSWER["$1 $2"]:-}"; printf '%s\n' "${w:-501/$3}"; }   # <method> <path> <service>
 # AC 47 and 48: Envoy must answer these itself with 404.
 UNKNOWN_CASES=("GET /nope" "GET /channels/abc")
 INTERNAL_CASES=("GET /validate" "POST /users" "POST /publish" "GET /healthz" "GET /metrics")
@@ -92,12 +106,13 @@ SAVED_PODS=" "
 RUN_START_TS=""
 START=${SECONDS}
 
-# Executed by kubectl exec in a workspace pod (it has python3). argv: host port mode(tcp|tls).
+# Executed by kubectl exec in a workspace pod (it has python3). argv: host port mode(tcp|tls) [connect timeout s, 5].
 # tls connects without a client certificate and reports whether the server let a request through.
 PROBE_PY='import socket, ssl, sys
 host, port, mode = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+limit = float(sys.argv[4]) if len(sys.argv) > 4 else 5
 try:
-    s = socket.create_connection((host, port), timeout=5)
+    s = socket.create_connection((host, port), timeout=limit)
 except socket.timeout:
     print("TCP_TIMEOUT"); sys.exit(0)
 except OSError as e:
@@ -126,6 +141,30 @@ FILES=()
 declare -A FILE_PASS=() FILE_FAIL=()
 
 k() { kubectl --context "${CONTEXT}" --request-timeout=30s "$@"; }
+
+# bg_kubectl <out file> <kubectl args ...>: starts the kubectl binary itself in the background, so BG_PID is
+# kubectl's own PID. Backgrounding a shell function or a subshell gives the shell's PID instead, and killing it
+# leaves kubectl running. KUBECTL_BIN overrides the binary (self-tests).
+BG_PID=""
+bg_kubectl() {
+  local out="$1" bin="${KUBECTL_BIN:-}"
+  shift
+  [[ -n "${bin}" ]] || bin="$(type -P kubectl)" || return 1
+  "${bin}" --context "${CONTEXT}" "$@" >"${out}" 2>&1 &
+  BG_PID=$!
+}
+
+# stop_bg <pid>: TERM, up to 2s to exit, then KILL; any children go too. Safe on an empty or finished PID.
+stop_bg() {
+  local i
+  [[ -n "${1:-}" ]] || return 0
+  pkill -P "$1" 2>/dev/null
+  kill "$1" 2>/dev/null
+  for i in $(seq 10); do kill -0 "$1" 2>/dev/null || break; sleep 0.2; done
+  kill -9 "$1" 2>/dev/null
+  wait "$1" 2>/dev/null
+  return 0
+}
 
 note() { printf '%s\n' "$*" | tee -a "${EV}"; }
 
@@ -315,7 +354,7 @@ gw() {
     "$2" "${data[*]:+ -d ''}" "${host}" "${host}" "$3" >>"${EV}"
   GW_CODE="$(curl -sS -X "$2" "${data[@]}" --max-time 15 --cacert "${CA_FILE}" --resolve "${host}:443:127.0.0.1" \
     -D "${TMP}/h" -o "${TMP}/b" -w '%{http_code}' "https://${host}$3" 2>"${TMP}/e")" || GW_CODE="curl-error"
-  GW_SVC="$(jq -r '.service // empty' "${TMP}/b" 2>/dev/null)"
+  GW_SVC="$(answer_src "${TMP}/b")"
   if grep -qi '^x-envoy-upstream-service-time:' "${TMP}/h" 2>/dev/null; then GW_UPSTREAM=yes; else GW_UPSTREAM=no; fi
   note "  -> ${GW_CODE} upstream=${GW_UPSTREAM} body=$(head -c 200 "${TMP}/b" 2>/dev/null | tr -d '\n') $(head -c 200 "${TMP}/e" | tr -d '\n')"
 }
@@ -352,30 +391,37 @@ gw_answer() {
   [[ "$2" == POST ]] && data=(-d '')
   code="$(curl -s -o "${f}" -X "$2" "${data[@]}" --max-time 10 --cacert "${CA_FILE}" --resolve "${host}:443:127.0.0.1" \
     -w '%{http_code}' "https://${host}$3")"
-  svc="$(jq -r '.service // "-"' "${f}" 2>/dev/null)"
+  svc="$(answer_src "${f}")"
   echo "${code:-000}/${svc:--}"
 }
 
-gw_correct() { [[ "$(gw_answer "$1" "$2" "$3")" == "501/$4" ]]; }
+# answer_src <body file>: who wrote a JSON answer. A stub names itself ("service"); an implemented handler
+# gives "error=<code>". Prints nothing for an empty or non-JSON body (Envoy's own answers).
+answer_src() { jq -r '.service // (if (.error|type)=="string" then "error=" + .error else empty end)' "$1" 2>/dev/null; }
+
+# gw_correct <subdomain> <method> <path> <service> [want]: want defaults to route_want's answer for the case.
+gw_correct() { [[ "$(gw_answer "$1" "$2" "$3")" == "${5:-$(route_want "$2" "$3" "$4")}" ]]; }
 
 # expect_501_stable <AC> <subdomain> <method> <path> <service>: the first request may retry for up to 15s
-# (the Gateway programs a new route shortly after TenantReady); after the first 501 from <service>, every
-# one of the next 11 answers (one recorded with its body, then 10) must be that same 501.
+# (the Gateway programs a new route shortly after TenantReady); after the first correct answer, every one of
+# the next 11 answers (one recorded with its body, then 10) must be that same answer. The correct answer is
+# route_want's: 501 from the stub <service>, or the real answer of a path the service implements (AC 46).
 expect_501_stable() {
-  local answers=() a bad=0 first i
-  wait_until 15 "the first 501 from $5 on $3 $4" gw_correct "$2" "$3" "$4" "$5"
+  local answers=() a bad=0 first i want
+  want="$(route_want "$3" "$4" "$5")"
+  wait_until 15 "the first ${want} from $5 on $3 $4" gw_correct "$2" "$3" "$4" "$5" "${want}"
   first=$?
   gw "$2" "$3" "$4"
-  [[ "${GW_CODE}" == 501 && "${GW_SVC}" == "$5" ]] || bad=1
-  printf '$ %s\n' "for i in \$(seq 10); do curl -s -X $3 --cacert \"\$CA\" --resolve $2.${ROOT_DOMAIN}:443:127.0.0.1 https://$2.${ROOT_DOMAIN}$4; done   # code/service" >>"${EV}"
+  [[ "${GW_CODE}/${GW_SVC}" == "${want}" ]] || bad=1
+  printf '$ %s\n' "for i in \$(seq 10); do curl -s -X $3 --cacert \"\$CA\" --resolve $2.${ROOT_DOMAIN}:443:127.0.0.1 https://$2.${ROOT_DOMAIN}$4; done   # code/source" >>"${EV}"
   for i in $(seq 10); do
     a="$(gw_answer "$2" "$3" "$4")"
     answers+=("${a}")
-    [[ "${a}" == "501/$5" ]] || bad=1
+    [[ "${a}" == "${want}" ]] || bad=1
   done
   note "  -> ${answers[*]}"
   [[ "${first}" -eq 0 && "${bad}" -eq 0 ]]
-  check "$1" "$3 https://$2.${ROOT_DOMAIN}$4: 501 from $5 within 15s, then 11 consecutive correct answers" $? "${answers[*]}"
+  check "$1" "$3 https://$2.${ROOT_DOMAIN}$4: ${want} from $5 within 15s, then 11 consecutive correct answers" $? "${answers[*]}"
 }
 
 # start_prober <subdomain> <file>: in a subshell, every 0.5s, POST /login and GET /members, one line per answer.
@@ -412,13 +458,29 @@ promq() {
   k get --raw "/api/v1/namespaces/${OBS_NS}/services/kps-prometheus:9090/proxy/api/v1/query?query=$(jq -rn --arg q "$1" '$q|@uri')"
 }
 
-# True once every scrape target in namespace $1 has a sample newer than epoch $2.
+# True once every scrape target in namespace $1 has a sample newer than epoch $2 + 1, and every Ready pod of the
+# namespace (but our probe pods, which serve no metrics) is one of those targets. Without the second part, a
+# new pod that Prometheus has not discovered yet has no "up" series, so its counters would go unread.
+# The + 1: callers pass "date +%s", whole seconds rounded down, and "up" carries the scrape's start time, so a
+# scrape that started up to 1s before the request ended would otherwise count as after it.
 scraped_after() {
-  local v
+  local v pods seen p
   v="$(promq "min(timestamp(up{namespace=\"$1\"}))" | jq -r '.data.result[0].value[1] // 0')"
-  awk -v v="${v}" -v t="$2" 'BEGIN { exit !(v > t) }'
+  awk -v v="${v}" -v t="$2" 'BEGIN { exit !(v > t + 1) }' || return 1
+  pods="$(k -n "$1" get pods -l "!${PROBE_POD_LABEL}" -o json | jq -r "${JQ_READY_PODS}")" || return 1
+  seen=" $(promq "timestamp(up{namespace=\"$1\"}) > $(($2 + 1))" | jq -r '[.data.result[].metric.pod // empty]|join(" ")') "
+  for p in ${pods}; do [[ "${seen}" == *" ${p} "* ]] || return 1; done
 }
+PROBE_POD_LABEL=e2e.tlm.quantaspace.com/probe   # the M8 debug pods (PROBE_LABEL in m08-groups.sh)
+JQ_READY_PODS='.items[]|select(.metadata.deletionTimestamp == null and .status.phase == "Running")
+  |select([.status.conditions[]?|select(.type=="Ready" and .status=="True")]|length==1)|.metadata.name' 
 
+# gateway_requests_by_service <namespace>: as requests_by_service, without the tenant operator's own adminStatus
+# polls (GET /users/status, called directly on the service since M8, never through the Gateway; M8 brief A15).
+gateway_requests_by_service() {
+  promq "sum by (service) (http_requests_total{namespace=\"$1\"} unless http_requests_total{method=\"GET\",route=\"/users/status\"})" |
+    jq -r '.data.result|sort_by(.metric.service)[]|"\(.metric.service) \(.value[1])"'
+}
 requests_by_service() { # namespace -> "service total" lines
   promq "sum by (service) (http_requests_total{namespace=\"$1\"})" |
     jq -r '.data.result|sort_by(.metric.service)[]|"\(.metric.service) \(.value[1])"'
@@ -463,6 +525,21 @@ ensure_ready() { # ensure_ready <tenant ...>: applies a missing Tenant and waits
 
 video_on() { tenant_json "$1" | jq -e '.spec.features["video-calls"].enabled==true' >/dev/null; }
 
+# ensure_sample_state <tenant>: the state group asserts the sample as provisioned (plan free, no video-calls).
+# A full run gets there from provision; a partial run starts from whatever the last run left (plan and traffic
+# move acme to subscription with video-calls), so we put the sample state back first and say so.
+ensure_sample_state() {
+  local tj
+  tj="$(tenant_json "$1")" || return 1
+  if [[ "$(jq -r '.spec.plan // "free"' <<<"${tj}")" != free ]]; then
+    note "  ${1} is on plan $(jq -r .spec.plan <<<"${tj}") from an earlier run; back to free for the sample's checks"
+    cmd "k patch tenant $1 --type=merge -p '{\"spec\":{\"plan\":\"free\"}}'"
+  fi
+  ensure_video "$1" off || return 1
+  wait_until "${READY_TIMEOUT}" "ExtendedNamespace $1 on plan free without video-calls" bash -c \
+    "kubectl --context ${CONTEXT} get extendednamespace $1 -o json | jq -e '.spec.plan==\"free\" and (.spec.services|index(\"video-calls\")|not)' >/dev/null"
+}
+
 ensure_video() { # ensure_video <tenant> on|off
   if [[ "$2" == on ]] && ! video_on "$1"; then
     cmd "k patch tenant $1 --type=merge --patch-file hack/e2e/patch-video-on.yaml"
@@ -497,6 +574,7 @@ scale_operator() {
 }
 
 cleanup() {
+  declare -F m08_cleanup >/dev/null && m08_cleanup
   declare -F m07_cleanup >/dev/null && m07_cleanup
   if [[ -n "${PROBER_PID}" ]]; then
     rm -f "${TMP}/prober.on"
@@ -525,19 +603,24 @@ save_operator_log() {
 }
 
 # secret_scan <file ...>: prints file:line of every line that looks like secret material, and never the line.
-# Patterns: a private key header; a password assignment; an API token; a URI with user:password@; a JWT;
+# Patterns: a private key header; a password assignment whose value is at least 6 characters up to a space, quote,
+# comma or brace (so prose such as "a 5-byte password: 400 {"error":"weak_password"}" and a JSON error code
+# are not one), and not a link, as in "Set your password: https://..." in a welcome email; an API token; a URI with user:password@; a JWT;
 # a key/secret/token/credential field whose value is a long base64 or hex run. A value that starts with "/" is a
 # file path (controller-runtime's certwatcher logs "key":"/tmp/k8s-webhook-server/serving-certs/tls.key"), not a key.
 secret_scan() {
   local q="[\"']?"
-  grep -nHiE \
-    -e 'BEGIN [A-Z ]*PRIVATE KEY' \
-    -e "(password|passwd|pwd)${q}[[:space:]]*[=:]" \
-    -e 'api[-_]?token' \
-    -e '[a-z][a-z0-9+.-]*://[^/[:space:]:@"]+:[^/[:space:]@"]+@' \
-    -e 'eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}' \
-    -e "(secret|token|key|credential)[a-z_-]*${q}[[:space:]]*[=:][[:space:]]*${q}([A-Za-z0-9+_-][A-Za-z0-9+/_-]{31,}={0,2}|[0-9a-f]{32,})" \
-    "$@" 2>/dev/null | cut -d: -f1,2
+  {
+    grep -nHiE \
+      -e 'BEGIN [A-Z ]*PRIVATE KEY' \
+      -e 'api[-_]?token' \
+      -e '[a-z][a-z0-9+.-]*://[^/[:space:]:@"]+:[^/[:space:]@"]+@' \
+      -e 'eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}' \
+      -e "(secret|token|key|credential)[a-z_-]*${q}[[:space:]]*[=:][[:space:]]*${q}([A-Za-z0-9+_-][A-Za-z0-9+/_-]{31,}={0,2}|[0-9a-f]{32,})" \
+      "$@" 2>/dev/null
+    grep -nHiE "(password|passwd|pwd)${q}[[:space:]]*[=:][[:space:]]*${q}[^[:space:]\"',}]{6,}" "$@" 2>/dev/null |
+      grep -viE "^[^:]+:[0-9]+:.*(password|passwd|pwd)${q}[[:space:]]*[=:][[:space:]]*https?://"
+  } | cut -d: -f1,2 | sort -t: -k1,1 -k2,2n -u
 }
 
 # redact_admin_yaml < Tenant YAML: replaces the values of spec.admin's email, firstName and lastName (the only
@@ -687,14 +770,27 @@ JQ_WORKLOAD='[.items[]|select(.metadata.name==$b)][0]|
 # AC 36: observedGeneration everywhere equals the generation, and every condition has a reason and a message.
 JQ_CONDITIONS='.metadata.generation as $g | (.status.observedGeneration==$g) and
   ([.status.conditions[]|select(.observedGeneration!=$g or (.reason//"")=="" or (.message//"")=="")]|length==0)'
-# AC 38: no admin onboarding state.
-JQ_NO_ADMIN='([.status.conditions[]?|select(.type=="AdminProvisioned")]|length==0) and
-  (.status|has("adminProvisioned") or has("invitationSent") or has("adminActivated")|not)'
+# AC 38 (superseded by M8 under AC 51): exactly one AdminProvisioned condition, owned by the onboarding controller.
+# Both controllers write status with the same field manager, so managedFields cannot tell them apart. We judge
+# ownership by the reason instead: only the onboarding reconciler sets these reasons (rollup.Apply never touches
+# AdminProvisioned). The onboarding flags, when set, are true (they are omitempty booleans).
+ONBOARDING_REASONS='["WaitingForTenantReady","NoProvisionHook","OnboardingHookConflict","SmokeCheckFailed","ProvisionFailed",
+  "ProvisionRejected","SecretConflict","InvitationPending","InvitationFailed","InvitationSent","InvitationNotSent","AdminActivated"]'
+JQ_ADMIN_ONBOARDED="${ONBOARDING_REASONS}"' as $r | [.status.conditions[]?|select(.type=="AdminProvisioned")] as $c |
+  ($c|length==1) and ($c[0]|(.status=="True" or .status=="False") and ((.reason//"") as $x|$r|index($x)!=null) and (.message//"")!="") and
+  ([.status|(.adminProvisioned, .invitationSent, .adminActivated)|select(.!=null and .!=true)]|length==0)'
+# AC 52: true when no rule of any HTTPRoute would match /users or /users/status (Exact, PathPrefix or regex).
+JQ_ROUTES_NO_USERS='[.items[]?.spec.rules[]?.matches[]?.path|select(.!=null) as $m | ("/users","/users/status") as $p |
+  ($m.value//"/") as $v | select(
+    (($m.type//"PathPrefix")=="Exact" and $v==$p) or
+    (($m.type//"PathPrefix")=="PathPrefix" and (($v|rtrimstr("/")) as $b|$b=="" or $p==$b or ($p|startswith($b+"/")))) or
+    ($m.type=="RegularExpression" and ($p|test("^(?:"+$v+")$"))))]|length==0'
 
 # Saved state of both settled Tenants, before any change (AC 6, 7, 12, 13, 34, 35, 36, 38).
 group_state() {
   ev_open 54-tenant-state.txt "Settled Tenant state: SSA managers, RBAC, ExtendedNamespace, status (AC 6, 7, 12, 13, 34, 35, 36, 38)"
   ensure_ready "${T1}" "${T2}" || { check "setup" "both Tenants Ready" 1; return 0; }
+  ensure_sample_state "${T1}" || { check "setup" "Tenant ${T1} back on the sample state (plan free, no video-calls)" 1; return 0; }
   load_blueprints
   local t ns tj r name ok out sa="system:serviceaccount:${OP_NS}:tlm-tenant-operator"
   for t in "${T1}" "${T2}"; do
@@ -727,7 +823,7 @@ group_state() {
     out="$(k get extendednamespace "${t}" -o json)"
     jq -e --arg t "${t}" --arg want "$(printf '%s\n' "${FREE_SERVICES[@]}" | jq -R . | jq -sc .)" "${JQ_ENS_SPEC}" <<<"${out}" >/dev/null
     check "AC 12" "ExtendedNamespace ${t}: tenantName ${t}, plan free, services exactly ${FREE_SERVICES[*]} (no video-calls)" $? \
-      "services $(jq -c .spec.services <<<"${out}")"
+      "tenantName $(jq -r .spec.tenantName <<<"${out}"), plan $(jq -r .spec.plan <<<"${out}"), services $(jq -c .spec.services <<<"${out}")"
     jq -e --arg t "${t}" --arg uid "$(jq -r .metadata.uid <<<"${tj}")" "${JQ_ENS_OWNER}" <<<"${out}" >/dev/null
     check "AC 13" "ExtendedNamespace ${t} has a controller owner reference to Tenant ${t} with blockOwnerDeletion" $?
 
@@ -758,15 +854,18 @@ group_state() {
     jq -e "${JQ_CONDITIONS}" <<<"${tj}" >/dev/null
     check "AC 36" "Tenant ${t}: status.observedGeneration and every condition's observedGeneration equal metadata.generation, each with a reason and a message" $?
 
-    note "## AC 38: no admin onboarding state"
-    jq -e "${JQ_NO_ADMIN}" <<<"${tj}" >/dev/null
-    check "AC 38" "Tenant ${t}: no AdminProvisioned condition; adminProvisioned, invitationSent and adminActivated unset" $?
+    note "## AC 38 (superseded by M8, approved under AC 51): AdminProvisioned is present and owned by the onboarding controller"
+    jq -r '.status.conditions[]?|select(.type=="AdminProvisioned")|"AdminProvisioned | \(.status) | \(.reason)"' <<<"${tj}" | tee -a "${EV}"
+    jq -e "${JQ_ADMIN_ONBOARDED}" <<<"${tj}" >/dev/null
+    check "AC 38" "Tenant ${t}: one AdminProvisioned condition with an onboarding-controller reason and a message; onboarding flags, when set, are true" $? \
+      "same field manager for both controllers, so ownership is judged by the reason"
   done
 
   note "## AC 7: the operator's RBAC"
   cmd "k get clusterrole tlm-tenant-operator -o yaml"
   local verb res want got
-  for c in "get secrets ${T1} no" "list configmaps ${T1} no" "create deployments.apps ${T1} no" \
+  # M8 ADR decision 45: the operator may get Secrets in a tenant namespace by name, never list or watch them.
+  for c in "list secrets ${T1} no" "watch secrets ${T1} no" "list configmaps ${T1} no" "create deployments.apps ${T1} no" \
     "patch tenants.tlm.quantaspace.com/status - yes" "create httproutes.gateway.networking.k8s.io ${T1} yes"; do
     read -r verb res t want <<<"${c}"
     if [[ "${t}" == - ]]; then
@@ -792,7 +891,7 @@ group_traffic() {
   check_routes "${T2}" "${EXPECTED_RULES[@]}"
 
   local c m p s
-  note "## AC 46: each routed path reaches its service over mutual TLS (501 with the service named in the body)"
+  note "## AC 46: each routed path reaches its service over mutual TLS (a stub's 501 with the service named in the body; auth's own 400 invalid_token on POST /setup since M8)"
   for c in "${ROUTE_CASES[@]}" "${VIDEO_CASES[@]}"; do
     read -r m p s <<<"${c}"
     expect_501_stable "AC 46" "${T1}" "${m}" "${p}" "${s}"
@@ -807,15 +906,15 @@ group_traffic() {
   # shellcheck disable=SC2046 # one argument per routed service
   wait_until 180 "http_requests_total for every routed service of ${T1}" has_service_series "tenant-${T1}" $(routed_services "${T1}")
   wait_until 120 "a scrape of tenant-${T1} after the AC 46 requests" scraped_after "tenant-${T1}" "$(date -u +%s)"
-  before="$(quiet "requests_by_service tenant-${T1}")"
+  before="$(quiet "gateway_requests_by_service tenant-${T1}")"
   note "request totals before: $(tr '\n' ';' <<<"${before}")"
   for c in "${INTERNAL_CASES[@]}"; do read -r m p <<<"${c}"; expect_envoy_404 "AC 48" "${T1}" "${m}" "${p}"; done
   t_req="$(date -u +%s)"
   wait_until 120 "a scrape of tenant-${T1} after the internal requests" scraped_after "tenant-${T1}" "${t_req}"
-  after="$(quiet "requests_by_service tenant-${T1}")"
+  after="$(quiet "gateway_requests_by_service tenant-${T1}")"
   note "request totals after:  $(tr '\n' ';' <<<"${after}")"
   [[ -n "${before}" && "${before}" == "${after}" ]]
-  check "AC 48" "no service's http_requests_total moved during the internal requests" $?
+  check "AC 48" "no service's http_requests_total moved during the internal requests (the operator's GET /users/status polls left out)" $?
 
   note "## AC 49: a host that is no Tenant's"
   expect_envoy_404 "AC 49" nobody POST /login
@@ -917,23 +1016,31 @@ group_observability() {
   ensure_ready "${T1}" || { check "setup" "Tenant ${T1} Ready" 1; return 0; }
   ensure_video "${T1}" on
   extract_ca || { check "setup" "root CA extracted" 1; return 0; }
-  local c m p s route t_req res
+  local c m p s route code t_req res
   note "## traffic: one request per routed path on ${T1}"
   for c in "${ROUTE_CASES[@]}" "${VIDEO_CASES[@]}"; do read -r m p s <<<"${c}"; gw "${T1}" "${m}" "${p}"; done
   t_req="$(date -u +%s)"
   wait_until 120 "a scrape of tenant-${T1} after the requests" scraped_after "tenant-${T1}" "${t_req}"
 
-  note "## AC 52: http_requests_total{tenant=\"${T1}\",code=\"501\"} by service and route"
+  note "## AC 52: http_requests_total{tenant=\"${T1}\"} by service and route: code 501 from each stub, 400 from auth's POST /setup (M8)"
   res="$(cmd "promq 'sum by (service, route, code) (http_requests_total{namespace=\"tenant-${T1}\",tenant=\"${T1}\"})' | jq -r '.data.result|sort_by(.metric.service,.metric.route)[]|\"\\(.metric.service) \\(.metric.route) \\(.metric.code) \\(.value[1])\"'")"
   for c in "${ROUTE_CASES[@]}" "${VIDEO_CASES[@]}"; do
     read -r m p s <<<"${c}"
     route="$(sed -E 's#/abc(/|$)#/{id}\1#' <<<"${p}")"
-    grep -qE "^${s} ${route//[\{\}]/.} 501 [1-9]" <<<"${res}"
-    check "AC 52" "series service=${s} route=${route} code=501 tenant=${T1} has samples" $?
+    code="$(route_want "${m}" "${p}" "${s}")" code="${code%%/*}"
+    grep -qE "^${s} ${route//[\{\}]/.} ${code} [1-9]" <<<"${res}"
+    check "AC 52" "series service=${s} route=${route} code=${code} tenant=${T1} has samples" $?
   done
-  res="$(cmd "promq 'count(http_requests_total{namespace=~\"tenant-(${T1}|${T2})\",route=~\"/validate|/users|/publish|/healthz|/metrics\"})' | jq -r '.data.result|length'")"
+  res="$(cmd "promq 'count(http_requests_total{namespace=~\"tenant-(${T1}|${T2})\",route=~\"/validate|/publish|/healthz|/metrics\"})' | jq -r '.data.result|length'")"
   [[ "${res##*$'\n'}" == 0 ]]
-  check "AC 52" "no http_requests_total series for the internal paths in either tenant" $?
+  check "AC 52" "no http_requests_total series for the internal paths (/validate, /publish, /healthz, /metrics) in either tenant" $? \
+    "/users is left out: the operator calls POST /users and GET /users/status since M8 (AC 51)"
+  local rt
+  for rt in "${T1}" "${T2}"; do
+    printf '$ %s\n' "routes_json ${rt} | jq '<any Exact, PathPrefix or regex rule matching /users or /users/status>'" >>"${EV}"
+    routes_json "${rt}" | jq -e "${JQ_ROUTES_NO_USERS}" >/dev/null
+    check "AC 52" "tenant-${rt}: no HTTPRoute rule matches /users or /users/status (operator-only paths)" $?
+  done
   note "## gateway metrics with the tenant label from envoy-proxy-podmonitor.yaml (supporting)"
   res="$(cmd "promq 'sum by (tenant) (envoy_cluster_upstream_rq_total{tenant=~\"${T1}|${T2}\"})' | jq -r '.data.result[]|\"\\(.metric.tenant) \\(.value[1])\"'")"
   grep -q "^${T1} " <<<"${res}"
@@ -1376,16 +1483,17 @@ operator_log_report() {
 summary() {
   ev_open 69-e2e-summary.txt "tenant-e2e summary"
   local f hits total_p=0 total_f=0
-  printf '$ %s\n' "secret_scan [4-6]?-*.txt 53-operator.log   # all evidence but this summary; prints file:line only" >>"${EV}"
-  hits="$(cd "${EVIDENCE_DIR}" && secret_scan $(ls [4-6]?-*.txt 53-operator.log 2>/dev/null | grep -v '^69-') | tr '\n' ' ')"
+  printf '$ %s\n' "secret_scan \$(evidence_files)   # [4-8]?-*.txt (the e2e's own files), 53-operator.log, 65-httproute.*, all but this summary; file:line only" >>"${EV}"
+  hits="$(cd "${EVIDENCE_DIR}" && secret_scan $(evidence_files) | tr '\n' ' ')"
   note "  ${hits:-none}"
   [[ -z "${hits}" ]]
-  check "hygiene" "no secret-looking content (private key, password, token, credential URI, JWT, long key=value run) in any evidence file" $?
-  printf '$ %s\n' "pii_scan [4-6]?-*.txt 53-operator.log 65-httproute.*   # any email address or admin name; file:line only" >>"${EV}"
-  hits="$(cd "${EVIDENCE_DIR}" && pii_scan $(ls [4-6]?-*.txt 53-operator.log 65-httproute.* 2>/dev/null | grep -v '^69-') | tr '\n' ' ')"
+  check "hygiene" "no secret-looking content (private key, password, token, credential URI, JWT, long key=value run) in any evidence file the e2e writes (40 to 89)" $?
+  printf '$ %s\n' "pii_scan \$(evidence_files)   # any email address or admin name; file:line only" >>"${EV}"
+  hits="$(cd "${EVIDENCE_DIR}" && pii_scan $(evidence_files) | tr '\n' ' ')"
   note "  ${hits:-none}"
   [[ -z "${hits}" ]]
-  check "hygiene" "no email address or admin name (${PII_NAMES}) in any evidence file" $?
+  check "hygiene" "no email address or admin name (${PII_NAMES}) in any evidence file the e2e writes (40 to 89)" $?
+  m08_summary_checks
   note ""
   note "file | PASS | FAIL"
   for f in "${FILES[@]}"; do
@@ -1445,10 +1553,44 @@ self_test() {
   printf '%s\n' 'x' 'DATABASE_URL=postgresql://app:s3cretpass@pg-rw:5432/app' >"${h}.dirty"
   t "secret_scan on clean text" fail test -n "$(secret_scan "${h}.clean")"
   t "secret_scan on a credential URI" pass test -n "$(secret_scan "${h}.dirty")"
+  printf '%s\n' 'Set your password: https://acme.127.0.0.1.nip.io/setup?token=abcdef...(43)' >"${h}.link"
+  printf '%s\n' 'x' 'password: hunter2hunter2' >"${h}.pw"
+  t "secret_scan: a password line whose value is a link" fail test -n "$(secret_scan "${h}.link")"
+  t "secret_scan: a password assignment, as file:line" pass test "$(secret_scan "${h}.pw" | sed 's#.*/##')" == st-headers.pw:2
   printf '%s\n' '{"logger":"controller-runtime.certwatcher","msg":"Updated current TLS certificate","cert":"/tmp/k8s-webhook-server/serving-certs/tls.crt","key":"/tmp/k8s-webhook-server/serving-certs/tls.key"}' >"${h}.path"
   printf '%s\n' '{"msg":"x","key":"Zm9vYmFyYmF6cXV4cXV1eHF1dXhxdXV4cXV1eHF1dXg="}' >"${h}.b64"
   t "secret_scan on the certwatcher's key file path" fail test -n "$(secret_scan "${h}.path")"
   t "secret_scan on a base64 key value" pass test -n "$(secret_scan "${h}.b64")"
+  # A JSON error code and prose before a status code are not credentials; real password shapes still are.
+  printf '%s\n' 'PASS [AC 24] POST /setup with a 5-byte password: 400 {"error":"weak_password"} -- 400 {"error":"weak_password"}' >"${h}.weak"
+  printf '%s\n' '{"error":"weak_password"}' 'reason: weak_password' 'password: <5' >"${h}.code"
+  t "secret_scan: a PASS line with 400 weak_password" fail test -n "$(secret_scan "${h}.weak")"
+  t "secret_scan: weak_password as a JSON error code or reason" fail test -n "$(secret_scan "${h}.code")"
+  printf '%s\n' '{"token":"x","password":"Pw3xampleOnlyForTest"}' >"${h}.pwjson"
+  printf '%s\n' 'PGPASSWORD=Pw3xampleOnly' >"${h}.pwenv"
+  printf '%s\n' "password='Pw3xampleOnly'" >"${h}.pwq"
+  t "secret_scan: a JSON password field" pass test -n "$(secret_scan "${h}.pwjson")"
+  t "secret_scan: a PGPASSWORD assignment" pass test -n "$(secret_scan "${h}.pwenv")"
+  t "secret_scan: a quoted password assignment" pass test -n "$(secret_scan "${h}.pwq")"
+
+  # AC 46, 52: the answer each routed case must get, and who wrote an answer.
+  t "route_want: a stub path wants 501 from its service" pass test "$(route_want GET /channels workspace)" == 501/workspace
+  t "route_want: POST /setup wants auth's 400 invalid_token (M8)" pass test "$(route_want POST /setup auth)" == 400/error=invalid_token
+  t "route_want: GET /setup is not POST /setup" pass test "$(route_want GET /setup auth)" == 501/auth
+  printf '%s' '{"error":"not implemented","service":"workspace"}' >"${h}.stub"
+  printf '%s' '{"error":"invalid_token"}' >"${h}.auth"
+  printf '%s' 'no healthy upstream' >"${h}.envoy"
+  t "answer_src: a stub names its service" pass test "$(answer_src "${h}.stub")" == workspace
+  t "answer_src: an implemented handler gives its error code" pass test "$(answer_src "${h}.auth")" == error=invalid_token
+  t "answer_src: Envoy's text body gives nothing" pass test -z "$(answer_src "${h}.envoy")"
+  t "answer_src: an empty body gives nothing" pass test -z "$(answer_src "${h}.empty")"
+
+  # scraped_after: the Ready pods it waits for (not Terminating, not Pending, not unready).
+  local pj='{"items":[{"metadata":{"name":"a"},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}},
+    {"metadata":{"name":"b","deletionTimestamp":"x"},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}},
+    {"metadata":{"name":"c"},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"False"}]}},
+    {"metadata":{"name":"d"},"status":{"phase":"Pending"}}]}'
+  t "JQ_READY_PODS: only the Ready, Running, not deleted pod" pass test "$(jq -r "${JQ_READY_PODS}" <<<"${pj}" | tr '\n' ' ')" == "a "
 
   # The state group's jq rules (AC 6, 12, 13, 35, 36, 38) on inline fixtures, each in both directions.
   local fx="${ROOT}/hack/e2e/selftest" want tenant ens
@@ -1474,9 +1616,23 @@ self_test() {
   t "AC 36: a stale status.observedGeneration" fail jq -e "${JQ_CONDITIONS}" <(jq '.status.observedGeneration=2' "${tenant}")
   t "AC 36: an empty message" fail jq -e "${JQ_CONDITIONS}" <(jq '.status.conditions[0].message=""' "${tenant}")
   t "AC 36: a missing reason" fail jq -e "${JQ_CONDITIONS}" <(jq 'del(.status.conditions[0].reason)' "${tenant}")
-  t "AC 38: no onboarding state" pass jq -e "${JQ_NO_ADMIN}" "${tenant}"
-  t "AC 38: invitationSent present" fail jq -e "${JQ_NO_ADMIN}" <(jq '.status.invitationSent=false' "${tenant}")
-  t "AC 38: an AdminProvisioned condition" fail jq -e "${JQ_NO_ADMIN}" <(jq '.status.conditions+=[{"type":"AdminProvisioned","status":"False"}]' "${tenant}")
+  local ap='.status.conditions+=[{"type":"AdminProvisioned","status":"True","reason":"AdminActivated","message":"m"}]'
+  t "AC 38: AdminProvisioned owned by onboarding" pass jq -e "${JQ_ADMIN_ONBOARDED}" <(jq "${ap}|.status.adminProvisioned=true" "${tenant}")
+  t "AC 38: WaitingForTenantReady, no flags yet" pass jq -e "${JQ_ADMIN_ONBOARDED}" <(jq '.status.conditions+=[{"type":"AdminProvisioned","status":"False","reason":"WaitingForTenantReady","message":"m"}]' "${tenant}")
+  t "AC 38: no AdminProvisioned condition" fail jq -e "${JQ_ADMIN_ONBOARDED}" "${tenant}"
+  t "AC 38: a reason the onboarding controller never sets" fail jq -e "${JQ_ADMIN_ONBOARDED}" <(jq "${ap}|.status.conditions[-1].reason=\"Ready\"" "${tenant}")
+  t "AC 38: two AdminProvisioned conditions" fail jq -e "${JQ_ADMIN_ONBOARDED}" <(jq "${ap}|${ap}" "${tenant}")
+  t "AC 38: an empty message" fail jq -e "${JQ_ADMIN_ONBOARDED}" <(jq "${ap}|.status.conditions[-1].message=\"\"" "${tenant}")
+  t "AC 38: a flag set to false" fail jq -e "${JQ_ADMIN_ONBOARDED}" <(jq "${ap}|.status.invitationSent=false" "${tenant}")
+  local rj='{"items":[{"spec":{"rules":[{"matches":[{"path":{"type":"Exact","value":"/login"}}]},{"matches":[{"path":{"type":"Exact","value":"/setup"}}]},
+    {"matches":[{"path":{"type":"RegularExpression","value":"/channels/[^/]+/members"}}]},{"matches":[{"path":{"type":"PathPrefix","value":"/rooms"}}]}]}}]}'
+  t "AC 52: the D33 routes match neither /users path" pass jq -e "${JQ_ROUTES_NO_USERS}" <<<"${rj}"
+  t "AC 52: no HTTPRoutes at all" pass jq -e "${JQ_ROUTES_NO_USERS}" <<<'{"items":[]}'
+  t "AC 52: PathPrefix /user-guide is not /users" pass jq -e "${JQ_ROUTES_NO_USERS}" <<<"$(jq '.items[0].spec.rules[3].matches[0].path.value="/user-guide"' <<<"${rj}")"
+  t "AC 52: an Exact /users rule" fail jq -e "${JQ_ROUTES_NO_USERS}" <<<"$(jq '.items[0].spec.rules[0].matches[0].path.value="/users"' <<<"${rj}")"
+  t "AC 52: PathPrefix /users catches /users/status" fail jq -e "${JQ_ROUTES_NO_USERS}" <<<"$(jq '.items[0].spec.rules[3].matches[0].path.value="/users"' <<<"${rj}")"
+  t "AC 52: PathPrefix / catches both" fail jq -e "${JQ_ROUTES_NO_USERS}" <<<"$(jq '.items[0].spec.rules[3].matches[0].path.value="/"' <<<"${rj}")"
+  t "AC 52: a regex matching /users/status" fail jq -e "${JQ_ROUTES_NO_USERS}" <<<"$(jq '.items[0].spec.rules[2].matches[0].path.value="/users/[^/]+"' <<<"${rj}")"
 
   local ty
   ty="$(printf '%s\n' 'spec:' '  admin:' '    email: admin@acme.example.com' '    firstName: Ada' '    lastName: Lovelace' '  displayName: Acme' '  subdomain: acme' |
@@ -1486,6 +1642,7 @@ self_test() {
   t "redact_admin_yaml keeps the keys" pass test "$(grep -c '<redacted>' <<<"${ty}")" -eq 3
 
   m07_self_test
+  m08_self_test
 
   echo "self-test: ${n} tests, ${fails} failed"
   [[ "${fails}" -eq 0 ]]
@@ -1493,15 +1650,23 @@ self_test() {
 
 main() {
   if [[ "${1:-}" == --self-test ]]; then self_test; exit; fi
-  local groups=("$@") g
-  [[ ${#groups[@]} -gt 0 ]] || groups=("${ALL_GROUPS[@]}")
-  for g in "${groups[@]}"; do
-    [[ " ${ALL_GROUPS[*]} " == *" ${g} "* ]] || { echo "unknown group ${g}; groups: ${ALL_GROUPS[*]}" >&2; exit 2; }
+  local groups=() g
+  for g in "$@"; do
+    if [[ "${g}" == bootstrap:* ]]; then   # bootstrap:<step,...>: only those bootstrap steps (m8_select_steps)
+      m8_select_steps "${g#bootstrap:}" || exit 2
+      g=bootstrap
+    fi
+    [[ " ${ALL_GROUPS[*]} " == *" ${g} "* ]] || { echo "unknown group ${g}; groups: ${ALL_GROUPS[*]}, or bootstrap:<step,...>" >&2; exit 2; }
+    groups+=("${g}")
   done
+  [[ ${#groups[@]} -gt 0 ]] || groups=("${ALL_GROUPS[@]}")
   for tool in kubectl jq curl python3 sha256sum base64; do
     command -v "${tool}" >/dev/null || { echo "missing tool: ${tool}" >&2; exit 2; }
   done
   python3 -I -c 'import yaml' 2>/dev/null || { echo "python3 needs PyYAML (for the golden comparison)" >&2; exit 2; }
+  if [[ " ${groups[*]} " == *" bootstrap "* ]]; then
+    for tool in helm od; do command -v "${tool}" >/dev/null || { echo "missing tool: ${tool} (bootstrap group)" >&2; exit 2; }; done
+  fi
   if [[ " ${groups[*]} " == *" webhooks "* ]]; then
     command -v openssl >/dev/null || { echo "missing tool: openssl (webhooks group, certificate serials)" >&2; exit 2; }
   fi
@@ -1520,12 +1685,16 @@ main() {
   done
   operator_log_report
   [[ "${WEBHOOK_GROUPS_RAN}" -eq 1 ]] && webhook_log_report
+  [[ "${BOOTSTRAP_RAN}" -eq 1 ]] && bootstrap_log_report
   summary
 }
 
 # The milestone 7 groups, helpers and self-tests. They use the helpers above.
 # shellcheck source=hack/e2e/m07-groups.sh
 source "${E2E}/m07-groups.sh"
+# The milestone 8 group, helpers and self-tests. They use the helpers of both files above.
+# shellcheck source=hack/e2e/m08-groups.sh
+source "${E2E}/m08-groups.sh"
 
 # Sourcing the file (for a dry run of its helpers) defines the functions without running anything.
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

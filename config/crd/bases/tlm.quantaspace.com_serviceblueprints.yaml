@@ -132,6 +132,43 @@ spec:
                 required:
                 - plans
                 type: object
+              generatedSecrets:
+                description: |-
+                  GeneratedSecrets are Secrets TLM creates in the tenant namespace, each with a random value,
+                  before it creates this blueprint's child CR. TLM never overwrites them.
+                items:
+                  description: GeneratedSecret names a Secret and the data key that
+                    holds its random value.
+                  properties:
+                    key:
+                      description: Key is the data key that holds the value.
+                      maxLength: 253
+                      minLength: 1
+                      pattern: ^[-._a-zA-Z0-9]+$
+                      type: string
+                    name:
+                      description: |-
+                        Name is the Secret name, a DNS label. Names starting with "tlm-" are reserved for TLM, and
+                        names ending in "-tls" for the cert-manager Secret of each blueprint.
+                      maxLength: 253
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                      x-kubernetes-validations:
+                      - message: Secret names starting with tlm- are reserved
+                        rule: '!self.startsWith(''tlm-'')'
+                      - message: Secret names ending in -tls are reserved for the
+                          blueprint's certificate Secrets
+                        rule: '!self.endsWith(''-tls'')'
+                  required:
+                  - key
+                  - name
+                  type: object
+                maxItems: 8
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               ingress:
                 description: Ingress lists the HTTP paths this service serves on the
                   tenant's host.
@@ -168,6 +205,95 @@ spec:
                 x-kubernetes-list-map-keys:
                 - path
                 x-kubernetes-list-type: map
+              onboarding:
+                description: |-
+                  Onboarding declares endpoints on this blueprint's Service that TLM calls to bootstrap the
+                  tenant's first administrator. At most one applicable blueprint may declare each hook.
+                minProperties: 1
+                properties:
+                  adminStatus:
+                    description: AdminStatus reports whether the administrator has
+                      finished setup.
+                    properties:
+                      path:
+                        description: Path is the request path. It has no query or
+                          fragment.
+                        maxLength: 256
+                        pattern: ^/[^?#]*$
+                        type: string
+                      servicePort:
+                        description: ServicePort is the port of the blueprint's Service
+                          that serves the hook.
+                        format: int32
+                        maximum: 65535
+                        minimum: 1
+                        type: integer
+                    required:
+                    - path
+                    - servicePort
+                    type: object
+                  inviteAdmin:
+                    description: InviteAdmin sends the administrator the setup link.
+                    properties:
+                      path:
+                        description: Path is the request path. It has no query or
+                          fragment.
+                        maxLength: 256
+                        pattern: ^/[^?#]*$
+                        type: string
+                      servicePort:
+                        description: ServicePort is the port of the blueprint's Service
+                          that serves the hook.
+                        format: int32
+                        maximum: 65535
+                        minimum: 1
+                        type: integer
+                    required:
+                    - path
+                    - servicePort
+                    type: object
+                  provisionAdmin:
+                    description: ProvisionAdmin creates the administrator as a pending
+                      account and returns a setup token.
+                    properties:
+                      fields:
+                        additionalProperties:
+                          type: string
+                        description: Fields are literal strings merged into the request
+                          body. TLM's own fields can't be overridden.
+                        maxProperties: 16
+                        type: object
+                        x-kubernetes-validations:
+                        - message: fields may not override TLM's request fields
+                          rule: '!self.exists(k, k in [''firstName'', ''lastName'',
+                            ''email'', ''reissueSetupToken''])'
+                      path:
+                        description: Path is the request path. It has no query or
+                          fragment.
+                        maxLength: 256
+                        pattern: ^/[^?#]*$
+                        type: string
+                      servicePort:
+                        description: ServicePort is the port of the blueprint's Service
+                          that serves the hook.
+                        format: int32
+                        maximum: 65535
+                        minimum: 1
+                        type: integer
+                      setupPath:
+                        description: |-
+                          SetupPath is the routed path of the page where the administrator sets a password. TLM builds
+                          the setup link https://<host><setupPath>?token=<token> and smoke-checks GET <setupPath>. The
+                          validating webhook requires it to be one of this blueprint's Exact ingress paths.
+                        maxLength: 256
+                        pattern: ^/[^?#]*$
+                        type: string
+                    required:
+                    - path
+                    - servicePort
+                    - setupPath
+                    type: object
+                type: object
               parameters:
                 additionalProperties:
                   description: ParameterSpec describes one tenant-settable parameter.
@@ -212,6 +338,18 @@ spec:
                 - message: parameter names are letters and digits starting with a
                     letter, so valueMapping can reference them
                   rule: self.all(k, k.size() <= 63 && k.matches('^[A-Za-z][A-Za-z0-9]*$'))
+              platformEgress:
+                description: |-
+                  PlatformEgress lists the platform endpoints this blueprint's pods may reach. The pods must
+                  carry the label tlm.quantaspace.com/service: <blueprint>.
+                items:
+                  description: PlatformEndpoint is a platform service that tenant
+                    pods may reach.
+                  enum:
+                  - mail
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
               readiness:
                 description: Readiness says how to tell that the child CR is ready.
                 properties:
@@ -266,6 +404,10 @@ spec:
             each starting with a letter, at most 63 characters (ADR 0001 decision
             41)
           rule: self.metadata.name.size() <= 63 && self.metadata.name.matches('^[a-z][a-z0-9]*(-[a-z][a-z0-9]*)*$')
+        - message: 'metadata.name is reserved: names starting with tlm-, default and
+            otel-collector are already used by TLM and every tenant namespace'
+          rule: '!self.metadata.name.startsWith(''tlm-'') && !(self.metadata.name
+            in [''default'', ''otel-collector''])'
         - message: spec.dependsOn must not list the blueprint itself
           rule: '!has(self.spec.dependsOn) || !(self.metadata.name in self.spec.dependsOn)'
     served: true

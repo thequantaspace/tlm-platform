@@ -192,6 +192,15 @@ func apiServerCIDRs() []string {
 	return out
 }
 
+// portsOf renders policy ports as protocol/port, in order.
+func portsOf(ports []networkingv1.NetworkPolicyPort) []string {
+	out := make([]string, 0, len(ports))
+	for _, p := range ports {
+		out = append(out, fmt.Sprintf("%s/%s", *p.Protocol, p.Port.String()))
+	}
+	return out
+}
+
 func qty(l corev1.ResourceList, n corev1.ResourceName) string {
 	v := l[n]
 	return v.String()
@@ -224,7 +233,7 @@ var _ = Describe("ExtendedNamespace controller", func() {
 				rb := &rbacv1.RoleBinding{}
 				Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: svc}, rb)).To(Succeed())
 				Expect(rb.RoleRef).To(Equal(rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "Role", Name: svc}))
-				Expect(rb.Subjects).To(ConsistOf(rbacv1.Subject{Kind: "ServiceAccount", Name: svc, Namespace: ns}))
+				Expect(rb.Subjects).To(ConsistOf(rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Name: svc, Namespace: ns}))
 
 				c, err := getCert(ns, svc)
 				Expect(err).NotTo(HaveOccurred())
@@ -479,6 +488,215 @@ var _ = Describe("ExtendedNamespace controller", func() {
 		})
 	})
 
+	Describe("tenant operator access and mail egress", func() {
+		policy := func(ns, name string) *networkingv1.NetworkPolicy {
+			return &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}}
+		}
+		withLists := func(tenant string) {
+			GinkgoHelper()
+			en := newEN(tenant, tlmv1alpha1.PlanFree, svcEcho, svcWeb, svcAPI)
+			en.UID = ""
+			en.Spec.MailEgress = []string{svcWeb, svcEcho}
+			en.Spec.OperatorAccess = []tlmv1alpha1.ServicePorts{
+				{Service: svcWeb, Ports: []int32{9000, 8443}},
+				{Service: svcEcho, Ports: []int32{8443}},
+			}
+			Expect(k8sClient.Create(ctx, en)).To(Succeed())
+			DeferCleanup(func() { Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, en))).To(Succeed()) })
+		}
+		expectPolicies := func(ns string) {
+			GinkgoHelper()
+			Eventually(func(g Gomega) {
+				mail := policy(ns, policyEgressMail)
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(mail), mail)).To(Succeed())
+				g.Expect(mail.Spec.PodSelector.MatchExpressions).To(Equal([]metav1.LabelSelectorRequirement{
+					{Key: labelService, Operator: metav1.LabelSelectorOpIn, Values: []string{svcEcho, svcWeb}}}))
+				g.Expect(mail.Spec.PolicyTypes).To(Equal([]networkingv1.PolicyType{networkingv1.PolicyTypeEgress}))
+				g.Expect(mail.Spec.Egress).To(HaveLen(1))
+				g.Expect(mail.Spec.Egress[0].To).To(Equal([]networkingv1.NetworkPolicyPeer{{
+					NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{labelNamespaceName: "platform-mail"}},
+					PodSelector:       &metav1.LabelSelector{MatchLabels: map[string]string{labelAppName: "mailpit"}},
+				}}))
+				g.Expect(portsOf(mail.Spec.Egress[0].Ports)).To(Equal([]string{"TCP/1025"}))
+
+				op := policy(ns, policyFromTenantOperator)
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(op), op)).To(Succeed())
+				g.Expect(op.Spec.PodSelector.MatchExpressions).To(Equal([]metav1.LabelSelectorRequirement{
+					{Key: labelService, Operator: metav1.LabelSelectorOpIn, Values: []string{svcEcho, svcWeb}}}))
+				g.Expect(op.Spec.PolicyTypes).To(Equal([]networkingv1.PolicyType{networkingv1.PolicyTypeIngress}))
+				g.Expect(op.Spec.Ingress).To(HaveLen(1))
+				g.Expect(op.Spec.Ingress[0].From).To(Equal([]networkingv1.NetworkPolicyPeer{{
+					NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{labelNamespaceName: wantOperatorNS}},
+					PodSelector:       &metav1.LabelSelector{MatchLabels: map[string]string{labelAppName: wantOperatorName}},
+				}}))
+				g.Expect(portsOf(op.Spec.Ingress[0].Ports)).To(Equal([]string{"TCP/8443", "TCP/9000"}))
+			}, timeout, interval).Should(Succeed())
+		}
+
+		It("writes both policies, changes nothing on a forced re-reconcile, and removes them when the lists empty", func() {
+			tenant := uniqueTenant()
+			ns := "tenant-" + tenant
+			withLists(tenant)
+			expectReason(tenant, metav1.ConditionFalse, tlmv1alpha1.ExtendedNamespaceReasonCertificatesNotReady)
+			expectPolicies(ns)
+
+			By("re-reconciling after an annotation touch without changing any child")
+			time.Sleep(time.Second)
+			before := resourceVersions(ns)
+			en := fetch(tenant)
+			en.Annotations = map[string]string{"example.test/touch": "1"}
+			Expect(k8sClient.Update(ctx, en)).To(Succeed())
+			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: tenant}})
+			Expect(err).NotTo(HaveOccurred())
+			Consistently(func() map[string]string { return resourceVersions(ns) }, time.Second, interval).Should(Equal(before))
+
+			By("emptying both lists")
+			en = fetch(tenant)
+			en.Spec.MailEgress, en.Spec.OperatorAccess = nil, nil
+			Expect(k8sClient.Update(ctx, en)).To(Succeed())
+			Eventually(func() bool { return exists(policy(ns, policyEgressMail)) }, timeout, interval).Should(BeFalse())
+			Eventually(func() bool { return exists(policy(ns, policyFromTenantOperator)) }, timeout, interval).Should(BeFalse())
+			Expect(exists(policy(ns, "default-deny"))).To(BeTrue())
+		})
+
+		It("recreates a manually deleted policy", func() {
+			tenant := uniqueTenant()
+			ns := "tenant-" + tenant
+			withLists(tenant)
+			expectPolicies(ns)
+
+			Expect(k8sClient.Delete(ctx, policy(ns, policyEgressMail))).To(Succeed())
+			Expect(k8sClient.Delete(ctx, policy(ns, policyFromTenantOperator))).To(Succeed())
+			expectPolicies(ns)
+		})
+
+		It("binds the tenant operator to the secrets ClusterRole", func() {
+			tenant := uniqueTenant()
+			ns := "tenant-" + tenant
+			create(tenant, tlmv1alpha1.PlanFree, svcEcho)
+			expectReason(tenant, metav1.ConditionFalse, tlmv1alpha1.ExtendedNamespaceReasonCertificatesNotReady)
+
+			rb := &rbacv1.RoleBinding{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: wantOperatorName}, rb)).To(Succeed())
+			Expect(rb.RoleRef).To(Equal(rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: kindClusterRole, Name: wantSecretsRole}))
+			Expect(rb.Subjects).To(Equal([]rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Namespace: wantOperatorNS, Name: wantOperatorName}}))
+			Expect(rb.Labels).To(Equal(map[string]string{labelManagedBy: fieldOwner, labelTenant: tenant}))
+			Expect(metav1.IsControlledBy(rb, fetch(tenant))).To(BeTrue())
+		})
+
+		DescribeTable("the CEL subset rule",
+			func(edit func(*tlmv1alpha1.ExtendedNamespaceSpec), wantErr string) {
+				en := newEN(uniqueTenant(), tlmv1alpha1.PlanFree, svcEcho, svcWeb)
+				en.UID = ""
+				edit(&en.Spec)
+				err := k8sClient.Create(ctx, en, client.DryRunAll)
+				if wantErr == "" {
+					Expect(err).NotTo(HaveOccurred())
+					return
+				}
+				Expect(apierrors.IsInvalid(err)).To(BeTrue(), "%v", err)
+				Expect(err).To(MatchError(ContainSubstring(wantErr)))
+			},
+			Entry("accepts subsets", func(s *tlmv1alpha1.ExtendedNamespaceSpec) {
+				s.MailEgress = []string{svcWeb}
+				s.OperatorAccess = []tlmv1alpha1.ServicePorts{{Service: svcEcho, Ports: []int32{8443}}}
+			}, ""),
+			Entry("rejects a mailEgress item outside services", func(s *tlmv1alpha1.ExtendedNamespaceSpec) {
+				s.MailEgress = []string{svcWeb, svcAPI}
+			}, "every mailEgress item must be one of spec.services"),
+			Entry("rejects an operatorAccess service outside services", func(s *tlmv1alpha1.ExtendedNamespaceSpec) {
+				s.OperatorAccess = []tlmv1alpha1.ServicePorts{{Service: svcAPI, Ports: []int32{8443}}}
+			}, "every operatorAccess service must be one of spec.services"),
+			Entry("rejects mailEgress without services", func(s *tlmv1alpha1.ExtendedNamespaceSpec) {
+				s.Services = nil
+				s.MailEgress = []string{svcEcho}
+			}, "every mailEgress item must be one of spec.services"),
+		)
+	})
+
+	Describe("reserved service names", func() {
+		It("issues nothing for a reserved name, reports ReservedServiceName, and converges once the spec drops it", func() {
+			const forged, builtin, collector = "tlm-tenant-operator", "default", "otel-collector"
+			tenant := uniqueTenant()
+			ns := "tenant-" + tenant
+			en := newEN(tenant, tlmv1alpha1.PlanFree, svcEcho, forged, builtin, collector)
+			en.UID = ""
+			en.Spec.MailEgress = []string{svcEcho, forged}
+			en.Spec.OperatorAccess = []tlmv1alpha1.ServicePorts{{Service: forged, Ports: []int32{8443}}, {Service: svcEcho, Ports: []int32{8443}}}
+			Expect(k8sClient.Create(ctx, en)).To(Succeed())
+			DeferCleanup(func() { Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, en))).To(Succeed()) })
+
+			expectReason(tenant, metav1.ConditionFalse, tlmv1alpha1.ExtendedNamespaceReasonReservedServiceName)
+			Expect(readyOf(tenant).Message).To(ContainSubstring(forged + ", " + builtin + ", " + collector))
+			_, err := getCert(ns, svcEcho)
+			Expect(err).NotTo(HaveOccurred(), "the allowed service still gets its certificate")
+			for _, name := range []string{forged, builtin, collector} {
+				_, err := getCert(ns, name)
+				Expect(apierrors.IsNotFound(err)).To(BeTrue(), "Certificate %s", name)
+				Expect(exists(&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}})).To(BeFalse(), "Role %s", name)
+			}
+			Expect(exists(&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: forged}})).To(BeFalse())
+			rb := &rbacv1.RoleBinding{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: forged}, rb)).To(Succeed())
+			Expect(rb.RoleRef.Kind).To(Equal("ClusterRole"), "the only %s object is the secrets binding", forged)
+			Expect(rb.Labels).NotTo(HaveKey(labelService))
+			for _, name := range []string{policyEgressMail, policyFromTenantOperator} {
+				np := &networkingv1.NetworkPolicy{}
+				Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, np)).To(Succeed())
+				Expect(np.Spec.PodSelector.MatchExpressions).To(Equal([]metav1.LabelSelectorRequirement{
+					{Key: labelService, Operator: metav1.LabelSelectorOpIn, Values: []string{svcEcho}}}), "policy %s", name)
+			}
+
+			By("dropping the reserved names")
+			Eventually(func() error {
+				en := fetch(tenant)
+				en.Spec.Services = []string{svcEcho}
+				en.Spec.MailEgress = []string{svcEcho}
+				en.Spec.OperatorAccess = []tlmv1alpha1.ServicePorts{{Service: svcEcho, Ports: []int32{8443}}}
+				return k8sClient.Update(ctx, en)
+			}, timeout, interval).Should(Succeed())
+			expectReason(tenant, metav1.ConditionFalse, tlmv1alpha1.ExtendedNamespaceReasonCertificatesNotReady)
+		})
+
+		It("filters a reserved name that is only in mailEgress or operatorAccess", func() {
+			const forged = "tlm-tenant-operator"
+			tenant := uniqueTenant()
+			ns := "tenant-" + tenant
+			en := newEN(tenant, tlmv1alpha1.PlanFree, svcEcho)
+			en.UID = ""
+			en.Spec.MailEgress = []string{svcEcho}
+			en.Spec.OperatorAccess = []tlmv1alpha1.ServicePorts{{Service: svcEcho, Ports: []int32{8443}}}
+			Expect(k8sClient.Create(ctx, en)).To(Succeed())
+			DeferCleanup(func() { Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, en))).To(Succeed()) })
+			expectReason(tenant, metav1.ConditionFalse, tlmv1alpha1.ExtendedNamespaceReasonCertificatesNotReady)
+
+			for name, mut := range map[string]func(*tlmv1alpha1.ExtendedNamespace){
+				"mailEgress only": func(e *tlmv1alpha1.ExtendedNamespace) { e.Spec.MailEgress = append(e.Spec.MailEgress, forged) },
+				"operatorAccess only": func(e *tlmv1alpha1.ExtendedNamespace) {
+					e.Spec.OperatorAccess = append(e.Spec.OperatorAccess, tlmv1alpha1.ServicePorts{Service: forged, Ports: []int32{8443}})
+				},
+			} {
+				By(name)
+				// The CRD's membership rules refuse this, so we hand the spec to converge directly, as a
+				// CRD applied without those rules would.
+				bad := fetch(tenant)
+				mut(bad)
+				Expect(apierrors.IsInvalid(k8sClient.Update(ctx, bad.DeepCopy(), client.DryRunAll))).To(BeTrue(), name)
+
+				cond, err := reconciler.converge(ctx, bad)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(cond.Reason).To(Equal(tlmv1alpha1.ExtendedNamespaceReasonReservedServiceName), name)
+				Expect(cond.Message).To(ContainSubstring(forged))
+				for _, policy := range []string{policyEgressMail, policyFromTenantOperator} {
+					np := &networkingv1.NetworkPolicy{}
+					Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: policy}, np)).To(Succeed())
+					Expect(np.Spec.PodSelector.MatchExpressions).To(Equal([]metav1.LabelSelectorRequirement{
+						{Key: labelService, Operator: metav1.LabelSelectorOpIn, Values: []string{svcEcho}}}), "%s: policy %s", name, policy)
+				}
+			}
+		})
+	})
+
 	Describe("namespace conflict", func() {
 		It("refuses to adopt a namespace it does not control", func() {
 			tenant := uniqueTenant()
@@ -507,7 +725,7 @@ var _ = Describe("ExtendedNamespace controller", func() {
 			// rejects the apply, and it keeps rejecting it for every reconcile.
 			Expect(k8sClient.Create(ctx, &rbacv1.RoleBinding{
 				ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: svcEcho},
-				RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "view"},
+				RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: kindClusterRole, Name: "view"},
 			})).To(Succeed())
 
 			en := fetch(tenant)

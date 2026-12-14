@@ -44,10 +44,47 @@ var (
 func ValidateBlueprint(bp *tlmv1alpha1.ServiceBlueprint, plans config.Plans,
 	catalog map[string]*tlmv1alpha1.ServiceBlueprint) (Violations, admission.Warnings) {
 	mapping, warnings := checkValueMapping(bp, plans, catalog)
-	vs := checkSelector(bp)
+	vs := checkReservedNames(bp)
+	vs = append(vs, checkSelector(bp)...)
 	vs = append(vs, mapping...)
 	vs = append(vs, checkParameterDefaults(bp)...)
-	return append(vs, checkPaths(bp)...), warnings
+	vs = append(vs, checkPaths(bp)...)
+	return append(vs, checkSetupPath(bp)...), warnings
+}
+
+// checkReservedNames repeats the CRD's CEL rules on names, so a CRD applied without them still
+// can't admit a blueprint whose certificate would carry a TLM or platform name.
+func checkReservedNames(bp *tlmv1alpha1.ServiceBlueprint) Violations {
+	var vs Violations
+	if tlmv1alpha1.IsReservedServiceName(bp.Name) {
+		vs.add(RuleBlueprintReservedName, field.Invalid(field.NewPath("metadata", "name"), bp.Name,
+			"is reserved: names starting with tlm-, default and otel-collector are already used by TLM and every tenant namespace"))
+	}
+	for i, s := range bp.Spec.GeneratedSecrets {
+		if strings.HasPrefix(s.Name, tlmv1alpha1.ReservedNamePrefix) || strings.HasSuffix(s.Name, "-tls") {
+			vs.add(RuleBlueprintGeneratedSecret, field.Invalid(field.NewPath("spec", "generatedSecrets").Index(i).Child("name"), s.Name,
+				"must not start with tlm- or end in -tls: TLM and the blueprint's certificates use those Secret names"))
+		}
+	}
+	return vs
+}
+
+// checkSetupPath requires the provisionAdmin setupPath to be one of the blueprint's Exact ingress
+// paths: the setup link and the smoke check go through the tenant route.
+func checkSetupPath(bp *tlmv1alpha1.ServiceBlueprint) Violations {
+	if bp.Spec.Onboarding == nil || bp.Spec.Onboarding.ProvisionAdmin == nil {
+		return nil
+	}
+	setup := bp.Spec.Onboarding.ProvisionAdmin.SetupPath
+	for _, in := range bp.Spec.Ingress {
+		if in.PathType == tlmv1alpha1.IngressPathTypeExact && in.Path == setup {
+			return nil
+		}
+	}
+	var vs Violations
+	vs.add(RuleBlueprintSetupPath, field.Invalid(field.NewPath("spec", "onboarding", "provisionAdmin", "setupPath"), setup,
+		"must be one of this blueprint's Exact ingress paths, because the setup link goes through the tenant route"))
+	return vs
 }
 
 // checkSelector parses the tenantSelector the way blueprint.Explain does.

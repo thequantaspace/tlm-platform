@@ -168,3 +168,15 @@ func joinSorted(plans []tlmv1alpha1.Plan) string {
 	slices.Sort(s)
 	return strings.Join(s, ", ")
 }
+
+// AdminFrozen denies a change to spec.admin once the admin was provisioned from it: TLM can't change
+// an app's user. The old object can't break this rule, so it needs no ratcheting.
+func AdminFrozen(oldT, newT *tlmv1alpha1.Tenant) Violations {
+	if !oldT.Status.AdminProvisioned || oldT.Spec.Admin == newT.Spec.Admin {
+		return nil
+	}
+	var vs Violations
+	vs.add(RuleTenantAdminFrozen, field.Forbidden(field.NewPath("spec", "admin"),
+		"the admin was provisioned from these values and can't change; contact the tenant's admin to change their profile"))
+	return vs
+}

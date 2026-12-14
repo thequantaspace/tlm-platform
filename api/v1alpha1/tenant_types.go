@@ -36,6 +36,14 @@ const (
 	TenantConditionTenantReady = "TenantReady"
 )
 
+// AnnotationResendInvite on a Tenant asks for a new setup token and invitation. Any value the
+// operator hasn't acted on yet, as recorded in status.inviteResendHandled, triggers one resend.
+const AnnotationResendInvite = "tlm.quantaspace.com/resend-invite"
+
+// LabelService names the blueprint a pod belongs to. A blueprint that uses platformEgress or
+// onboarding must put it on its pods, so TLM's NetworkPolicies can select them.
+const LabelService = "tlm.quantaspace.com/service"
+
 // ServiceReadyConditionType returns the Tenant condition type that reports
 // whether one blueprint's service is ready. The blueprint name is split on
 // '-' and '.', each segment gets an upper-case first letter, and
@@ -153,6 +161,12 @@ type TenantStatus struct {
 	// +optional
 	AdminActivated bool `json:"adminActivated,omitempty"`
 
+	// InviteResendHandled is the last value of the tlm.quantaspace.com/resend-invite annotation
+	// that the operator acted on.
+	// +optional
+	// +kubebuilder:validation:MaxLength=253
+	InviteResendHandled string `json:"inviteResendHandled,omitempty"`
+
 	// ObservedGeneration is the metadata.generation the status was last computed for.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
@@ -191,6 +205,7 @@ type ServiceStatus struct {
 // +kubebuilder:printcolumn:name="URL",type=string,JSONPath=`.status.url`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 // +kubebuilder:validation:XValidation:rule="self.metadata.name.size() <= 56 && self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')",message="metadata.name must be a DNS label of at most 56 characters, so that tenant-<name> is a namespace name (ADR 0001 decision 10)"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.adminProvisioned) || !oldSelf.status.adminProvisioned || self.spec.admin == oldSelf.spec.admin",message="spec.admin can't change once status.adminProvisioned is true: the admin was provisioned from these values"
 
 // Tenant is the Schema for the tenants API.
 type Tenant struct {

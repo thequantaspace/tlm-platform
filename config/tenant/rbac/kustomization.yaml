@@ -20,3 +20,4 @@ resources:
   - service_account.yaml
   - role_binding.yaml
   - readiness-kinds.yaml
+  - tenant-secrets-clusterrole.yaml

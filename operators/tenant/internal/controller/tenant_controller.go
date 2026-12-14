@@ -28,6 +28,7 @@ import (
 	"sync"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -40,6 +41,8 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+
+	"k8s.io/client-go/tools/events"
 
 	tlmv1alpha1 "github.com/thequantaspace/tlm-platform/api/v1alpha1"
 	"github.com/thequantaspace/tlm-platform/operators/tenant/internal/blueprint"
@@ -62,6 +65,10 @@ type Reconciler struct {
 	Mapper    meta.RESTMapper
 	Config    config.Config
 	Gateway   ingress.GatewayRef
+	// Recorder emits Tenant events; nil records none.
+	Recorder events.EventRecorder
+	// Resync is how long a settled Tenant waits before its next pass; zero means DefaultResync.
+	Resync time.Duration
 
 	watches *watchSet
 
@@ -78,6 +85,9 @@ type Reconciler struct {
 // +kubebuilder:rbac:groups=tlm.quantaspace.com,resources=extendednamespaces,verbs=get;list;watch;create;patch
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes;backendtlspolicies,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups=apps,resources=deployments;statefulsets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+// Secrets in tenant namespaces only, through the RoleBinding the extended namespace operator creates
+// to the ClusterRole in config/tenant/rbac/tenant-secrets-clusterrole.yaml: no marker here.
 
 // Reconcile drives one Tenant toward its desired state and writes its status.
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -115,7 +125,21 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if run.unpersisted && (err == nil || errors.Is(err, errConfiguration) && len(run.errs) == 0) {
 		return ctrl.Result{RequeueAfter: unblockRequeue}, nil
 	}
-	return ctrl.Result{}, err
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	// We don't watch Secrets, so a generated Secret someone deleted comes back on this pass.
+	return ctrl.Result{RequeueAfter: r.resync()}, nil
+}
+
+// DefaultResync is the pause between passes over a settled Tenant.
+const DefaultResync = 5 * time.Minute
+
+func (r *Reconciler) resync() time.Duration {
+	if r.Resync <= 0 {
+		return DefaultResync
+	}
+	return r.Resync
 }
 
 // unblockRequeue is the pause before creating dependents whose dependency just turned ready.
@@ -130,7 +154,9 @@ type run struct {
 	applicable []string
 	isApplic   map[string]bool
 	invalid    map[string]error
-	unmet      []blueprint.UnmetDependency
+	// secretOwners maps each generated Secret name to the blueprint that may create it.
+	secretOwners map[string]string
+	unmet        []blueprint.UnmetDependency
 	// subdomainHeldBy names the older Tenant that holds this Tenant's subdomain, if any.
 	subdomainHeldBy string
 
@@ -174,7 +200,17 @@ func newRun(r *Reconciler, t *tlmv1alpha1.Tenant, items []tlmv1alpha1.ServiceBlu
 	for _, name := range rn.applicable {
 		rn.isApplic[name] = true
 	}
+	rn.secretOwners = blueprint.SecretOwners(rn.catalog, rn.applicable)
 	return rn
+}
+
+// namespaceSpec is what the Tenant asks of its ExtendedNamespace.
+func (rn *run) namespaceSpec() namespaceSpec {
+	return namespaceSpec{
+		services:   rn.applicable,
+		mailEgress: blueprint.MailEgress(rn.catalog, rn.applicable),
+		hookPorts:  blueprint.HookPorts(rn.catalog, rn.applicable),
+	}
 }
 
 // converge runs reconcile steps 2 to 7 and returns what the status needs.
@@ -192,7 +228,7 @@ func (rn *run) converge(ctx context.Context) (rollup.Inputs, error) {
 	for _, gvk := range rn.targets {
 		kinds[gvk] = true
 	}
-	in.Namespace, in.DesiredChanged, err = rn.r.applyExtendedNamespace(ctx, t, existingEN, rn.applicable, kinds)
+	in.Namespace, in.DesiredChanged, err = rn.r.applyExtendedNamespace(ctx, t, existingEN, rn.namespaceSpec(), kinds)
 	rn.addErr(err)
 	nsReady := in.Namespace.Status == metav1.ConditionTrue
 	if nsReady && !meta.IsStatusConditionTrue(t.Status.Conditions, tlmv1alpha1.TenantConditionNamespaceReady) {
@@ -260,7 +296,7 @@ func (rn *run) rewriteKinds(ctx context.Context, existingEN *tlmv1alpha1.Extende
 	if formatKinds(want) == formatKinds(applied) || (existingEN != nil && !metav1.IsControlledBy(existingEN, rn.t)) {
 		return
 	}
-	_, _, err := rn.r.applyExtendedNamespace(ctx, rn.t, existingEN, rn.applicable, want)
+	_, _, err := rn.r.applyExtendedNamespace(ctx, rn.t, existingEN, rn.namespaceSpec(), want)
 	rn.addErr(err)
 }
 
@@ -378,6 +414,14 @@ func (rn *run) service(ctx context.Context, name string, nsReady bool) readiness
 	if nsReady {
 		waiting = rn.waitingFor(bp)
 	}
+	// Generated Secrets come before the child that reads them, and also reach a child that already
+	// exists, so a cluster upgraded from an earlier milestone gets them without a spec change.
+	if nsReady && (found || len(waiting) == 0) {
+		if res, stop := rn.ensureSecrets(ctx, name); stop {
+			rn.children[name] = found
+			return res
+		}
+	}
 	if len(waiting) > 0 {
 		switch {
 		case !found && !nsReady:
@@ -490,7 +534,7 @@ func (r *Reconciler) writeStatus(ctx context.Context, t *tlmv1alpha1.Tenant, in 
 	if equality.Semantic.DeepEqual(old.Status, t.Status) {
 		return nil
 	}
-	if err := r.Status().Patch(ctx, t, client.MergeFromWithOptions(old, client.MergeFromWithOptimisticLock{})); err != nil {
+	if err := r.Status().Patch(ctx, t, client.MergeFromWithOptions(old, client.MergeFromWithOptimisticLock{}), client.FieldOwner(FieldOwner)); err != nil {
 		return fmt.Errorf("writing Tenant status: %w", err)
 	}
 	ready := meta.FindStatusCondition(t.Status.Conditions, tlmv1alpha1.TenantConditionTenantReady)
@@ -523,6 +567,13 @@ func (r *Reconciler) logUnknownFeatures(ctx context.Context, t *tlmv1alpha1.Tena
 	r.unknownFeaturesLogged[t.Name] = logged
 	slices.Sort(unknown)
 	logf.FromContext(ctx).Info("ignoring feature keys that match no blueprint", "keys", unknown)
+}
+
+// event records a normal Tenant event. The note must never hold a value from a Secret or spec.admin.
+func (r *Reconciler) event(t *tlmv1alpha1.Tenant, reason, action, note string) {
+	if r.Recorder != nil {
+		r.Recorder.Eventf(t, nil, corev1.EventTypeNormal, reason, action, "%s", note)
+	}
 }
 
 type loggedGeneration struct {

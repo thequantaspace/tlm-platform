@@ -105,6 +105,7 @@ var _ = BeforeSuite(func() {
 			ReadinessKinds: []schema.GroupKind{{Group: groupExample, Kind: "Gadget"}},
 		},
 		Gateway: testGateway,
+		Resync:  testResync,
 	}
 	Expect(admission.IndexSubdomain(ctx, mgr.GetFieldIndexer())).To(Succeed())
 	Expect(reconciler.SetupWithManager(mgr)).To(Succeed())

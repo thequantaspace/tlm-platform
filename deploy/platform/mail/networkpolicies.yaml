@@ -1,0 +1,31 @@
+# Nothing reaches Mailpit except SMTP from tenant namespaces, and Mailpit reaches nothing (it sends no mail onward).
+# Inside a tenant, the extended namespace operator's allow-egress-platform-mail lets only the mail-sending pods
+# out to port 1025. The web UI on 8025 has no rule: kubectl port-forward goes through the kubelet, which pod
+# NetworkPolicies don't govern.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: platform-mail
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-smtp-from-tenants
+  namespace: platform-mail
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: mailpit
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchExpressions:
+              - {key: tlm.quantaspace.com/tenant, operator: Exists}
+      ports:
+        - protocol: TCP
+          port: 1025

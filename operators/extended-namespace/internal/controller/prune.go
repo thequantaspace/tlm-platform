@@ -21,11 +21,14 @@ import (
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -38,7 +41,8 @@ func certificateList() *unstructured.UnstructuredList {
 	return l
 }
 
-// prune deletes the per-service children of services that are no longer in the spec.
+// prune deletes the per-service children of services that are no longer in the spec,
+// and the optional NetworkPolicies whose lists are empty.
 func (r *Reconciler) prune(ctx context.Context, en *tlmv1alpha1.ExtendedNamespace) error {
 	keep := serviceSet(en.Spec.Services)
 	selector := labels.SelectorFromSet(labels.Set{labelManagedBy: fieldOwner})
@@ -80,6 +84,36 @@ func (r *Reconciler) prune(ctx context.Context, en *tlmv1alpha1.ExtendedNamespac
 			} else if err == nil {
 				logf.FromContext(ctx).Info("pruned child", "kind", l.kind, "name", obj.GetName(), "service", obj.GetLabels()[labelService])
 			}
+		}
+	}
+	return r.pruneOptionalPolicies(ctx, en)
+}
+
+// pruneOptionalPolicies deletes, by name, each optional NetworkPolicy whose list in the spec is empty.
+func (r *Reconciler) pruneOptionalPolicies(ctx context.Context, en *tlmv1alpha1.ExtendedNamespace) error {
+	unwanted := map[string]bool{
+		policyFromTenantOperator: len(en.Spec.OperatorAccess) == 0,
+		policyEgressMail:         len(en.Spec.MailEgress) == 0,
+	}
+	for name, drop := range unwanted {
+		if !drop {
+			continue
+		}
+		np := &networkingv1.NetworkPolicy{}
+		err := r.Get(ctx, types.NamespacedName{Namespace: tenantNamespace(en.Spec.TenantName), Name: name}, np)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("reading NetworkPolicy %s: %w", name, err)
+		}
+		if !metav1.IsControlledBy(np, en) {
+			continue
+		}
+		if err := r.Delete(ctx, np); client.IgnoreNotFound(err) != nil {
+			return fmt.Errorf("pruning NetworkPolicy %s: %w", name, err)
+		} else if err == nil {
+			logf.FromContext(ctx).Info("pruned child", "kind", "NetworkPolicy", "name", name)
 		}
 	}
 	return nil

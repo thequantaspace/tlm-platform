@@ -36,6 +36,7 @@ import (
 	"github.com/thequantaspace/tlm-platform/operators/tenant/internal/config"
 	"github.com/thequantaspace/tlm-platform/operators/tenant/internal/controller"
 	"github.com/thequantaspace/tlm-platform/operators/tenant/internal/ingress"
+	"github.com/thequantaspace/tlm-platform/operators/tenant/internal/onboarding"
 	"github.com/thequantaspace/tlm-platform/operators/tenant/internal/webhook"
 )
 
@@ -53,7 +54,7 @@ func tlsOptions() []func(*tls.Config) {
 }
 
 func main() {
-	var probeAddr, metricsAddr, certDir string
+	var probeAddr, metricsAddr, certDir, clientCertDir, gatewayAddress string
 	var webhookPort int
 	var leaderElect bool
 	var opts config.Options
@@ -70,6 +71,10 @@ func main() {
 	flag.StringVar(&opts.GatewayName, "gateway-name", "tlm-gateway", "Name of the shared Gateway.")
 	flag.StringVar(&opts.GatewayNamespace, "gateway-namespace", "envoy-gateway-system", "Namespace of the shared Gateway.")
 	flag.StringVar(&opts.GatewayListener, "gateway-listener", "https", "Gateway listener that tenant routes attach to.")
+	flag.StringVar(&clientCertDir, "client-cert-dir", "/etc/tlm-tenant-client-tls",
+		"Directory holding tls.crt, tls.key and ca.crt: the client identity for onboarding hooks and the platform root.")
+	flag.StringVar(&gatewayAddress, "gateway-address", "",
+		"host:port of the shared Gateway's Service, dialled by the onboarding smoke check; empty dials <tenant host>:443.")
 	zapOpts := zap.Options{}
 	zapOpts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -124,12 +129,17 @@ func main() {
 		Scheme:    mgr.GetScheme(),
 		Mapper:    mgr.GetRESTMapper(),
 		Config:    cfg,
+		Recorder:  mgr.GetEventRecorder(controller.FieldOwner),
 		Gateway: ingress.GatewayRef{
 			Namespace: opts.GatewayNamespace, Name: opts.GatewayName, Listener: opts.GatewayListener,
 		},
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "setting up controller")
+		os.Exit(1)
+	}
+	if err := setupOnboarding(mgr, cfg.RootDomain, clientCertDir, gatewayAddress); err != nil {
+		setupLog.Error(err, "setting up the onboarding controller")
 		os.Exit(1)
 	}
 	if err := webhook.Setup(mgr, mgr.GetClient(), cfg.Plans); err != nil {
@@ -159,4 +169,26 @@ func main() {
 		setupLog.Error(err, "running manager")
 		os.Exit(1)
 	}
+}
+
+// setupOnboarding adds the tenant-onboarding controller, with its own workqueue, and the watcher that
+// reloads its client certificate on renewal.
+func setupOnboarding(mgr ctrl.Manager, rootDomain, clientCertDir, gatewayAddress string) error {
+	hooks, watcher, err := onboarding.NewHTTPClient(onboarding.ClientConfig{
+		CertDir: clientCertDir, GatewayAddress: gatewayAddress,
+	})
+	if err != nil {
+		return err
+	}
+	if err := mgr.Add(watcher); err != nil {
+		return err
+	}
+	r := &onboarding.Reconciler{
+		Client:     mgr.GetClient(),
+		APIReader:  mgr.GetAPIReader(),
+		Hooks:      hooks,
+		Recorder:   mgr.GetEventRecorder(controller.FieldOwner),
+		RootDomain: rootDomain,
+	}
+	return r.SetupWithManager(mgr)
 }

@@ -48,6 +48,10 @@ spec:
             - --health-probe-bind-address=:8081
             - --metrics-bind-address=0
             - --leader-elect=false
+            - --tenant-operator-subject=tlm-system/tlm-tenant-operator
+            - --tenant-operator-secrets-role=tlm-tenant-operator-tenant-secrets
+            - --tenant-operator-namespace=tlm-system
+            - --tenant-operator-pod-label=app.kubernetes.io/name=tlm-tenant-operator
           ports:
             - name: health
               containerPort: 8081

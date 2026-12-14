@@ -38,6 +38,7 @@ const (
 	RuleTenantParamMax        = "T-param-max"
 	RuleTenantDependency      = "T-dependency"
 	RuleTenantSubdomainUnique = "T-subdomain-unique"
+	RuleTenantAdminFrozen     = "T-admin-frozen"
 
 	RuleBlueprintSelector           = "B-selector"
 	RuleBlueprintValueMappingKey    = "B-vm-key"
@@ -48,6 +49,9 @@ const (
 	RuleBlueprintParamDefault       = "B-param-default"
 	RuleBlueprintPath               = "B-path"
 	RuleBlueprintPathRegex          = "B-path-regex"
+	RuleBlueprintSetupPath          = "B-onboarding-setup-path"
+	RuleBlueprintReservedName       = "B-reserved-name"
+	RuleBlueprintGeneratedSecret    = "B-generated-secret-name"
 )
 
 // Violation is one broken rule.

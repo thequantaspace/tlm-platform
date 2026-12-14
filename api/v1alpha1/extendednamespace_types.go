@@ -36,9 +36,14 @@ const (
 	ExtendedNamespaceReasonNamespaceNotReady = "NamespaceNotReady"
 	// ExtendedNamespaceReasonCertificatesNotReady means a service certificate is not Ready.
 	ExtendedNamespaceReasonCertificatesNotReady = "CertificatesNotReady"
+	// ExtendedNamespaceReasonReservedServiceName means spec.services lists a name TLM or every
+	// tenant namespace already uses; the operator creates nothing for it.
+	ExtendedNamespaceReasonReservedServiceName = "ReservedServiceName"
 )
 
 // ExtendedNamespaceSpec defines the desired state of an ExtendedNamespace.
+// +kubebuilder:validation:XValidation:rule="!has(self.mailEgress) || self.mailEgress.all(s, has(self.services) && s in self.services)",message="every mailEgress item must be one of spec.services"
+// +kubebuilder:validation:XValidation:rule="!has(self.operatorAccess) || self.operatorAccess.all(a, has(self.services) && a.service in self.services)",message="every operatorAccess service must be one of spec.services"
 type ExtendedNamespaceSpec struct {
 	// TenantName is the owning Tenant; the namespace is tenant-<tenantName>, so it is a
 	// DNS label of at most 56 characters (63 minus the "tenant-" prefix).
@@ -58,10 +63,46 @@ type ExtendedNamespaceSpec struct {
 	// ServiceAccount, Role, RoleBinding and Certificate name, so it is a DNS label.
 	// +optional
 	// +listType=set
+	// +kubebuilder:validation:MaxItems=64
 	// +kubebuilder:validation:items:MinLength=1
 	// +kubebuilder:validation:items:MaxLength=63
 	// +kubebuilder:validation:items:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	Services []string `json:"services,omitempty"`
+
+	// MailEgress lists services, a subset of services, whose pods may reach the platform SMTP server.
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=63
+	// +kubebuilder:validation:items:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	MailEgress []string `json:"mailEgress,omitempty"`
+
+	// OperatorAccess lists, per service, the ports the tenant operator may reach for onboarding hooks.
+	// +optional
+	// +listType=map
+	// +listMapKey=service
+	// +kubebuilder:validation:MaxItems=64
+	OperatorAccess []ServicePorts `json:"operatorAccess,omitempty"`
+}
+
+// ServicePorts is a set of ports on one service's pods.
+type ServicePorts struct {
+	// Service is one of spec.services.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Service string `json:"service"`
+
+	// Ports are TCP ports.
+	// +required
+	// +listType=set
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=8
+	// +kubebuilder:validation:items:Minimum=1
+	// +kubebuilder:validation:items:Maximum=65535
+	Ports []int32 `json:"ports"`
 }
 
 // ExtendedNamespaceStatus defines the observed state of an ExtendedNamespace.

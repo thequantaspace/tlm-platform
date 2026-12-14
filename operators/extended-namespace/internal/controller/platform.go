@@ -18,6 +18,8 @@ package controller
 
 import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
+
+	tlmv1alpha1 "github.com/thequantaspace/tlm-platform/api/v1alpha1"
 )
 
 const (
@@ -29,7 +31,7 @@ const (
 	labelManagedBy = "app.kubernetes.io/managed-by"
 	labelTenant    = "tlm.quantaspace.com/tenant"
 	labelPlan      = "tlm.quantaspace.com/plan"
-	labelService   = "tlm.quantaspace.com/service"
+	labelService   = tlmv1alpha1.LabelService
 
 	labelPSAEnforce        = "pod-security.kubernetes.io/enforce"
 	labelPSAEnforceVersion = "pod-security.kubernetes.io/enforce-version"
@@ -52,6 +54,17 @@ const (
 	otlpGRPCPort         = 4317
 	otlpHTTPPort         = 4318
 	dnsPort              = 53
+
+	// The platform SMTP server; nothing in a tenant reaches its web UI.
+	mailNamespace = "platform-mail"
+	mailPodName   = "mailpit"
+	smtpPort      = 1025
+
+	// tenantOperatorBinding grants the tenant operator Secret access in the tenant namespace (brief 2.2).
+	tenantOperatorBinding = "tlm-tenant-operator"
+
+	policyFromTenantOperator = "allow-from-tenant-operator"
+	policyEgressMail         = "allow-egress-platform-mail"
 
 	// CloudNativePG is platform infrastructure; its operator manages Postgres pods in tenant namespaces (ADR 0001 decision 28).
 	cnpgNamespace    = "cnpg-system"

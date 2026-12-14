@@ -45,10 +45,19 @@ rules:
   - networkpolicies
   verbs:
   - create
+  - delete
   - get
   - list
   - patch
   - watch
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resourceNames:
+  - tlm-tenant-operator-tenant-secrets
+  resources:
+  - clusterroles
+  verbs:
+  - bind
 - apiGroups:
   - rbac.authorization.k8s.io
   resources:

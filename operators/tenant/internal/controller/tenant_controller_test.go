@@ -995,10 +995,19 @@ var _ = Describe("Tenant controller", func() {
 			for range 2 {
 				res, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: tenant}})
 				Expect(err).NotTo(HaveOccurred())
-				Expect(res).To(Equal(ctrl.Result{}))
+				Expect(res).To(Equal(ctrl.Result{RequeueAfter: testResync}), "a settled Tenant comes back on the resync")
 			}
 			Expect(versions()).To(Equal(before))
 			Expect(getTenant(tenant).Status.Conditions).To(Equal(conds))
+
+			By("writing status under the tlm-tenant-operator field manager")
+			var statusManagers []string
+			for _, mf := range getTenant(tenant).ManagedFields {
+				if mf.Subresource == "status" {
+					statusManagers = append(statusManagers, mf.Manager)
+				}
+			}
+			Expect(statusManagers).To(ConsistOf(FieldOwner))
 		})
 	})
 })

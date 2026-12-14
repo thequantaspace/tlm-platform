@@ -25,10 +25,12 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 
 	tlmv1alpha1 "github.com/thequantaspace/tlm-platform/api/v1alpha1"
 )
@@ -38,9 +40,29 @@ const (
 	addrTwo = "10.0.0.2"
 
 	egressPolicy = "allow-egress-kube-apiserver-cnpg"
+
+	testTenant    = "acme"
+	testNamespace = "tenant-acme"
+
+	// Expected names, spelled out so the tests pin them independently of the code's constants.
+	wantOperatorNS   = "tlm-system"
+	wantOperatorName = "tlm-tenant-operator"
+	wantSecretsRole  = "tlm-tenant-operator-tenant-secrets"
+
+	customNS         = "ops"
+	customRole       = "other-secrets"
+	customSA         = "other-operator"
+	customLabelKey   = "example.test/role"
+	customLabelValue = "tenant-operator"
+
+	kindClusterRole   = "ClusterRole"
+	kindNetworkPolicy = "NetworkPolicy"
 )
 
-var testAPI = apiServerEndpoints{netip.MustParseAddrPort("172.18.0.2:6443")}
+var (
+	testAPI  = apiServerEndpoints{netip.MustParseAddrPort("172.18.0.2:6443")}
+	testOpts = DefaultOptions()
+)
 
 func newEN(tenant string, plan tlmv1alpha1.Plan, services ...string) *tlmv1alpha1.ExtendedNamespace {
 	en := &tlmv1alpha1.ExtendedNamespace{}
@@ -65,7 +87,7 @@ func toUnstructured(t *testing.T, ac runtime.ApplyConfiguration) *unstructured.U
 
 func TestDesiredStateObjectsAndOrder(t *testing.T) {
 	g := NewWithT(t)
-	objs, err := desiredState(newEN("acme", tlmv1alpha1.PlanFree, svcEcho, "web"), testAPI)
+	objs, err := desiredState(newEN("acme", tlmv1alpha1.PlanFree, svcEcho, "web"), testAPI, testOpts)
 	g.Expect(err).NotTo(HaveOccurred())
 
 	kinds := make([]string, 0, len(objs))
@@ -81,12 +103,13 @@ func TestDesiredStateObjectsAndOrder(t *testing.T) {
 		g.Expect(u.GetLabels()).To(HaveKeyWithValue(labelTenant, "acme"))
 	}
 	g.Expect(kinds[0]).To(Equal("Namespace"))
-	g.Expect(kinds).To(HaveLen(1 + 2*4 + 8 + 3))
+	// Namespace, four per service, the tenant operator RoleBinding, eight policies, Service, quota, limits.
+	g.Expect(kinds).To(HaveLen(1 + 2*4 + 1 + 8 + 3))
 }
 
 func TestDesiredStateNamespaceLabels(t *testing.T) {
 	g := NewWithT(t)
-	objs, err := desiredState(newEN("acme", tlmv1alpha1.PlanSubscription), testAPI)
+	objs, err := desiredState(newEN("acme", tlmv1alpha1.PlanSubscription), testAPI, testOpts)
 	g.Expect(err).NotTo(HaveOccurred())
 	ns := toUnstructured(t, objs[0])
 	g.Expect(ns.GetName()).To(Equal("tenant-acme"))
@@ -97,7 +120,7 @@ func TestDesiredStateNamespaceLabels(t *testing.T) {
 
 func TestDesiredStateRoleHasNoRules(t *testing.T) {
 	g := NewWithT(t)
-	objs, err := desiredState(newEN("acme", tlmv1alpha1.PlanFree, svcEcho), testAPI)
+	objs, err := desiredState(newEN("acme", tlmv1alpha1.PlanFree, svcEcho), testAPI, testOpts)
 	g.Expect(err).NotTo(HaveOccurred())
 	for _, ac := range objs {
 		u := toUnstructured(t, ac)
@@ -110,7 +133,7 @@ func TestDesiredStateRoleHasNoRules(t *testing.T) {
 func TestCertificateNamesForLongestTenant(t *testing.T) {
 	g := NewWithT(t)
 	tenant := "a23456789012345678901234567890123456789012345678901234567890"[:56]
-	objs, err := desiredState(newEN(tenant, tlmv1alpha1.PlanFree, svcEcho), testAPI)
+	objs, err := desiredState(newEN(tenant, tlmv1alpha1.PlanFree, svcEcho), testAPI, testOpts)
 	g.Expect(err).NotTo(HaveOccurred())
 	var cert *unstructured.Unstructured
 	for _, ac := range objs {
@@ -173,18 +196,18 @@ func TestPlanTableMatchesADR21And29(t *testing.T) {
 }
 
 func TestUnknownPlanIsAnError(t *testing.T) {
-	_, err := desiredState(newEN("acme", tlmv1alpha1.Plan("gold")), testAPI)
+	_, err := desiredState(newEN("acme", tlmv1alpha1.Plan("gold")), testAPI, testOpts)
 	NewWithT(t).Expect(err).To(HaveOccurred())
 }
 
 func TestNoNetworkPolicyReachesPKINamespace(t *testing.T) {
 	g := NewWithT(t)
-	objs, err := desiredState(newEN("acme", tlmv1alpha1.PlanFree, svcEcho), testAPI)
+	objs, err := desiredState(newEN("acme", tlmv1alpha1.PlanFree, svcEcho), testAPI, testOpts)
 	g.Expect(err).NotTo(HaveOccurred())
 	for _, ac := range objs {
 		u := toUnstructured(t, ac)
 		switch u.GetKind() {
-		case "NetworkPolicy":
+		case kindNetworkPolicy:
 			np := &networkingv1.NetworkPolicy{}
 			g.Expect(runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, np)).To(Succeed())
 			for _, rule := range np.Spec.Egress {
@@ -209,7 +232,7 @@ func policyNamed(t *testing.T, objs []runtime.ApplyConfiguration, name string) *
 	t.Helper()
 	for _, ac := range objs {
 		u := toUnstructured(t, ac)
-		if u.GetKind() == "NetworkPolicy" && u.GetName() == name {
+		if u.GetKind() == kindNetworkPolicy && u.GetName() == name {
 			np := &networkingv1.NetworkPolicy{}
 			NewWithT(t).Expect(runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, np)).To(Succeed())
 			return np
@@ -221,7 +244,7 @@ func policyNamed(t *testing.T, objs []runtime.ApplyConfiguration, name string) *
 
 func TestCNPGIngressPolicy(t *testing.T) {
 	g := NewWithT(t)
-	objs, err := desiredState(newEN("acme", tlmv1alpha1.PlanFree), testAPI)
+	objs, err := desiredState(newEN("acme", tlmv1alpha1.PlanFree), testAPI, testOpts)
 	g.Expect(err).NotTo(HaveOccurred())
 	np := policyNamed(t, objs, "allow-from-cnpg-operator")
 
@@ -233,8 +256,8 @@ func TestCNPGIngressPolicy(t *testing.T) {
 	g.Expect(np.Spec.Ingress).To(HaveLen(1))
 	rule := np.Spec.Ingress[0]
 	g.Expect(rule.From).To(HaveLen(1))
-	g.Expect(rule.From[0].NamespaceSelector.MatchLabels).To(Equal(map[string]string{"kubernetes.io/metadata.name": "cnpg-system"}))
-	g.Expect(rule.From[0].PodSelector.MatchLabels).To(Equal(map[string]string{"app.kubernetes.io/name": "cloudnative-pg"}))
+	g.Expect(rule.From[0].NamespaceSelector.MatchLabels).To(Equal(map[string]string{labelNamespaceName: "cnpg-system"}))
+	g.Expect(rule.From[0].PodSelector.MatchLabels).To(Equal(map[string]string{labelAppName: "cloudnative-pg"}))
 	g.Expect(rule.Ports).To(HaveLen(2))
 	for i, want := range []int32{8000, 5432} {
 		g.Expect(*rule.Ports[i].Protocol).To(Equal(corev1.ProtocolTCP))
@@ -275,7 +298,7 @@ func TestCNPGEgressPolicyFollowsAPIServerEndpoints(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			g := NewWithT(t)
-			objs, err := desiredState(newEN("acme", tlmv1alpha1.PlanFree), tc.api)
+			objs, err := desiredState(newEN("acme", tlmv1alpha1.PlanFree), tc.api, testOpts)
 			g.Expect(err).NotTo(HaveOccurred())
 			np := policyNamed(t, objs, egressPolicy)
 			g.Expect(np.Spec.PodSelector.MatchExpressions).To(ConsistOf(
@@ -288,7 +311,7 @@ func TestCNPGEgressPolicyFollowsAPIServerEndpoints(t *testing.T) {
 }
 
 func TestDesiredStateWithoutAPIServerEndpointsIsAnError(t *testing.T) {
-	_, err := desiredState(newEN("acme", tlmv1alpha1.PlanFree), nil)
+	_, err := desiredState(newEN("acme", tlmv1alpha1.PlanFree), nil, testOpts)
 	NewWithT(t).Expect(err).To(MatchError(errNoAPIServerEndpoints))
 }
 
@@ -342,4 +365,197 @@ func TestAPIServerEndpointsFrom(t *testing.T) {
 		NewWithT(t).Expect(err).To(HaveOccurred())
 		NewWithT(t).Expect(err).NotTo(MatchError(errNoAPIServerEndpoints))
 	})
+}
+
+func policyNames(t *testing.T, objs []runtime.ApplyConfiguration) []string {
+	t.Helper()
+	var out []string
+	for _, ac := range objs {
+		if u := toUnstructured(t, ac); u.GetKind() == kindNetworkPolicy {
+			out = append(out, u.GetName())
+		}
+	}
+	return out
+}
+
+func serviceIn(values ...string) []metav1.LabelSelectorRequirement {
+	return []metav1.LabelSelectorRequirement{{Key: labelService, Operator: metav1.LabelSelectorOpIn, Values: values}}
+}
+
+func tcpPorts(ports ...int32) []networkingv1.NetworkPolicyPort {
+	out := make([]networkingv1.NetworkPolicyPort, 0, len(ports))
+	for _, p := range ports {
+		out = append(out, networkingv1.NetworkPolicyPort{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt32(p))})
+	}
+	return out
+}
+
+func TestOptionalPoliciesFollowTheirLists(t *testing.T) {
+	access := []tlmv1alpha1.ServicePorts{{Service: svcEcho, Ports: []int32{8443}}}
+	cases := map[string]struct {
+		mail    []string
+		access  []tlmv1alpha1.ServicePorts
+		present []string
+		absent  []string
+	}{
+		"neither":           {absent: []string{policyFromTenantOperator, policyEgressMail}},
+		"mail only":         {mail: []string{svcEcho}, present: []string{policyEgressMail}, absent: []string{policyFromTenantOperator}},
+		"operator only":     {access: access, present: []string{policyFromTenantOperator}, absent: []string{policyEgressMail}},
+		"mail and operator": {mail: []string{svcEcho}, access: access, present: []string{policyFromTenantOperator, policyEgressMail}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			g := NewWithT(t)
+			en := newEN("acme", tlmv1alpha1.PlanFree, svcEcho, svcWeb)
+			en.Spec.MailEgress, en.Spec.OperatorAccess = tc.mail, tc.access
+			objs, err := desiredState(en, testAPI, testOpts)
+			g.Expect(err).NotTo(HaveOccurred())
+			names := policyNames(t, objs)
+			g.Expect(names).To(HaveLen(8 + len(tc.present)))
+			for _, n := range tc.present {
+				g.Expect(names).To(ContainElement(n))
+			}
+			for _, n := range tc.absent {
+				g.Expect(names).NotTo(ContainElement(n))
+			}
+		})
+	}
+}
+
+func TestMailEgressPolicy(t *testing.T) {
+	g := NewWithT(t)
+	en := newEN("acme", tlmv1alpha1.PlanFree, svcEcho, svcWeb, svcAPI)
+	en.Spec.MailEgress = []string{svcWeb, svcEcho}
+	objs, err := desiredState(en, testAPI, testOpts)
+	g.Expect(err).NotTo(HaveOccurred())
+	np := policyNamed(t, objs, "allow-egress-platform-mail")
+
+	g.Expect(np.Labels).To(Equal(map[string]string{labelManagedBy: fieldOwner, labelTenant: testTenant}))
+	g.Expect(np.OwnerReferences).To(HaveLen(1))
+	g.Expect(np.Spec.PodSelector.MatchLabels).To(BeEmpty())
+	g.Expect(np.Spec.PodSelector.MatchExpressions).To(Equal(serviceIn(svcEcho, svcWeb)))
+	g.Expect(np.Spec.PolicyTypes).To(Equal([]networkingv1.PolicyType{networkingv1.PolicyTypeEgress}))
+	g.Expect(np.Spec.Ingress).To(BeEmpty())
+	g.Expect(np.Spec.Egress).To(Equal([]networkingv1.NetworkPolicyEgressRule{{
+		To: []networkingv1.NetworkPolicyPeer{{
+			NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{labelNamespaceName: "platform-mail"}},
+			PodSelector:       &metav1.LabelSelector{MatchLabels: map[string]string{labelAppName: "mailpit"}},
+		}},
+		Ports: tcpPorts(1025),
+	}}))
+}
+
+func TestTenantOperatorIngressPolicy(t *testing.T) {
+	cases := map[string]struct {
+		access    []tlmv1alpha1.ServicePorts
+		services  []string
+		wantPorts []int32
+	}{
+		"one service": {
+			access:    []tlmv1alpha1.ServicePorts{{Service: svcEcho, Ports: []int32{8443}}},
+			services:  []string{svcEcho},
+			wantPorts: []int32{8443},
+		},
+		"services and ports sorted, ports deduplicated": {
+			access: []tlmv1alpha1.ServicePorts{
+				{Service: svcWeb, Ports: []int32{9000, 8443}},
+				{Service: svcEcho, Ports: []int32{8443, 80}},
+			},
+			services:  []string{svcEcho, svcWeb},
+			wantPorts: []int32{80, 8443, 9000},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			g := NewWithT(t)
+			en := newEN("acme", tlmv1alpha1.PlanFree, svcEcho, svcWeb, svcAPI)
+			en.Spec.OperatorAccess = tc.access
+			objs, err := desiredState(en, testAPI, testOpts)
+			g.Expect(err).NotTo(HaveOccurred())
+			np := policyNamed(t, objs, "allow-from-tenant-operator")
+
+			g.Expect(np.Labels).To(Equal(map[string]string{labelManagedBy: fieldOwner, labelTenant: testTenant}))
+			g.Expect(np.Spec.PodSelector.MatchLabels).To(BeEmpty())
+			g.Expect(np.Spec.PodSelector.MatchExpressions).To(Equal(serviceIn(tc.services...)))
+			g.Expect(np.Spec.PolicyTypes).To(Equal([]networkingv1.PolicyType{networkingv1.PolicyTypeIngress}))
+			g.Expect(np.Spec.Egress).To(BeEmpty())
+			g.Expect(np.Spec.Ingress).To(Equal([]networkingv1.NetworkPolicyIngressRule{{
+				From: []networkingv1.NetworkPolicyPeer{{
+					NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{labelNamespaceName: wantOperatorNS}},
+					PodSelector:       &metav1.LabelSelector{MatchLabels: map[string]string{labelAppName: wantOperatorName}},
+				}},
+				Ports: tcpPorts(tc.wantPorts...),
+			}}))
+		})
+	}
+}
+
+func roleBindingNamed(t *testing.T, objs []runtime.ApplyConfiguration, name string) *rbacv1.RoleBinding {
+	t.Helper()
+	for _, ac := range objs {
+		u := toUnstructured(t, ac)
+		if u.GetKind() == "RoleBinding" && u.GetName() == name {
+			rb := &rbacv1.RoleBinding{}
+			NewWithT(t).Expect(runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, rb)).To(Succeed())
+			return rb
+		}
+	}
+	t.Fatalf("no RoleBinding %s", name)
+	return nil
+}
+
+func TestTenantOperatorRoleBinding(t *testing.T) {
+	custom := Options{
+		TenantOperatorSubject:     types.NamespacedName{Namespace: customNS, Name: customSA},
+		TenantOperatorSecretsRole: customRole,
+		TenantOperatorNamespace:   customNS,
+		TenantOperatorPodLabel:    PodLabel{Key: customLabelKey, Value: customLabelValue},
+	}
+	cases := map[string]struct {
+		services []string
+		opts     Options
+		wantRole string
+		wantSA   rbacv1.Subject
+	}{
+		"defaults, no services": {
+			opts:     testOpts,
+			wantRole: wantSecretsRole,
+			wantSA:   rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Namespace: wantOperatorNS, Name: wantOperatorName},
+		},
+		"custom options": {
+			services: []string{svcEcho},
+			opts:     custom,
+			wantRole: customRole,
+			wantSA:   rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Namespace: customNS, Name: customSA},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			g := NewWithT(t)
+			objs, err := desiredState(newEN("acme", tlmv1alpha1.PlanFree, tc.services...), testAPI, tc.opts)
+			g.Expect(err).NotTo(HaveOccurred())
+			rb := roleBindingNamed(t, objs, wantOperatorName)
+			g.Expect(rb.Namespace).To(Equal("tenant-acme"))
+			g.Expect(rb.Labels).To(Equal(map[string]string{labelManagedBy: fieldOwner, labelTenant: testTenant}))
+			g.Expect(rb.OwnerReferences).To(HaveLen(1))
+			g.Expect(rb.OwnerReferences[0].UID).To(Equal(types.UID("uid-acme")))
+			g.Expect(*rb.OwnerReferences[0].Controller).To(BeTrue())
+			g.Expect(rb.RoleRef).To(Equal(rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: kindClusterRole, Name: tc.wantRole}))
+			g.Expect(rb.Subjects).To(Equal([]rbacv1.Subject{tc.wantSA}))
+		})
+	}
+}
+
+func TestCustomOptionsReachTheIngressPolicy(t *testing.T) {
+	g := NewWithT(t)
+	opts := testOpts
+	opts.TenantOperatorNamespace = customNS
+	opts.TenantOperatorPodLabel = PodLabel{Key: customLabelKey, Value: customLabelValue}
+	en := newEN("acme", tlmv1alpha1.PlanFree, svcEcho)
+	en.Spec.OperatorAccess = []tlmv1alpha1.ServicePorts{{Service: svcEcho, Ports: []int32{8443}}}
+	objs, err := desiredState(en, testAPI, opts)
+	g.Expect(err).NotTo(HaveOccurred())
+	from := policyNamed(t, objs, "allow-from-tenant-operator").Spec.Ingress[0].From[0]
+	g.Expect(from.NamespaceSelector.MatchLabels).To(Equal(map[string]string{labelNamespaceName: customNS}))
+	g.Expect(from.PodSelector.MatchLabels).To(Equal(map[string]string{customLabelKey: "tenant-operator"}))
 }

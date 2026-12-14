@@ -196,6 +196,10 @@ platform-up: manifests ## Create the kind cluster and install the platform.
 platform-check: ## Check platform readiness.
 	hack/platform-check.sh
 
+.PHONY: collector-redaction-test
+collector-redaction-test: ## Check, in a local Collector container, that trace spans lose their URL query strings.
+	hack/collector-redaction-test.sh
+
 .PHONY: tenant-e2e
 tenant-e2e: ## Run the milestone 6 tenant e2e on kind (E2E_GROUPS="traffic mtls", E2E_QUIET_SECONDS=300).
 	hack/tenant-e2e.sh $(E2E_GROUPS)

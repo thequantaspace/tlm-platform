@@ -32,6 +32,10 @@ CRD_NAMES=(
 GATEWAY_NAMESPACE="envoy-gateway-system"
 PKI_NAMESPACE="platform-pki"
 OBSERVABILITY_NAMESPACE="platform-observability"
+# The shared demo Mailpit (decision 44, milestone 8 brief section 7).
+MAIL_NAMESPACE="platform-mail"
+MAIL_PROBE_FROM="platform-check@example.com"
+MAIL_PROBE_TO="probe@example.com"
 ROOT_DOMAIN="${TLM_ROOT_DOMAIN:-127.0.0.1.nip.io}"
 CHECK_HOST="check.${ROOT_DOMAIN}"
 CHECK_URL="http://${CHECK_HOST}/"
@@ -311,7 +315,7 @@ denied_blueprint_probe() {
 apiVersion: tlm.quantaspace.com/v1alpha1
 kind: ServiceBlueprint
 metadata:
-  name: tlm-webhook-probe
+  name: webhook-probe
 spec:
   target:
     apiVersion: tlm.quantaspace.com/v1alpha1
@@ -344,6 +348,70 @@ check_probe_admitted() {
   out="$(admitted_tenant_probe | k create --dry-run=server -o name -f - 2>&1)" || { echo "${out}"; return 1; }
 }
 
+check_mailpit_service_ports() {
+  local out
+  out="$(jsonpath -n "${MAIL_NAMESPACE}" get svc/mailpit -o 'jsonpath={range .spec.ports[*]}{.name}={.port} {end}')" || { echo "${out}"; return 1; }
+  [[ " ${out}" == *" smtp=1025 "* && " ${out}" == *" http=8025 "* ]] || { echo "ports: ${out:-none}"; return 1; }
+}
+
+check_mailpit_policies() {
+  local out
+  out="$(jsonpath -n "${MAIL_NAMESPACE}" get networkpolicy -o 'jsonpath={.items[*].metadata.name}')" || { echo "${out}"; return 1; }
+  [[ " ${out} " == *" default-deny "* && " ${out} " == *" allow-smtp-from-tenants "* ]] || { echo "policies: ${out:-none}"; return 1; }
+}
+
+# No HTTPRoute or Ingress may lead to Mailpit: its UI shows every tenant's setup links (decision 44).
+check_mailpit_unrouted() {
+  local routes ingresses
+  routes="$(jsonpath get httproute -A -o 'jsonpath={range .items[*]}{range .spec.rules[*].backendRefs[*]}{.namespace}/{.name} {end}{end}')" || { echo "${routes}"; return 1; }
+  ingresses="$(jsonpath get ingress -A -o 'jsonpath={range .items[*]}{.metadata.namespace} {..service.name} {end}')" || { echo "${ingresses}"; return 1; }
+  if grep -qE '(^|[ /])mailpit( |$)|platform-mail/' <<<"${routes}" || grep -qE '(^|[ ])(mailpit|platform-mail)( |$)' <<<"${ingresses}"; then
+    echo "a route or ingress names Mailpit: routes '${routes}' ingresses '${ingresses}'"
+    return 1
+  fi
+}
+
+# Sends one probe message over SMTP through a port-forward, finds it once through the Mailpit API, then
+# deletes it. The port-forward lives in this function's subshell and is killed on every exit path.
+check_mailpit_smtp_probe() (
+  local dir pf smtp http subject search id count
+  dir="$(mktemp -d)"
+  # kubectl itself, not k: killing a backgrounded function would leave kubectl running.
+  kubectl --context "${CONTEXT}" --request-timeout=20s -n "${MAIL_NAMESPACE}" port-forward svc/mailpit :1025 :8025 >"${dir}/pf.log" 2>&1 &
+  pf=$!
+  trap 'kill "${pf}" 2>/dev/null; wait "${pf}" 2>/dev/null; rm -rf "${dir}"' EXIT
+  for _ in $(seq 40); do
+    smtp="$(sed -n 's/^Forwarding from 127.0.0.1:\([0-9]*\) -> 1025$/\1/p' "${dir}/pf.log")"
+    http="$(sed -n 's/^Forwarding from 127.0.0.1:\([0-9]*\) -> 8025$/\1/p' "${dir}/pf.log")"
+    [[ -n "${smtp}" && -n "${http}" ]] && break
+    sleep 0.25
+  done
+  [[ -n "${smtp}" && -n "${http}" ]] || { echo "port-forward did not start: $(tr '\n' ' ' <"${dir}/pf.log")"; return 1; }
+
+  subject="platform-check-$(date +%s)-${RANDOM}"
+  printf 'From: %s\r\nTo: %s\r\nSubject: %s\r\n\r\nplatform-check SMTP probe\r\n' \
+    "${MAIL_PROBE_FROM}" "${MAIL_PROBE_TO}" "${subject}" >"${dir}/probe.eml"
+  curl -sS --max-time 10 --url "smtp://127.0.0.1:${smtp}" --mail-from "${MAIL_PROBE_FROM}" \
+    --mail-rcpt "${MAIL_PROBE_TO}" --upload-file "${dir}/probe.eml" >"${dir}/smtp.log" 2>&1 ||
+    { echo "SMTP send failed: $(tr '\n' ' ' <"${dir}/smtp.log")"; return 1; }
+
+  for _ in $(seq 20); do
+    search="$(curl -sS --max-time 5 "http://127.0.0.1:${http}/api/v1/search?query=subject:${subject}" 2>&1)" || search=""
+    count="$(grep -o '"messages_count":[0-9]*' <<<"${search}" | head -1 | cut -d: -f2)"
+    [[ "${count:-0}" -ge 1 ]] && break
+    sleep 0.5
+  done
+  [[ "${count:-0}" == 1 ]] || { echo "the API shows ${count:-no} probe messages, want 1"; return 1; }
+  id="$(grep -o '"ID":"[^"]*"' <<<"${search}" | head -1 | cut -d'"' -f4)"
+  [[ -n "${id}" ]] || { echo "the API search returned no message ID"; return 1; }
+  curl -sS --max-time 5 -o /dev/null -w '%{http_code}' -X DELETE -H 'Content-Type: application/json' \
+    -d "{\"IDs\":[\"${id}\"]}" "http://127.0.0.1:${http}/api/v1/messages" >"${dir}/delete.code" 2>&1
+  [[ "$(cat "${dir}/delete.code")" == 200 ]] || { echo "DELETE of the probe got $(cat "${dir}/delete.code")"; return 1; }
+  search="$(curl -sS --max-time 5 "http://127.0.0.1:${http}/api/v1/search?query=subject:${subject}" 2>&1)"
+  grep -q '"messages_count":0' <<<"${search}" || { echo "the probe is still stored after DELETE"; return 1; }
+  echo "sent, found once and deleted ${subject}"
+)
+
 main() {
   [[ "${CHECK_WAIT_SECONDS}" =~ ^[0-9]+$ ]] || { echo "CHECK_WAIT_SECONDS must be a whole number of seconds"; exit 2; }
   run_ready_check "node Ready" check_nodes_ready
@@ -374,6 +442,11 @@ main() {
   run_ready_check "otel-collector available" check_deployment_available "${OBSERVABILITY_NAMESPACE}" otel-collector
   run_check "Prometheus target otel-collector up" check_prometheus_target_up
   run_check "Prometheus target envoy-proxy up" check_prometheus_envoy_target_up
+  run_ready_check "mailpit available" check_deployment_available "${MAIL_NAMESPACE}" mailpit
+  run_check "Service mailpit exposes smtp 1025 and http 8025" check_mailpit_service_ports
+  run_check "NetworkPolicies default-deny and allow-smtp-from-tenants in ${MAIL_NAMESPACE}" check_mailpit_policies
+  run_check "SMTP probe accepted, found once through the Mailpit API, deleted" check_mailpit_smtp_probe
+  run_check "no HTTPRoute or Ingress routes to Mailpit" check_mailpit_unrouted
   local crd
   for crd in "${CRD_NAMES[@]}"; do
     run_ready_check "CRD ${crd} established" check_crd_established "${crd}"

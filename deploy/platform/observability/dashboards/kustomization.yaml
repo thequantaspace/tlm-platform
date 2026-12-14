@@ -1,0 +1,16 @@
+# Copyright 2026 The TLM Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# The TLM dashboards, one ConfigMap each. The Grafana sidecar in platform-observability loads every ConfigMap
+# with the grafana_dashboard label. platform-up applies this directory with kubectl apply -k.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: platform-observability
+generatorOptions:
+  disableNameSuffixHash: true
+  labels:
+    grafana_dashboard: "1"
+configMapGenerator:
+  - name: tlm-onboarding-dashboard
+    files:
+      - tlm-onboarding.json

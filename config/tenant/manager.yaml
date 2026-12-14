@@ -53,6 +53,9 @@ spec:
             - --gateway-namespace=envoy-gateway-system
             - --gateway-name=tlm-gateway
             - --gateway-listener=https
+            - --client-cert-dir=/etc/tlm-tenant-client-tls
+            # hack/deploy-operator.sh fills in the Envoy Service address; empty dials the tenant host.
+            - --gateway-address=
           ports:
             - name: health
               containerPort: 8081
@@ -84,6 +87,10 @@ spec:
             - name: serving-cert
               mountPath: /tmp/k8s-webhook-server/serving-certs
               readOnly: true
+            # The onboarding hook client identity; certwatcher reloads it on renewal.
+            - name: client-cert
+              mountPath: /etc/tlm-tenant-client-tls
+              readOnly: true
       volumes:
         - name: config
           configMap:
@@ -91,3 +98,6 @@ spec:
         - name: serving-cert
           secret:
             secretName: tlm-tenant-operator-tls
+        - name: client-cert
+          secret:
+            secretName: tlm-tenant-operator-client-tls

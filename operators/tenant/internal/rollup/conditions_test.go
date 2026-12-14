@@ -170,7 +170,7 @@ func TestServiceCondition(t *testing.T) {
 func TestIsFailure(t *testing.T) {
 	failures := []string{
 		ReasonNamespaceFailed, ReasonNamespaceConflict, ReasonApplyFailed, ReasonBlueprintInvalid, ReasonDependencyCycle,
-		ReasonDependencyNotApplicable, ReasonValueMappingFailed, ReasonTargetKindNotServed, ReasonChildConflict,
+		ReasonDependencyNotApplicable, ReasonValueMappingFailed, ReasonTargetKindNotServed, ReasonChildConflict, ReasonSecretConflict,
 		readiness.ReasonIrreconcilable, readiness.ReasonManifestUnreadable, ingress.ReasonPathConflict,
 		ingress.ReasonRouteNotAccepted, ingress.ReasonBackendTLSPolicyNotAccepted,
 	}
@@ -192,13 +192,14 @@ func TestApply(t *testing.T) {
 	old := metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 	prior := func() tlmv1alpha1.TenantStatus {
 		return tlmv1alpha1.TenantStatus{
-			Phase:              tlmv1alpha1.TenantPhaseProvisioning,
-			URL:                "https://old.example.test",
-			Services:           []tlmv1alpha1.ServiceStatus{{Name: "gone"}},
-			AdminProvisioned:   true,
-			InvitationSent:     true,
-			AdminActivated:     false,
-			ObservedGeneration: 1,
+			Phase:               tlmv1alpha1.TenantPhaseProvisioning,
+			URL:                 "https://old.example.test",
+			Services:            []tlmv1alpha1.ServiceStatus{{Name: "gone"}},
+			AdminProvisioned:    true,
+			InvitationSent:      true,
+			AdminActivated:      false,
+			InviteResendHandled: "r1",
+			ObservedGeneration:  1,
 			Conditions: []metav1.Condition{
 				{Type: tlmv1alpha1.TenantConditionAdminProvisioned, Status: metav1.ConditionTrue, Reason: "Done", LastTransitionTime: old},
 				{Type: "GoneServiceReady", Status: metav1.ConditionFalse, Reason: "X", LastTransitionTime: old},
@@ -253,6 +254,7 @@ func TestApply(t *testing.T) {
 		g.Expect(st.AdminProvisioned).To(BeTrue())
 		g.Expect(st.InvitationSent).To(BeTrue())
 		g.Expect(st.AdminActivated).To(BeFalse())
+		g.Expect(st.InviteResendHandled).To(Equal("r1"))
 	})
 
 	t.Run("never sets onboarding fields", func(t *testing.T) {
@@ -262,6 +264,7 @@ func TestApply(t *testing.T) {
 		g.Expect(st.AdminProvisioned).To(BeFalse())
 		g.Expect(st.InvitationSent).To(BeFalse())
 		g.Expect(st.AdminActivated).To(BeFalse())
+		g.Expect(st.InviteResendHandled).To(BeEmpty())
 		g.Expect(meta.FindStatusCondition(st.Conditions, tlmv1alpha1.TenantConditionAdminProvisioned)).To(BeNil())
 		g.Expect(st.Phase).To(Equal(tlmv1alpha1.TenantPhaseReady))
 	})

@@ -20,6 +20,19 @@ config:
     jaeger: null
     zipkin: null
     prometheus: null            # Prometheus scrapes the Collector, so it doesn't scrape itself
+  processors:
+    # Envoy's spans record the full request URL in http.url, query included, and the Gateway samples
+    # every request, so a setup link's ?token= would reach Tempo. We strip the query from every span,
+    # whichever service sent it: http.url, url.full, url.original and http.target lose everything from
+    # "?", and url.query goes.
+    transform/strip-url-query:
+      error_mode: ignore
+      trace_statements:
+        - replace_pattern(span.attributes["http.url"], "\\?.*$", "")
+        - replace_pattern(span.attributes["url.full"], "\\?.*$", "")
+        - replace_pattern(span.attributes["url.original"], "\\?.*$", "")
+        - replace_pattern(span.attributes["http.target"], "\\?.*$", "")
+        - delete_key(span.attributes, "url.query")
   exporters:
     otlp_grpc/tempo:
       endpoint: tempo.platform-observability.svc:4317
@@ -28,7 +41,7 @@ config:
     pipelines:
       traces:
         receivers: [otlp]
-        processors: [memory_limiter, batch]
+        processors: [memory_limiter, transform/strip-url-query, batch]
         exporters: [otlp_grpc/tempo]
       metrics: null
       logs: null

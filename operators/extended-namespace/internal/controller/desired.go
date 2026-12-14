@@ -19,9 +19,11 @@ package controller
 import (
 	"fmt"
 	"net/netip"
+	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -37,7 +39,7 @@ import (
 
 // desiredState returns every object the ExtendedNamespace should own, Namespace first.
 // api is the API server's addresses; an egress rule with no destination would allow all egress, so it must not be empty.
-func desiredState(en *tlmv1alpha1.ExtendedNamespace, api apiServerEndpoints) ([]runtime.ApplyConfiguration, error) {
+func desiredState(en *tlmv1alpha1.ExtendedNamespace, api apiServerEndpoints, opts Options) ([]runtime.ApplyConfiguration, error) {
 	if len(api) == 0 {
 		return nil, errNoAPIServerEndpoints
 	}
@@ -45,20 +47,28 @@ func desiredState(en *tlmv1alpha1.ExtendedNamespace, api apiServerEndpoints) ([]
 	if err != nil {
 		return nil, err
 	}
-	b := builder{en: en, ns: tenantNamespace(en.Spec.TenantName)}
+	b := builder{en: en, ns: tenantNamespace(en.Spec.TenantName), opts: opts}
 
 	out := []runtime.ApplyConfiguration{b.namespace()}
 	for _, svc := range en.Spec.Services {
 		out = append(out, b.serviceAccount(svc), b.role(svc), b.roleBinding(svc), b.certificate(svc))
 	}
+	out = append(out, b.tenantOperatorRoleBinding())
 	out = append(out, b.networkPolicies(api)...)
+	if len(en.Spec.OperatorAccess) > 0 {
+		out = append(out, b.tenantOperatorIngress())
+	}
+	if len(en.Spec.MailEgress) > 0 {
+		out = append(out, b.mailEgress())
+	}
 	out = append(out, b.collectorService(), b.resourceQuota(sizing), b.limitRange(sizing))
 	return out, nil
 }
 
 type builder struct {
-	en *tlmv1alpha1.ExtendedNamespace
-	ns string
+	en   *tlmv1alpha1.ExtendedNamespace
+	ns   string
+	opts Options
 }
 
 func (b builder) labels(extra ...string) map[string]string {
@@ -115,6 +125,16 @@ func (b builder) roleBinding(svc string) *rbacac.RoleBindingApplyConfiguration {
 		WithOwnerReferences(b.ownerRef()).
 		WithRoleRef(rbacac.RoleRef().WithAPIGroup("rbac.authorization.k8s.io").WithKind("Role").WithName(svc)).
 		WithSubjects(rbacac.Subject().WithKind("ServiceAccount").WithName(svc).WithNamespace(b.ns))
+}
+
+// tenantOperatorRoleBinding has no service label, so prune never selects it.
+func (b builder) tenantOperatorRoleBinding() *rbacac.RoleBindingApplyConfiguration {
+	sa := b.opts.TenantOperatorSubject
+	return rbacac.RoleBinding(tenantOperatorBinding, b.ns).
+		WithLabels(b.labels()).
+		WithOwnerReferences(b.ownerRef()).
+		WithRoleRef(rbacac.RoleRef().WithAPIGroup(rbacv1.GroupName).WithKind("ClusterRole").WithName(b.opts.TenantOperatorSecretsRole)).
+		WithSubjects(rbacac.Subject().WithKind(rbacv1.ServiceAccountKind).WithName(sa.Name).WithNamespace(sa.Namespace))
 }
 
 func (b builder) certificate(svc string) runtime.ApplyConfiguration {
@@ -244,6 +264,41 @@ func (b builder) networkPolicies(api apiServerEndpoints) []runtime.ApplyConfigur
 	}
 }
 
+// servicePods selects the pods of the given services by the TLM service label, in sorted order.
+func servicePods(services []string) *metav1ac.LabelSelectorApplyConfiguration {
+	values := slices.Sorted(slices.Values(services))
+	return metav1ac.LabelSelector().WithMatchExpressions(metav1ac.LabelSelectorRequirement().
+		WithKey(labelService).WithOperator(metav1.LabelSelectorOpIn).WithValues(slices.Compact(values)...))
+}
+
+func (b builder) tenantOperatorIngress() *networkingac.NetworkPolicyApplyConfiguration {
+	services := make([]string, 0, len(b.en.Spec.OperatorAccess))
+	var ports []int32
+	for _, a := range b.en.Spec.OperatorAccess {
+		services = append(services, a.Service)
+		ports = append(ports, a.Ports...)
+	}
+	slices.Sort(ports)
+	rule := networkingac.NetworkPolicyIngressRule().WithFrom(podsIn(b.opts.TenantOperatorNamespace, map[string]string{
+		b.opts.TenantOperatorPodLabel.Key: b.opts.TenantOperatorPodLabel.Value,
+	}))
+	for _, p := range slices.Compact(ports) {
+		rule.WithPorts(networkingac.NetworkPolicyPort().WithProtocol(corev1.ProtocolTCP).WithPort(intstr.FromInt32(p)))
+	}
+
+	np := b.networkPolicy(policyFromTenantOperator, networkingv1.PolicyTypeIngress)
+	np.Spec.WithPodSelector(servicePods(services)).WithIngress(rule)
+	return np
+}
+
+func (b builder) mailEgress() *networkingac.NetworkPolicyApplyConfiguration {
+	np := b.networkPolicy(policyEgressMail, networkingv1.PolicyTypeEgress)
+	np.Spec.WithPodSelector(servicePods(b.en.Spec.MailEgress)).WithEgress(networkingac.NetworkPolicyEgressRule().
+		WithTo(podsIn(mailNamespace, map[string]string{labelAppName: mailPodName})).
+		WithPorts(port(corev1.ProtocolTCP, smtpPort)))
+	return np
+}
+
 func (b builder) collectorService() *corev1ac.ServiceApplyConfiguration {
 	return corev1ac.Service(collectorName, b.ns).
 		WithLabels(b.labels()).
@@ -257,11 +312,13 @@ func (b builder) collectorService() *corev1ac.ServiceApplyConfiguration {
 			))
 }
 
+// resourceQuota and limitRange copy the plan's lists: the apply configuration holds the map itself,
+// and Apply decodes the server's response into it, which would write into planTable.
 func (b builder) resourceQuota(s planSizing) *corev1ac.ResourceQuotaApplyConfiguration {
 	return corev1ac.ResourceQuota(quotaName, b.ns).
 		WithLabels(b.labels()).
 		WithOwnerReferences(b.ownerRef()).
-		WithSpec(corev1ac.ResourceQuotaSpec().WithHard(s.quota))
+		WithSpec(corev1ac.ResourceQuotaSpec().WithHard(s.quota.DeepCopy()))
 }
 
 func (b builder) limitRange(s planSizing) *corev1ac.LimitRangeApplyConfiguration {
@@ -270,9 +327,9 @@ func (b builder) limitRange(s planSizing) *corev1ac.LimitRangeApplyConfiguration
 		WithOwnerReferences(b.ownerRef()).
 		WithSpec(corev1ac.LimitRangeSpec().WithLimits(corev1ac.LimitRangeItem().
 			WithType(corev1.LimitTypeContainer).
-			WithDefaultRequest(s.defaultRequest).
-			WithDefault(s.defaultLimit).
-			WithMax(s.max)))
+			WithDefaultRequest(s.defaultRequest.DeepCopy()).
+			WithDefault(s.defaultLimit.DeepCopy()).
+			WithMax(s.max.DeepCopy())))
 }
 
 // serviceSet returns the service names as a set.

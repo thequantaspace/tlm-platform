@@ -1,0 +1,14 @@
+# Messages survive a pod restart and a scale to zero, so per-recipient counts stay valid across e2e groups and
+# a platform-up rerun keeps them.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mailpit-data
+  namespace: platform-mail
+  labels:
+    app.kubernetes.io/name: mailpit
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 256Mi

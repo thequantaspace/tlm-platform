@@ -38,12 +38,20 @@ func main() {
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "Address the health probe endpoint binds to.")
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "Address the metrics endpoint binds to; 0 disables it.")
 	flag.BoolVar(&leaderElect, "leader-elect", false, "Enable leader election for the manager.")
+	var tenantOperator controller.Flags
+	tenantOperator.Bind(flag.CommandLine)
 	zapOpts := zap.Options{}
 	zapOpts.BindFlags(flag.CommandLine)
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&zapOpts)))
 	setupLog := ctrl.Log.WithName("setup")
+
+	opts, err := tenantOperator.Options()
+	if err != nil {
+		setupLog.Error(err, "invalid tenant operator flags")
+		os.Exit(1)
+	}
 
 	scheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
@@ -62,7 +70,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	reconciler := &controller.Reconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader()}
+	reconciler := &controller.Reconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Options: opts}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "setting up controller")
 		os.Exit(1)

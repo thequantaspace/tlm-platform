@@ -1,0 +1,7 @@
+# The shared demo mail catcher (decision 44). One Mailpit for the whole platform, in its own namespace.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: platform-mail
+  labels:
+    pod-security.kubernetes.io/enforce: restricted

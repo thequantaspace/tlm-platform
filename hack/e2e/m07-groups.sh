@@ -236,7 +236,8 @@ JQ_DENIAL_LINE='(.kind|type=="string") and ((.name // "")|length>0) and (.operat
 # "<group> <resource> <verb>" for every rule of a ClusterRole (nonResourceURLs as "- <url> <verb>").
 JQ_RBAC_TRIPLES='.rules[]|. as $r|$r.verbs[] as $v|((($r.apiGroups // [])[] as $g|($r.resources // [])[]|"\($g) \(.) \($v)"),
   (($r.nonResourceURLs // [])[]|"- \(.) \($v)"))'
-RBAC_ALLOWED_NEW=("authentication.k8s.io tokenreviews create" "authorization.k8s.io subjectaccessreviews create")
+RBAC_ALLOWED_NEW=("authentication.k8s.io tokenreviews create" "authorization.k8s.io subjectaccessreviews create"
+  "events.k8s.io events create" "events.k8s.io events patch")
 RBAC_FORBIDDEN_RE=' (secrets|certificates|issuers|clusterissuers|validatingwebhookconfigurations|mutatingwebhookconfigurations) '
 # Prometheus: the operator's scrape target is HTTPS and up (AC 54).
 JQ_METRICS_TARGET='[.data.activeTargets[]|select(.labels.job==$job and .labels.namespace==$ns)] as $t |
@@ -509,8 +510,8 @@ restore_webhook() {
 start_route_watch() {
   : >"$1.samples"
   touch "${TMP}/routewatch.on"
-  (exec kubectl --context "${CONTEXT}" get httproutes.gateway.networking.k8s.io -A -w --output-watch-events -o wide >"$1.watch" 2>&1) &
-  WATCH_PID=$!
+  bg_kubectl "$1.watch" get httproutes.gateway.networking.k8s.io -A -w --output-watch-events -o wide
+  WATCH_PID="${BG_PID}"
   (
     while [[ -e "${TMP}/routewatch.on" ]]; do
       ts="$(date -u +%s)"
@@ -526,7 +527,7 @@ start_route_watch() {
 stop_route_watch() {
   rm -f "${TMP}/routewatch.on"
   [[ -n "${SAMPLER_PID}" ]] && wait "${SAMPLER_PID}" 2>/dev/null
-  [[ -n "${WATCH_PID}" ]] && { pkill -P "${WATCH_PID}" 2>/dev/null; kill "${WATCH_PID}" 2>/dev/null; wait "${WATCH_PID}" 2>/dev/null; }
+  stop_bg "${WATCH_PID}"
   SAMPLER_PID="" WATCH_PID=""
 }
 
@@ -536,16 +537,15 @@ VERIFY=""
 served_cert() {
   local port=$((20000 + RANDOM % 20000)) i dns="${WH_SERVICE}.${OP_NS}.svc"
   : >"$1"
-  (exec kubectl --context "${CONTEXT}" -n "${OP_NS}" port-forward "svc/${WH_SERVICE}" "${port}:443" >"${TMP}/pf.log" 2>&1) &
-  PF_PID=$!
+  bg_kubectl "${TMP}/pf.log" -n "${OP_NS}" port-forward "svc/${WH_SERVICE}" "${port}:443"
+  PF_PID="${BG_PID}"
   for i in $(seq 50); do grep -q Forwarding "${TMP}/pf.log" 2>/dev/null && break; sleep 0.2; done
   openssl s_client -connect "127.0.0.1:${port}" -servername "${dns}" </dev/null 2>/dev/null | openssl x509 >"$1" 2>/dev/null
   if [[ -n "${2:-}" ]]; then
     VERIFY="$(openssl s_client -connect "127.0.0.1:${port}" -servername "${dns}" -CAfile "$2" -verify_hostname "${dns}" \
       -verify_return_error </dev/null 2>&1 | grep -m1 'Verify return code')"
   fi
-  kill "${PF_PID}" 2>/dev/null
-  wait "${PF_PID}" 2>/dev/null
+  stop_bg "${PF_PID}"
   PF_PID=""
   [[ -s "$1" ]]
 }
@@ -564,10 +564,12 @@ prom_admissions() {
   promq "sum by (kind, allowed) (tlm_webhook_admission_total{namespace=\"${OP_NS}\"})" |
     jq -r '.data.result[]|"\(.metric.kind)/\(.metric.allowed) \(.value[1])"' | sort
 }
-op_scraped_after() { # the operator's scrape target has a sample newer than epoch $1
+# op_scraped_after <epoch>: the operator's scrape target has a sample that started after epoch + 1 (whole seconds
+# rounded down, as in scraped_after), so a scrape already running when the request ended never counts.
+op_scraped_after() {
   local v
   v="$(promq "max(timestamp(up{namespace=\"${OP_NS}\",job=\"${WH_METRICS_JOB}\"}))" | jq -r '.data.result[0].value[1] // 0')"
-  awk -v v="${v}" -v t="$1" 'BEGIN { exit !(v > t) }'
+  awk -v v="${v}" -v t="$1" 'BEGIN { exit !(v > t + 1) }'
 }
 value_of() { awk -v k="$1" '$1 == k { print $2; f = 1 } END { if (!f) print 0 }' <<<"$2"; }
 
@@ -1194,7 +1196,7 @@ wh_shipped() {
 
 wh_metrics() {
   ev_open 62-webhook-metrics.txt "Webhook metrics over HTTPS with authentication (AC 54)"
-  local t_req after_d after_a missing before_one after_one pod
+  local t_req after_d after_a missing before_one after_one pod t_one inc_one
   pod="$(operator_pod)"
   [[ -n "${METRICS_POD}" && "${pod}" == "${METRICS_POD}" ]]
   check "AC 54" "the operator pod is the one the baseline came from (${METRICS_POD}), so counters did not reset" $? "now ${pod}"
@@ -1213,14 +1215,17 @@ wh_metrics() {
   note "## one denial moves tlm_webhook_denials_total{kind=\"Tenant\",rule=\"T-feature-unknown\"}"
   wait_until 120 "a scrape after the denials so far" op_scraped_after "$(date -u +%s)"
   before_one="$(value_of Tenant/T-feature-unknown "$(prom_denials)")"
+  t_one="$(date -u +%s)"
   deny_create "AC 54" tenant T-feature-unknown "one more unknown-key dry-run" tenants "probe-unknown.json" "$(m_unknown e2e-webhook-probe-unknown)"
   t_req="$(date -u +%s)"
   wait_until 120 "a scrape after that denial" op_scraped_after "${t_req}"
   after_d="$(prom_denials)"
   after_one="$(value_of Tenant/T-feature-unknown "${after_d}")"
-  note "  Tenant/T-feature-unknown: ${before_one} -> ${after_one}"
-  counter_rose "${before_one}" "${after_one}" 1
-  check "AC 54" "the denial counter rose across the denied request" $?
+  note "  Tenant/T-feature-unknown: ${before_one} -> ${after_one} (instant totals, for the record)"
+  # The rise is read from the raw samples, over every operator pod, so a pod replaced in between can't hide it.
+  inc_one="$(prom_increase "${t_one}" "tlm_webhook_denials_total{namespace=\"${OP_NS}\",kind=\"Tenant\",rule=\"T-feature-unknown\"}")"
+  counter_rose 0 "${inc_one}" 1
+  check "AC 54" "the denial counter rose across the denied request" $? "+${inc_one} since the request, every operator pod"
 
   note "## every rule we saw denied in the webhooks group moved since the baseline"
   local expected="" key

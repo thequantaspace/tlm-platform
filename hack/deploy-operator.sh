@@ -20,6 +20,8 @@
 # When config/<name> renders a ValidatingWebhookConfiguration (the tenant operator, milestone 7),
 # we return only once the API server reaches the webhooks: see wait_for_tenant_webhooks.
 # Env: TLM_ROOT_DOMAIN, for tenant only: replaces the default rootDomain in its ConfigMap.
+# For tenant, we also fill --gateway-address with the shared Envoy Service, which the onboarding smoke
+# check dials (milestone 8 brief section 3.5): on kind, a tenant host resolves to 127.0.0.1 inside the pod.
 set -euo pipefail
 
 CLUSTER_NAME="${CLUSTER_NAME:-tlm}"
@@ -34,6 +36,11 @@ WEBHOOK_CONFIG="tlm-tenant-operator"
 WEBHOOK_SERVICE="tlm-tenant-operator"
 WEBHOOK_PORT="9443"
 WEBHOOK_CERTIFICATES=(tlm-tenant-operator-ca tlm-tenant-operator-serving)
+# The tenant operator's client identity for the onboarding hooks (milestone 8 brief section 3.1).
+CLIENT_CERTIFICATE="tlm-tenant-operator-client"
+GATEWAY_NAMESPACE="envoy-gateway-system"
+GATEWAY_NAME="tlm-gateway"
+GATEWAY_ADDRESS_ARG="- --gateway-address="
 TENANT_WEBHOOK="vtenant.tlm.quantaspace.com"
 BLUEPRINT_WEBHOOK="vserviceblueprint.tlm.quantaspace.com"
 # The denials the probes below must get: brief section 4 T-feature-unknown and section 5.3 B-vm-ref.
@@ -117,13 +124,39 @@ render_root_domain() {
   sed "s|${line//./\\.}|rootDomain: \"${TLM_ROOT_DOMAIN}\"|" <<<"${rendered}"
 }
 
-# Prints config/<name> as we apply it: the content-tagged image and, for tenant, the root domain.
+# The Envoy Service's name is generated, so we find it by the labels Envoy Gateway puts on it.
+gateway_address() {
+  local services
+  services="$(k -n "${GATEWAY_NAMESPACE}" get svc \
+    -l "gateway.envoyproxy.io/owning-gateway-name=${GATEWAY_NAME},gateway.envoyproxy.io/owning-gateway-namespace=${GATEWAY_NAMESPACE}" \
+    -o 'jsonpath={.items[*].metadata.name}')" || die "cannot list the Envoy Services in ${GATEWAY_NAMESPACE}"
+  [[ -n "${services}" && "${services}" != *" "* ]] ||
+    die "want exactly one Envoy Service for gateway ${GATEWAY_NAMESPACE}/${GATEWAY_NAME}, found '${services}'"
+  printf '%s.%s.svc:443' "${services}" "${GATEWAY_NAMESPACE}"
+}
+
+# The tenant manager carries the placeholder arg '--gateway-address=' with no value. We match it
+# exactly, so a renamed flag fails loudly instead of being skipped.
+render_gateway_address() {
+  local name="$1" rendered="$2" address
+  if [[ "${name}" != tenant ]]; then
+    printf '%s\n' "${rendered}"
+    return
+  fi
+  grep -qE -- "^ *${GATEWAY_ADDRESS_ARG}\$" <<<"${rendered}" || die "config/${name} has no empty '${GATEWAY_ADDRESS_ARG#- }' to fill"
+  address="$(gateway_address)"
+  sed -E "s|^( *)${GATEWAY_ADDRESS_ARG}\$|\1${GATEWAY_ADDRESS_ARG}${address}|" <<<"${rendered}"
+}
+
+# Prints config/<name> as we apply it: the content-tagged image and, for tenant, the root domain
+# and the gateway address.
 render_manifests() {
   local name="$1" image="$2" rendered
   rendered="$(kubectl kustomize "${ROOT}/config/${name}")"
   grep -q "image: tlm-${name}-operator:dev" <<<"${rendered}" ||
     die "config/${name} has no image tlm-${name}-operator:dev to replace"
   rendered="$(render_root_domain "${name}" "${rendered}")"
+  rendered="$(render_gateway_address "${name}" "${rendered}")"
   sed "s|image: tlm-${name}-operator:dev|image: ${image}|" <<<"${rendered}"
 }
 
@@ -225,7 +258,7 @@ denied_blueprint_probe() {
 apiVersion: tlm.quantaspace.com/v1alpha1
 kind: ServiceBlueprint
 metadata:
-  name: tlm-webhook-probe
+  name: webhook-probe
 spec:
   target:
     apiVersion: tlm.quantaspace.com/v1alpha1
@@ -293,6 +326,11 @@ main() {
   log "applying config/${name}"
   apply_manifests "${rendered}"
   roll_on_config_change "${name}"
+  if [[ "${name}" == tenant ]]; then
+    # The kubelet can't start the pod until the client certificate's Secret exists.
+    k -n "${OPERATOR_NAMESPACE}" wait --for=condition=Ready "certificate/${CLIENT_CERTIFICATE}" --timeout="${WAIT_TIMEOUT}" ||
+      die "Certificate ${OPERATOR_NAMESPACE}/${CLIENT_CERTIFICATE} is not Ready after ${WAIT_TIMEOUT}"
+  fi
   k -n "${OPERATOR_NAMESPACE}" rollout status "deploy/tlm-${name}-operator" --timeout="${WAIT_TIMEOUT}"
   if has_webhook_configuration "${rendered}"; then
     wait_for_tenant_webhooks

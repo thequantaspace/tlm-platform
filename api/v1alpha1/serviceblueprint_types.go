@@ -95,7 +95,104 @@ type ServiceBlueprintSpec struct {
 	// +listType=map
 	// +listMapKey=path
 	Ingress []IngressPath `json:"ingress,omitempty"`
+
+	// Onboarding declares endpoints on this blueprint's Service that TLM calls to bootstrap the
+	// tenant's first administrator. At most one applicable blueprint may declare each hook.
+	// +optional
+	Onboarding *Onboarding `json:"onboarding,omitempty"`
+
+	// GeneratedSecrets are Secrets TLM creates in the tenant namespace, each with a random value,
+	// before it creates this blueprint's child CR. TLM never overwrites them.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=8
+	GeneratedSecrets []GeneratedSecret `json:"generatedSecrets,omitempty"`
+
+	// PlatformEgress lists the platform endpoints this blueprint's pods may reach. The pods must
+	// carry the label tlm.quantaspace.com/service: <blueprint>.
+	// +optional
+	// +listType=set
+	PlatformEgress []PlatformEndpoint `json:"platformEgress,omitempty"`
 }
+
+// Onboarding holds the hooks TLM calls to bootstrap a tenant's first administrator. The HTTP
+// contract of each hook is TLM's onboarding contract, version 1.
+// +kubebuilder:validation:MinProperties=1
+type Onboarding struct {
+	// ProvisionAdmin creates the administrator as a pending account and returns a setup token.
+	// +optional
+	ProvisionAdmin *ProvisionAdminHook `json:"provisionAdmin,omitempty"`
+
+	// InviteAdmin sends the administrator the setup link.
+	// +optional
+	InviteAdmin *Hook `json:"inviteAdmin,omitempty"`
+
+	// AdminStatus reports whether the administrator has finished setup.
+	// +optional
+	AdminStatus *Hook `json:"adminStatus,omitempty"`
+}
+
+// Hook is an HTTPS endpoint on the blueprint's own Service, reached with mutual TLS.
+type Hook struct {
+	// Path is the request path. It has no query or fragment.
+	// +required
+	// +kubebuilder:validation:MaxLength=256
+	// +kubebuilder:validation:Pattern=`^/[^?#]*$`
+	Path string `json:"path"`
+
+	// ServicePort is the port of the blueprint's Service that serves the hook.
+	// +required
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	ServicePort int32 `json:"servicePort"`
+}
+
+// ProvisionAdminHook is the provisionAdmin hook and how TLM builds the setup link.
+type ProvisionAdminHook struct {
+	Hook `json:",inline"`
+
+	// SetupPath is the routed path of the page where the administrator sets a password. TLM builds
+	// the setup link https://<host><setupPath>?token=<token> and smoke-checks GET <setupPath>. The
+	// validating webhook requires it to be one of this blueprint's Exact ingress paths.
+	// +required
+	// +kubebuilder:validation:MaxLength=256
+	// +kubebuilder:validation:Pattern=`^/[^?#]*$`
+	SetupPath string `json:"setupPath"`
+
+	// Fields are literal strings merged into the request body. TLM's own fields can't be overridden.
+	// +optional
+	// +kubebuilder:validation:MaxProperties=16
+	// +kubebuilder:validation:XValidation:rule="!self.exists(k, k in ['firstName', 'lastName', 'email', 'reissueSetupToken'])",message="fields may not override TLM's request fields"
+	Fields map[string]string `json:"fields,omitempty"`
+}
+
+// GeneratedSecret names a Secret and the data key that holds its random value.
+type GeneratedSecret struct {
+	// Name is the Secret name, a DNS label. Names starting with "tlm-" are reserved for TLM, and
+	// names ending in "-tls" for the cert-manager Secret of each blueprint.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +kubebuilder:validation:XValidation:rule="!self.startsWith('tlm-')",message="Secret names starting with tlm- are reserved"
+	// +kubebuilder:validation:XValidation:rule="!self.endsWith('-tls')",message="Secret names ending in -tls are reserved for the blueprint's certificate Secrets"
+	Name string `json:"name"`
+
+	// Key is the data key that holds the value.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[-._a-zA-Z0-9]+$`
+	Key string `json:"key"`
+}
+
+// PlatformEndpoint is a platform service that tenant pods may reach.
+// +kubebuilder:validation:Enum=mail
+type PlatformEndpoint string
+
+// PlatformEndpointMail is the platform SMTP server.
+const PlatformEndpointMail PlatformEndpoint = "mail"
 
 // BlueprintTarget identifies the kind of child custom resource.
 type BlueprintTarget struct {
@@ -185,6 +282,7 @@ type IngressPath struct {
 // +kubebuilder:printcolumn:name="Default",type=string,JSONPath=`.spec.defaultEnablement`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 // +kubebuilder:validation:XValidation:rule="self.metadata.name.size() <= 63 && self.metadata.name.matches('^[a-z][a-z0-9]*(-[a-z][a-z0-9]*)*$')",message="metadata.name must be lowercase segments joined by single '-', each starting with a letter, at most 63 characters (ADR 0001 decision 41)"
+// +kubebuilder:validation:XValidation:rule="!self.metadata.name.startsWith('tlm-') && !(self.metadata.name in ['default', 'otel-collector'])",message="metadata.name is reserved: names starting with tlm-, default and otel-collector are already used by TLM and every tenant namespace"
 // +kubebuilder:validation:XValidation:rule="!has(self.spec.dependsOn) || !(self.metadata.name in self.spec.dependsOn)",message="spec.dependsOn must not list the blueprint itself"
 
 // ServiceBlueprint is the Schema for the serviceblueprints API.

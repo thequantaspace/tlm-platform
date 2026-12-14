@@ -66,6 +66,7 @@ func (v *TenantValidator) ValidateUpdate(ctx context.Context, oldT, newT *tlmv1a
 		return nil, answer(ctx, kindTenant, newT.Name, admissionv1.Update, nil, err)
 	}
 	vs := tlmadmission.Ratchet(tlmadmission.ValidateTenant(newT, cat), tlmadmission.ValidateTenant(oldT, cat))
+	vs = append(vs, tlmadmission.AdminFrozen(oldT, newT)...)
 	return nil, answer(ctx, kindTenant, newT.Name, admissionv1.Update, vs, nil)
 }
 

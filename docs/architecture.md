@@ -67,7 +67,7 @@ Every tenant runs in its own namespace, `tenant-<name>`. Kubernetes already has 
 | Namespace | `tenant-<name>`, labelled `tlm.quantaspace.com/tenant: <name>` and `tlm.quantaspace.com/plan: <plan>`. Pod Security Admission is set to `restricted`. The shared Gateway accepts HTTPRoutes only from namespaces that carry the tenant label. |
 | ServiceAccounts | One per service, so each service runs with its own identity. |
 | RBAC | A minimal Role and RoleBinding for each service account. |
-| NetworkPolicies | Deny all by default. Then allow traffic within the namespace, from the Envoy Gateway proxy pods in `envoy-gateway-system` and from Prometheus, and egress to the OpenTelemetry Collector and cluster DNS. Services request certificates through the Kubernetes API, so no rule opens a path to `platform-pki`. |
+| NetworkPolicies | Deny all by default. Then allow traffic within the namespace, from the Envoy Gateway proxy pods in `envoy-gateway-system` and from Prometheus, and egress to the OpenTelemetry Collector and cluster DNS. The pods that send mail may also reach the SMTP port of the shared Mailpit in `platform-mail`, and nothing else in that namespace (ADR 0001 decision 44). When a blueprint declares onboarding hooks, `allow-from-tenant-operator` admits the tenant operator's pods from `tlm-system`, only to those blueprints' pods and only on the hook ports (ADR 0001 decision 45). Services request certificates through the Kubernetes API, so no rule opens a path to `platform-pki`. |
 | Certificates | One cert-manager Certificate per service from `platform-ca`. Its Secret holds the service's certificate, key and `ca.crt`, the root CA certificate the service uses to verify peers. |
 | Service connections | An `ExternalName` Service that points to the Collector. |
 | ResourceQuota and LimitRange | Sized by plan, so a free tenant can't exhaust cluster capacity. |
@@ -100,6 +100,11 @@ A blueprint declares:
 - **valueMapping**: how Tenant fields map to the child CR's Helm values, such as the plan to replicas and autoscaling, or a feature parameter to a chart value.
 - **ingress**: optional HTTP paths the service serves, each with `path`, `pathType` (`Exact`, `PathPrefix` or `RegularExpression`) and `servicePort`. The tenant operator builds one HTTPRoute per blueprint from them, all on the tenant's host (ADR 0001 decision 39).
 - **readiness**: the status condition on the child CR that means Ready, used for the Tenant status roll-up.
+- **onboarding**: optional hooks on the blueprint's own Service that TLM calls to bootstrap the tenant's first admin: `provisionAdmin`, `inviteAdmin` and `adminStatus`. At most one applicable blueprint may declare each hook. See Onboarding below.
+- **generatedSecrets**: optional `{name, key}` pairs. The tenant operator creates each Secret in the tenant namespace with a random value before it creates the blueprint's child CR, and never overwrites it.
+- **platformEgress**: optional platform endpoints the blueprint's pods may reach. Today the only value is `mail`.
+
+A blueprint that uses `onboarding` or `platformEgress` puts the label `tlm.quantaspace.com/service: <blueprint>` on its pods, so the NetworkPolicies can select them. TLM reserves some names: a blueprint can't be named `default` or `otel-collector` or start with `tlm-`, and a generated Secret can't start with `tlm-` or end in `-tls` (ADR 0001 decision 50). `docs/bring-your-own-app.md` walks an app team through all of this.
 
 ```yaml
 apiVersion: tlm.quantaspace.com/v1alpha1
@@ -147,6 +152,43 @@ Each key in `valueMapping` is a dotted path into the child CR's spec. A value th
 
 The field is a `map[string]string`, so the syntax needs no change to the API.
 
+## Onboarding: the admin bootstrap
+
+Once a Tenant is Ready, we create its first admin in the app and send them a single-use setup link. TLM names no app service, endpoint or Secret for this. The app declares hooks in its blueprints, and TLM calls them through one generic HTTP contract, version 1, which `docs/bring-your-own-app.md` specifies (ADR 0001 decisions 45 to 50).
+
+A separate controller in the tenant operator, `tenant-onboarding`, runs the bootstrap. It writes only the onboarding status fields, the AdminProvisioned condition and one Secret, always as field owner `tlm-tenant-onboarding`. It never writes `phase`, TenantReady or any other condition, so a failing bootstrap leaves the Tenant Ready. It acts one step at a time from persisted state: the Tenant status, the Secret `tlm-admin-invite` and the admin record in the app.
+
+### Order of steps
+
+1. **Wait** for TenantReady=True in the stored status.
+2. **smoke_check**: `GET https://<subdomain>.<rootDomain><setupPath>` through the shared Gateway, with no client certificate. Only a 200 passes. We repeat it on every pass until `adminProvisioned` is true, and never after.
+3. **provisionAdmin** creates the admin as a pending account and returns a setup token. We store the token and the setup link `https://<host><setupPath>?token=<token>` in the Secret `tlm-admin-invite` before we record `adminProvisioned`.
+4. **inviteAdmin** sends the link. We address it to the admin stored in the Secret, not to the live `spec.admin`. Once `invitationSent` is recorded, we delete the Secret.
+5. **adminStatus** polling: we poll until the app reports the admin `active`, then set `adminActivated`, which never goes back to false. The interval is the time since the last invitation divided by 10, clamped between 30 seconds and 10 minutes.
+
+If no applicable blueprint declares `provisionAdmin`, we make no call at all. Without `inviteAdmin`, the setup link stays in the Secret for an operator to deliver by hand, and an event on the Tenant names the Secret, never the link. Without `adminStatus`, we don't poll, and the condition message says activation isn't observable. A failed call is retried with a per-Tenant backoff from 2 seconds up to 5 minutes. `inviteAdmin` is delivered at least once: a crash or timeout after the app accepted the invite sends it again with the same idempotency key and the same link (decision 46).
+
+### Status and conditions
+
+- `status.adminProvisioned`, `status.invitationSent` and `status.adminActivated`, booleans.
+- `status.inviteResendHandled`, the last resend annotation value we acted on.
+- The `AdminProvisioned` condition. It is False with reason `WaitingForTenantReady`, `NoProvisionHook`, `OnboardingHookConflict`, `SmokeCheckFailed`, `ProvisionFailed` (5xx or transport failure) or `ProvisionRejected` (4xx, with the app's error code). It is True with reason `InvitationPending`, `InvitationFailed`, `InvitationSent`, `InvitationNotSent` (no `inviteAdmin` hook) or `AdminActivated`. `SecretConflict` means a `tlm-admin-invite` Secret exists that this Tenant doesn't control.
+- Events `InvitationNotSent` and `ResendIgnored`. Messages and events name Secrets and blueprints, never the admin's email, names or token.
+
+`spec.admin` is frozen once `status.adminProvisioned` is true, by a CEL transition rule on the Tenant CRD and by the validating webhook (decisions 48 and 50).
+
+### Resend
+
+Setting the annotation `tlm.quantaspace.com/resend-invite` to any value that differs from `status.inviteResendHandled` asks for one new invitation. We call `provisionAdmin` with `reissueSetupToken: true`, which invalidates the old token, store the new token in the Secret, and record `invitationSent: false` and the handled value in one status write. The invitation then goes out with a new idempotency key. If the admin is already active, or isn't provisioned yet, we record the value and emit `ResendIgnored`. Re-applying the same value does nothing, and TLM never edits the Tenant's spec or metadata.
+
+### The `tlm-admin-invite` Secret
+
+It lives in `tenant-<name>`, is controlled by the Tenant, and holds `token`, `setupURL`, `expiresAt` and the provisioned admin's `email`, `firstName` and `lastName`. It exists only while something needs the token: until the invitation is recorded, or, without `inviteAdmin`, until the admin is active. If someone deletes it before the invitation is sent, we reissue the token and write it again. The tenant operator has no cluster-wide Secret access: a ClusterRole, `tlm-tenant-operator-tenant-secrets`, with `get`, `create`, `patch` and `delete` and no `list` or `watch`, is bound only inside tenant namespaces (decision 45).
+
+### Identity and timeouts
+
+The tenant operator calls hooks at `https://<blueprint>.tenant-<name>.svc:<servicePort><path>` over mutual TLS 1.3. Its client certificate, `tlm-tenant-operator-client` in `tlm-system`, comes from `platform-ca` with the `client auth` usage only, and carries the DNS SAN `tlm-tenant-operator.tlm-system.svc`. A tenant service certificate can never carry that SAN, because blueprint names have no dots (decision 50). The operator verifies the hook's server certificate against the platform root and reloads its own key pair on renewal without a restart. Each call has 3 seconds to dial and 10 seconds in total, follows no redirects, and reads at most 64 KiB of response.
+
 ## Observability
 
 Metrics and traces go to one shared stack in the `platform-observability` namespace. A stack per tenant would multiply cost and operational load without a matching benefit.
@@ -166,7 +208,7 @@ The platform is installed once per cluster, in this order, before the first Tena
 
 1. **Cluster**: a kind cluster with a CNI that enforces NetworkPolicy (Calico), plus Envoy Gateway, one shared `GatewayClass` and one shared `Gateway` that every tenant's HTTPRoutes attach to. The Gateway listens on HTTP (80) and HTTPS (443), and the HTTPS listener serves a wildcard certificate from `platform-ca`, or from the optional Cloudflare DNS-01 issuer on a real domain.
 2. **Shared PKI**: cert-manager, the root CA and the `platform-ca` ClusterIssuer.
-3. **Observability**: kube-prometheus-stack, the OpenTelemetry Collector and Tempo. Mailpit, the SMTP server for invite emails in the demo, arrives with the invite emails in milestone 8, right after this step.
+3. **Observability and mail**: kube-prometheus-stack, the OpenTelemetry Collector and Tempo, then one shared Mailpit in `platform-mail`, the SMTP server that catches every tenant's email in the demo. Its web UI has no route and is reached only through `kubectl port-forward` (ADR 0001 decision 44).
 4. **CRDs**: Tenant, ExtendedNamespace, ServiceBlueprint and the service kinds.
 5. **Operators**: the CloudNativePG operator, the extended namespace operator, the Helm operators, then the tenant operator with its webhooks.
 6. **Catalog**: the default ServiceBlueprints.
@@ -276,7 +318,7 @@ Adopters add features by registering new blueprints. See Extensibility: ServiceB
 - Go, Kubebuilder (controller-runtime), API group `tlm.quantaspace.com`, version `v1alpha1`, kind `Tenant`, cluster-scoped.
 - Microservices: small HTTP services in any language (Go, Python or Rust), each with `/healthz` and `/readyz`, each built into its own container image from the nexus repo. TLM depends only on the images, never on the language.
 - Ingress: Envoy Gateway and the Gateway API locally, with one shared Gateway, an HTTPRoute per routed blueprint in each tenant, and wildcard DNS such as `*.127.0.0.1.nip.io` for the demo. A deployment on a real domain points a wildcard DNS record at the cluster and gets the Gateway's certificate from a public ACME CA through Cloudflare's DNS-01 challenge (ADR 0001 decisions 23 and 37).
-- Email: send through a local Mailpit/MailHog container for the demo.
+- Email: one shared Mailpit in `platform-mail` for the demo and tests. It delivers nothing onward, so no real mail leaves the cluster. A real deployment points the same SMTP settings at a real mail provider (ADR 0001 decision 44).
 - Tests: envtest for controller tests, plus an e2e script on kind.
 
 ## Repo layout
@@ -303,7 +345,7 @@ tlm-platform/
 │   ├── architecture.md
 │   ├── proposals/
 │   ├── adr/
-│   └── bring-your-own-app.md   # how to register services through ServiceBlueprints
+│   └── bring-your-own-app.md   # how an app plugs in: blueprints, generated Secrets, onboarding hooks
 └── hack/                       # platform-up, platform-check, demo scripts
 
 nexus/
@@ -326,6 +368,8 @@ The ServiceBlueprint CRD is defined in `tlm-platform`, and the blueprint objects
 
 ## Milestones
 
+Milestones 1 to 8 are done. `docs/progress.md` tracks the status and the verification of each one.
+
 1. Scaffold the repo, plus the Tenant, ExtendedNamespace and ServiceBlueprint APIs.
 2. Install the shared PKI: cert-manager, the root CA and the `platform-ca` ClusterIssuer.
 3. Build the extended namespace operator: the namespace, service accounts, network policies, the PKI connection and certificates.
@@ -333,6 +377,6 @@ The ServiceBlueprint CRD is defined in `tlm-platform`, and the blueprint objects
 5. Build one Helm operator per service kind, plus the default ServiceBlueprints.
 6. Build the tenant reconciler: the ExtendedNamespace, blueprint resolution, ordering by dependsOn, the child CRs, the tenant's HTTPRoute and the status roll-up.
 7. Add the validating and defaulting webhooks.
-8. Add the admin bootstrap and the welcome email.
+8. Add the admin bootstrap and the welcome email (done: onboarding through blueprint hooks; see Onboarding).
 9. Add finalizer cleanup.
 10. Write envtest tests and a kind e2e demo that registers a seventh service through a blueprint. Then the README, a demo GIF and the sandeepu.dev project write-up.

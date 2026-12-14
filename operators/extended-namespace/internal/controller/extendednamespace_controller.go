@@ -21,6 +21,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -44,6 +46,7 @@ type Reconciler struct {
 	client.Client
 	// APIReader reads the Namespace live, so the check right after an apply sees the new object.
 	APIReader client.Reader
+	Options   Options
 }
 
 // +kubebuilder:rbac:groups=tlm.quantaspace.com,resources=extendednamespaces,verbs=get;list;watch
@@ -52,7 +55,8 @@ type Reconciler struct {
 // +kubebuilder:rbac:groups="",resources=namespaces;services;resourcequotas;limitranges,verbs=get;list;watch;create;patch
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles;rolebindings,verbs=get;list;watch;create;patch;delete
-// +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;patch
+// +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;patch;delete
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,verbs=bind,resourceNames=tlm-tenant-operator-tenant-secrets
 // +kubebuilder:rbac:groups=discovery.k8s.io,resources=endpointslices,verbs=get;list;watch,namespace=default
 // +kubebuilder:rbac:groups=cert-manager.io,resources=certificates,verbs=get;list;watch;create;patch;delete
 
@@ -87,6 +91,48 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 // converge applies the desired state and returns the Ready condition it observes.
 func (r *Reconciler) converge(ctx context.Context, en *tlmv1alpha1.ExtendedNamespace) (metav1.Condition, error) {
+	en, reserved := withoutReservedServices(en)
+	cond, err := r.convergeServices(ctx, en)
+	if err != nil || len(reserved) == 0 || cond.Reason == tlmv1alpha1.ExtendedNamespaceReasonNamespaceConflict {
+		return cond, err
+	}
+	// The rest of the namespace converges, and prune removes anything issued for the names
+	// before, but Ready stays False until the spec drops them.
+	return notReady(en.Generation, tlmv1alpha1.ExtendedNamespaceReasonReservedServiceName, fmt.Sprintf(
+		"spec lists reserved service names %s; no ServiceAccount, Certificate or network access is issued for them",
+		strings.Join(reserved, ", "))), nil
+}
+
+// withoutReservedServices returns en without the reserved service names, in every list that names
+// services, and those names. A certificate for one would carry a TLM or platform identity. The
+// ServiceBlueprint CRD and webhook already deny such blueprints; this catches an ExtendedNamespace
+// written another way.
+func withoutReservedServices(en *tlmv1alpha1.ExtendedNamespace) (*tlmv1alpha1.ExtendedNamespace, []string) {
+	// Every list is checked on its own: a name only in mailEgress or operatorAccess would still
+	// open a NetworkPolicy to pods with that label.
+	names := slices.Concat(en.Spec.Services, en.Spec.MailEgress)
+	for _, a := range en.Spec.OperatorAccess {
+		names = append(names, a.Service)
+	}
+	var reserved []string
+	for _, s := range names {
+		if tlmv1alpha1.IsReservedServiceName(s) && !slices.Contains(reserved, s) {
+			reserved = append(reserved, s)
+		}
+	}
+	if len(reserved) == 0 {
+		return en, nil
+	}
+	out := en.DeepCopy()
+	out.Spec.Services = slices.DeleteFunc(out.Spec.Services, tlmv1alpha1.IsReservedServiceName)
+	out.Spec.MailEgress = slices.DeleteFunc(out.Spec.MailEgress, tlmv1alpha1.IsReservedServiceName)
+	out.Spec.OperatorAccess = slices.DeleteFunc(out.Spec.OperatorAccess, func(a tlmv1alpha1.ServicePorts) bool {
+		return tlmv1alpha1.IsReservedServiceName(a.Service)
+	})
+	return out, reserved
+}
+
+func (r *Reconciler) convergeServices(ctx context.Context, en *tlmv1alpha1.ExtendedNamespace) (metav1.Condition, error) {
 	nsName := tenantNamespace(en.Spec.TenantName)
 
 	existing := &corev1.Namespace{}
@@ -104,7 +150,7 @@ func (r *Reconciler) converge(ctx context.Context, en *tlmv1alpha1.ExtendedNames
 	if err != nil {
 		return metav1.Condition{}, err
 	}
-	desired, err := desiredState(en, api)
+	desired, err := desiredState(en, api, r.Options)
 	if err != nil {
 		return metav1.Condition{}, err
 	}

@@ -71,8 +71,7 @@ var _ = BeforeSuite(func() {
 
 	// envtest installs the raw generated configuration and points it at the local server.
 	testEnv = &envtest.Environment{
-		CRDDirectoryPaths:     []string{filepath.Join(repoRoot, "config", "crd", "bases")},
-		ErrorIfCRDPathMissing: true,
+		CRDs: crdsWithoutWebhookRules(filepath.Join(repoRoot, "config", "crd", "bases")),
 		WebhookInstallOptions: envtest.WebhookInstallOptions{
 			Paths: []string{filepath.Join(repoRoot, "config", "tenant", "webhook")},
 		},

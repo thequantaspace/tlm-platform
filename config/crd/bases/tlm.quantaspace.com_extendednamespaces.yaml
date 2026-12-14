@@ -52,6 +52,49 @@ spec:
           spec:
             description: spec defines the desired state of ExtendedNamespace.
             properties:
+              mailEgress:
+                description: MailEgress lists services, a subset of services, whose
+                  pods may reach the platform SMTP server.
+                items:
+                  maxLength: 63
+                  minLength: 1
+                  pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                  type: string
+                maxItems: 64
+                type: array
+                x-kubernetes-list-type: set
+              operatorAccess:
+                description: OperatorAccess lists, per service, the ports the tenant
+                  operator may reach for onboarding hooks.
+                items:
+                  description: ServicePorts is a set of ports on one service's pods.
+                  properties:
+                    ports:
+                      description: Ports are TCP ports.
+                      items:
+                        format: int32
+                        maximum: 65535
+                        minimum: 1
+                        type: integer
+                      maxItems: 8
+                      minItems: 1
+                      type: array
+                      x-kubernetes-list-type: set
+                    service:
+                      description: Service is one of spec.services.
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                  required:
+                  - ports
+                  - service
+                  type: object
+                maxItems: 64
+                type: array
+                x-kubernetes-list-map-keys:
+                - service
+                x-kubernetes-list-type: map
               plan:
                 description: Plan is the plan of the owning tenant.
                 enum:
@@ -67,6 +110,7 @@ spec:
                   minLength: 1
                   pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                   type: string
+                maxItems: 64
                 type: array
                 x-kubernetes-list-type: set
               tenantName:
@@ -85,6 +129,13 @@ spec:
             - plan
             - tenantName
             type: object
+            x-kubernetes-validations:
+            - message: every mailEgress item must be one of spec.services
+              rule: '!has(self.mailEgress) || self.mailEgress.all(s, has(self.services)
+                && s in self.services)'
+            - message: every operatorAccess service must be one of spec.services
+              rule: '!has(self.operatorAccess) || self.operatorAccess.all(a, has(self.services)
+                && a.service in self.services)'
           status:
             description: status defines the observed state of ExtendedNamespace.
             properties:

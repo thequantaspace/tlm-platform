@@ -52,6 +52,9 @@ const (
 	// ReasonParameterInvalid means a Tenant parameter breaks the blueprint's parameter schema, which
 	// happens only when the blueprint changed after the Tenant was admitted.
 	ReasonParameterInvalid = "ParameterInvalid"
+	// ReasonSecretConflict means a generated Secret is held by another owner, or is declared by an
+	// earlier blueprint too, so the child that would read it is held back.
+	ReasonSecretConflict = "SecretConflict"
 )
 
 // Reasons of TenantReady.
@@ -74,6 +77,7 @@ var failureReasons = map[string]bool{
 	ReasonTargetKindNotServed:                 true,
 	ReasonChildConflict:                       true,
 	ReasonParameterInvalid:                    true,
+	ReasonSecretConflict:                      true,
 	readiness.ReasonIrreconcilable:            true,
 	readiness.ReasonManifestUnreadable:        true,
 	ingress.ReasonPathConflict:                true,

@@ -212,8 +212,10 @@ func CacheOptions() cache.Options {
 }
 
 // ClientOptions makes the client read unstructured objects (child CRs, routes, policies) from the cache.
+// Secrets are never cached: the operator may not list or watch them, and a cluster-wide informer of
+// tenant credentials must not exist.
 func ClientOptions() client.Options {
-	return client.Options{Cache: &client.CacheOptions{Unstructured: true}}
+	return client.Options{Cache: &client.CacheOptions{Unstructured: true, DisableFor: []client.Object{&corev1.Secret{}}}}
 }
 
 var _ toolscache.TransformFunc = stripWorkload

@@ -17,8 +17,8 @@
 # Each step is one function; later milestones add a function and one line in main().
 #
 # Usage: hack/platform-up.sh [--render-only]
-#   --render-only   print the Gateway TLS manifests this environment would apply, then exit.
-#                   It needs no cluster, so we can diff the default against an opt-in setup.
+#   --render-only   print the Gateway TLS manifests and the Mailpit manifests this environment would
+#                   apply, then exit. It needs no cluster, so we can diff the default against an opt-in setup.
 #
 # Root domain and public certificate (ADR 0001 decisions 23 and 37). All unset by default:
 #   TLM_ROOT_DOMAIN               tenant hosts are <subdomain>.<root>; default 127.0.0.1.nip.io.
@@ -47,6 +47,7 @@ TEMPO_CHART="oci://ghcr.io/grafana-community/helm-charts/tempo"
 OTEL_COLLECTOR_VERSION="0.184.3"
 OTEL_COLLECTOR_CHART="oci://ghcr.io/open-telemetry/opentelemetry-helm-charts/opentelemetry-collector"
 OBSERVABILITY_NAMESPACE="platform-observability"
+MAIL_NAMESPACE="platform-mail"
 CNPG_VERSION="1.31.0"
 CNPG_URL="https://github.com/cloudnative-pg/cloudnative-pg/releases/download/v${CNPG_VERSION}/cnpg-${CNPG_VERSION}.yaml"
 CNPG_NAMESPACE="cnpg-system"
@@ -63,6 +64,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONTEXT="kind-${CLUSTER_NAME}"
 CALICO_URL="https://raw.githubusercontent.com/projectcalico/calico/${CALICO_VERSION}/manifests/calico.yaml"
 GATEWAY_DIR="${ROOT}/deploy/platform/gateway"
+MAIL_DIR="${ROOT}/deploy/platform/mail"
+DASHBOARDS_DIR="${ROOT}/deploy/platform/observability/dashboards"
 ACME_TEMPLATE="${ROOT}/deploy/platform/pki/acme/cloudflare-clusterissuer.yaml"
 CRD_NAMES=(
   tenants.tlm.quantaspace.com
@@ -190,7 +193,11 @@ render_only() {
     printf -- '---\n'
   fi
   render_gateway_manifests
+  printf -- '---\n'
+  render_mail_manifests
 }
+
+render_mail_manifests() { kubectl kustomize "${MAIL_DIR}"; }
 
 # Applies the Cloudflare issuer when enabled. The token Secret is checked by name only; we
 # never read its data.
@@ -287,7 +294,17 @@ install_observability() {
     --timeout="${WAIT_TIMEOUT}"
   # The shared Envoy proxy's stats, with a tenant label taken from the route's cluster name (brief B7).
   k apply --server-side --force-conflicts -f "${ROOT}/deploy/platform/observability/envoy-proxy-podmonitor.yaml"
+  # The TLM dashboards, as ConfigMaps the Grafana sidecar loads.
+  k apply --server-side --force-conflicts -k "${DASHBOARDS_DIR}"
   wait_for_collector_target
+}
+
+# One shared Mailpit catches every tenant's mail (decision 44). Server-side apply changes nothing on a rerun,
+# so the pod keeps running and the stored messages stay.
+install_mail() {
+  log "installing Mailpit in ${MAIL_NAMESPACE}"
+  render_mail_manifests | k apply --server-side --force-conflicts -f -
+  k -n "${MAIL_NAMESPACE}" rollout status deploy/mailpit --timeout="${WAIT_TIMEOUT}"
 }
 
 install_crds() {
@@ -337,6 +354,7 @@ main() {
   # Observability before the gateway: the EnvoyProxy's tracing backendRef needs the Collector Service
   # with ready endpoints, or Envoy Gateway leaves the Gateway Accepted=False (InvalidParameters).
   install_observability
+  install_mail
   install_gateway
   install_crds
   install_operators

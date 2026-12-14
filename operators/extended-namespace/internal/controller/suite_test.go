@@ -79,7 +79,7 @@ var _ = BeforeSuite(func() {
 	})
 	Expect(err).NotTo(HaveOccurred())
 
-	reconciler = &Reconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader()}
+	reconciler = &Reconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Options: DefaultOptions()}
 	Expect(reconciler.SetupWithManager(mgr)).To(Succeed())
 
 	go func() {
