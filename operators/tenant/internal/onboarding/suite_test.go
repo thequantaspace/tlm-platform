@@ -95,7 +95,9 @@ var _ = AfterSuite(func() {
 type operator struct {
 	hooks  *fakeHooks
 	client *faultClient
-	stop   func()
+	// pollMin and pollMax, when set, replace the suite's short poll bounds.
+	pollMin, pollMax time.Duration
+	stop             func()
 }
 
 // startOperator starts a fresh manager against app. Everything it knows comes from the API server
@@ -119,6 +121,9 @@ func startOperator(app *fakeApp, setup ...func(*operator)) *operator {
 		Client: op.client, APIReader: mgr.GetAPIReader(), Hooks: op.hooks,
 		Recorder: mgr.GetEventRecorder(managedBy), RootDomain: testRootDomain,
 		PollMin: 200 * time.Millisecond, PollMax: time.Second,
+	}
+	if op.pollMin > 0 {
+		r.PollMin, r.PollMax = op.pollMin, op.pollMax
 	}
 	Expect(r.SetupWithManager(mgr)).To(Succeed())
 

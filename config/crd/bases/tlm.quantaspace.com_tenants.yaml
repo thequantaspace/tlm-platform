@@ -198,6 +198,12 @@ spec:
                 description: InvitationSent is true once the administrator invitation
                   has been sent.
                 type: boolean
+              invitationSentAt:
+                description: |-
+                  InvitationSentAt is when the app last accepted an invitation, the first one or a resend. It is
+                  written with invitationSent and kept afterwards, also once the admin is active.
+                format: date-time
+                type: string
               inviteResendHandled:
                 description: |-
                   InviteResendHandled is the last value of the tlm.quantaspace.com/resend-invite annotation

@@ -54,6 +54,14 @@ BLUEPRINT_WEBHOOK="vserviceblueprint.tlm.quantaspace.com"
 # The denials the probes below must get: brief section 4 T-feature-unknown and section 5.3 B-vm-ref.
 TENANT_PROBE_DENIAL='spec.features[tlm-webhook-probe-unknown]: Invalid value: "tlm-webhook-probe-unknown": no ServiceBlueprint has this name'
 BLUEPRINT_PROBE_DENIAL='spec.valueMapping[x]: Invalid value: "tenant.nope": unknown reference "tenant.nope"'
+# Milestone 8b H3: CoreDNS answers kind's host search domain (localdomain) itself. The probe pod
+# runs in default, which holds no NetworkPolicy, from the Mailpit image the node already has.
+DNS_PROBE_NAMESPACE="default"
+DNS_PROBE_POD="tlm-platform-check-dns"
+DNS_PROBE_NXDOMAIN_NAME="kubernetes.default.svc.cluster.local.localdomain."
+# Four dots, under ndots:5: the resolver walks the whole search list, localdomain last, before it
+# tries the name as given. Before the fix, the localdomain query waited out an upstream timeout.
+DNS_PROBE_RELATIVE_NAME="mailpit.${MAIL_NAMESPACE}.svc.cluster.local"
 CHECK_WAIT_SECONDS="${CHECK_WAIT_SECONDS:-120}"
 CHECK_POLL_SECONDS=5
 FAILED=0
@@ -412,6 +420,58 @@ check_mailpit_smtp_probe() (
   echo "sent, found once and deleted ${subject}"
 )
 
+# The script the DNS probe pod runs (busybox sh, nslookup, timeout, and musl's getent). Each lookup
+# gets 1 s; one that is still waiting is killed and prints no answer.
+dns_probe_script() {
+  cat <<SCRIPT
+fail=0
+out="\$(timeout 1 nslookup ${DNS_PROBE_NXDOMAIN_NAME} 2>&1)"
+case "\${out}" in
+  *NXDOMAIN*) echo "ok ${DNS_PROBE_NXDOMAIN_NAME} NXDOMAIN" ;;
+  *) echo "bad ${DNS_PROBE_NXDOMAIN_NAME} gave no NXDOMAIN within 1s: \${out}"; fail=1 ;;
+esac
+if out="\$(timeout 1 getent hosts ${DNS_PROBE_RELATIVE_NAME} 2>&1)" && [ -n "\${out}" ]; then
+  echo "ok ${DNS_PROBE_RELATIVE_NAME} resolved"
+else
+  echo "bad ${DNS_PROBE_RELATIVE_NAME} did not resolve within 1s"; fail=1
+fi
+exit "\${fail}"
+SCRIPT
+}
+
+# Runs dns_probe_script in a throwaway pod with the cluster's ClusterFirst DNS and search list.
+# The image is Mailpit's, by the digest its Deployment runs, so the node pulls nothing.
+check_coredns_localdomain() {
+  local image overrides out rc
+  image="$(jsonpath -n "${MAIL_NAMESPACE}" get deploy/mailpit -o 'jsonpath={.spec.template.spec.containers[0].image}')" || { echo "${image}"; return 1; }
+  # Strategic merge: the container entry merges into the one kubectl run generates, by name.
+  overrides='{"spec":{"automountServiceAccountToken":false,
+    "securityContext":{"runAsNonRoot":true,"runAsUser":65534,"runAsGroup":65534,"seccompProfile":{"type":"RuntimeDefault"}},
+    "containers":[{"name":"'"${DNS_PROBE_POD}"'","imagePullPolicy":"IfNotPresent",
+      "securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}'
+  k -n "${DNS_PROBE_NAMESPACE}" delete pod "${DNS_PROBE_POD}" --ignore-not-found --wait=true >/dev/null 2>&1
+  out="$(k -n "${DNS_PROBE_NAMESPACE}" run "${DNS_PROBE_POD}" --image="${image}" --restart=Never \
+    --override-type=strategic --overrides="${overrides}" --rm -i --quiet --pod-running-timeout=60s \
+    --command -- sh -c "$(dns_probe_script)" 2>&1)"
+  rc=$?
+  k -n "${DNS_PROBE_NAMESPACE}" delete pod "${DNS_PROBE_POD}" --ignore-not-found >/dev/null 2>&1
+  echo "${out}"
+  [[ ${rc} -eq 0 && "${out}" != *"bad "* && "${out}" == *"ok ${DNS_PROBE_RELATIVE_NAME}"* ]]
+}
+
+main() {
+  local image overrides out rc
+  image="$(jsonpath -n "${MAIL_NAMESPACE}" get deploy/mailpit -o 'jsonpath={.spec.template.spec.containers[0].image}')" || { echo "${image}"; return 1; }
+  overrides='{"apiVersion":"v1","spec":{"automountServiceAccountToken":false,"securityContext":{"runAsNonRoot":true,"runAsUser":65534,"runAsGroup":65534,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"'"${DNS_PROBE_POD}"'","image":"'"${image}"'","imagePullPolicy":"IfNotPresent","command":["sh","-c","'"$(dns_probe_script | sed 's/\\/\\\\/g; s/"/\\"/g' | awk '{printf "%s\\n", $0}')"'"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}'
+  k -n "${DNS_PROBE_NAMESPACE}" delete pod "${DNS_PROBE_POD}" --ignore-not-found --wait=true >/dev/null 2>&1
+  out="$(k -n "${DNS_PROBE_NAMESPACE}" run "${DNS_PROBE_POD}" --image="${image}" --restart=Never \
+    --overrides="${overrides}" --rm -i --quiet --pod-running-timeout=60s 2>&1)"
+  rc=$?
+  k -n "${DNS_PROBE_NAMESPACE}" delete pod "${DNS_PROBE_POD}" --ignore-not-found >/dev/null 2>&1
+  echo "${out}"
+  [[ ${rc} -eq 0 && "${out}" != *"bad "* && "${out}" == *"ok ${DNS_PROBE_RELATIVE_NAME}"* ]]
+}
+
 main() {
   [[ "${CHECK_WAIT_SECONDS}" =~ ^[0-9]+$ ]] || { echo "CHECK_WAIT_SECONDS must be a whole number of seconds"; exit 2; }
   run_ready_check "node Ready" check_nodes_ready
@@ -447,6 +507,7 @@ main() {
   run_check "NetworkPolicies default-deny and allow-smtp-from-tenants in ${MAIL_NAMESPACE}" check_mailpit_policies
   run_check "SMTP probe accepted, found once through the Mailpit API, deleted" check_mailpit_smtp_probe
   run_check "no HTTPRoute or Ingress routes to Mailpit" check_mailpit_unrouted
+  run_check "CoreDNS answers localdomain NXDOMAIN and a relative name resolves, each within 1s" check_coredns_localdomain
   local crd
   for crd in "${CRD_NAMES[@]}"; do
     run_ready_check "CRD ${crd} established" check_crd_established "${crd}"

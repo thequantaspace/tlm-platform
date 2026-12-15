@@ -164,7 +164,7 @@ A separate controller in the tenant operator, `tenant-onboarding`, runs the boot
 2. **smoke_check**: `GET https://<subdomain>.<rootDomain><setupPath>` through the shared Gateway, with no client certificate. Only a 200 passes. We repeat it on every pass until `adminProvisioned` is true, and never after.
 3. **provisionAdmin** creates the admin as a pending account and returns a setup token. We store the token and the setup link `https://<host><setupPath>?token=<token>` in the Secret `tlm-admin-invite` before we record `adminProvisioned`.
 4. **inviteAdmin** sends the link. We address it to the admin stored in the Secret, not to the live `spec.admin`. Once `invitationSent` is recorded, we delete the Secret.
-5. **adminStatus** polling: we poll until the app reports the admin `active`, then set `adminActivated`, which never goes back to false. The interval is the time since the last invitation divided by 10, clamped between 30 seconds and 10 minutes.
+5. **adminStatus** polling: we poll until the app reports the admin `active`, then set `adminActivated`, which never goes back to false. The interval is the time since the last invitation divided by 10, clamped between 30 seconds and 10 minutes. We measure that time from `status.invitationSentAt`, so a restarted operator polls a fresh resend at 30 seconds, as the operator that sent it would. For a Tenant invited before that field existed, we measure from the AdminProvisioned condition's `lastTransitionTime`; when both are set, the later one counts.
 
 If no applicable blueprint declares `provisionAdmin`, we make no call at all. Without `inviteAdmin`, the setup link stays in the Secret for an operator to deliver by hand, and an event on the Tenant names the Secret, never the link. Without `adminStatus`, we don't poll, and the condition message says activation isn't observable. A failed call is retried with a per-Tenant backoff from 2 seconds up to 5 minutes. `inviteAdmin` is delivered at least once: a crash or timeout after the app accepted the invite sends it again with the same idempotency key and the same link (decision 46).
 
@@ -172,6 +172,7 @@ If no applicable blueprint declares `provisionAdmin`, we make no call at all. Wi
 
 - `status.adminProvisioned`, `status.invitationSent` and `status.adminActivated`, booleans.
 - `status.inviteResendHandled`, the last resend annotation value we acted on.
+- `status.invitationSentAt`, when the app last accepted an invitation, the first one or a resend. We write it in the same status patch that sets `invitationSent: true`, so neither is ever recorded without the other. We keep it afterwards: a resend's `invitationSent: false` leaves the previous time in place until the new invitation overwrites it, and activation leaves it as a record of the last invitation. Nothing else writes it.
 - The `AdminProvisioned` condition. It is False with reason `WaitingForTenantReady`, `NoProvisionHook`, `OnboardingHookConflict`, `SmokeCheckFailed`, `ProvisionFailed` (5xx or transport failure) or `ProvisionRejected` (4xx, with the app's error code). It is True with reason `InvitationPending`, `InvitationFailed`, `InvitationSent`, `InvitationNotSent` (no `inviteAdmin` hook) or `AdminActivated`. `SecretConflict` means a `tlm-admin-invite` Secret exists that this Tenant doesn't control.
 - Events `InvitationNotSent` and `ResendIgnored`. Messages and events name Secrets and blueprints, never the admin's email, names or token.
 
@@ -206,7 +207,7 @@ The stack lives under `deploy/platform/observability`.
 
 The platform is installed once per cluster, in this order, before the first Tenant is created:
 
-1. **Cluster**: a kind cluster with a CNI that enforces NetworkPolicy (Calico), plus Envoy Gateway, one shared `GatewayClass` and one shared `Gateway` that every tenant's HTTPRoutes attach to. The Gateway listens on HTTP (80) and HTTPS (443), and the HTTPS listener serves a wildcard certificate from `platform-ca`, or from the optional Cloudflare DNS-01 issuer on a real domain.
+1. **Cluster**: a kind cluster with a CNI that enforces NetworkPolicy (Calico), plus Envoy Gateway, one shared `GatewayClass` and one shared `Gateway` that every tenant's HTTPRoutes attach to. The Gateway listens on HTTP (80) and HTTPS (443), and the HTTPS listener serves a wildcard certificate from `platform-ca`, or from the optional Cloudflare DNS-01 issuer on a real domain. On kind, CoreDNS answers the host's `localdomain` search domain itself with NXDOMAIN, so a relative service name never waits on an upstream lookup (ADR 0001 decision 58).
 2. **Shared PKI**: cert-manager, the root CA and the `platform-ca` ClusterIssuer.
 3. **Observability and mail**: kube-prometheus-stack, the OpenTelemetry Collector and Tempo, then one shared Mailpit in `platform-mail`, the SMTP server that catches every tenant's email in the demo. Its web UI has no route and is reached only through `kubectl port-forward` (ADR 0001 decision 44).
 4. **CRDs**: Tenant, ExtendedNamespace, ServiceBlueprint and the service kinds.
@@ -223,7 +224,7 @@ On a real domain, we create a Secret in `platform-pki` that holds a Cloudflare A
 Every tenant gets its own Postgres and Redis, running inside its own namespace from day one. Both are registered as ServiceBlueprints, so TLM provisions them like any other service, before the services that depend on them.
 
 - **Postgres**: a `postgres` blueprint creates a Postgres `Cluster` in the tenant namespace. Free tenants get one instance, and subscription tenants get three, with automatic failover. Auth, workspace and messaging each get their own database and credentials Secret.
-- **Redis**: a `redis` blueprint deploys Redis through a Helm operator in the tenant namespace. It backs realtime fan-out between gateway replicas, message pub/sub and video room state.
+- **Redis**: a `redis` blueprint deploys Redis through a Helm operator in the tenant namespace. It backs realtime fan-out between gateway replicas, message pub/sub, video room state and notification's welcome-email claims, which stop two replicas from sending the same invite (ADR 0001 decision 56).
 - **Storage interfaces**: every service talks to storage only through interfaces, such as `UserStore`, `MessageStore` and `PubSub`. Business logic never imports a concrete client.
 - **Swappable backends**: Postgres and Redis are the production implementations. An in-memory implementation of each interface exists for unit tests. The backend is chosen at startup through config, for example `STORE_BACKEND=postgres|memory`, so a swap needs no change to business logic.
 - **Contract tests**: one shared test suite runs against every implementation of an interface, so every backend behaves the same way.
@@ -293,7 +294,7 @@ The CloudNativePG operator is installed once per cluster as part of platform rea
 | Workspace service | Nexus: workspace service | Python | optOut, depends on auth and postgres |
 | Messaging service | Nexus: messaging service | Go | optOut, depends on auth, workspace, postgres and redis |
 | Realtime gateway | Nexus: realtime gateway | Rust | optOut, depends on auth, messaging and redis |
-| Notification service | Nexus: notification service | Python | optOut, depends on auth |
+| Notification service | Nexus: notification service | Python | optOut, depends on auth and redis |
 | Video service | Nexus: video service | Rust | optIn as video-calls, depends on auth and redis |
 
 The six services make up Nexus, the reference chat app that TLM deploys. Adopters can replace Nexus with their own services.

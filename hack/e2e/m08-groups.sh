@@ -78,12 +78,13 @@ ENS_RESERVED="" ENS_RESERVED_CREATED=0
 m_setup_path() { printf "spec.onboarding.provisionAdmin.setupPath: Invalid value: \"%s\": must be one of this blueprint's Exact ingress paths, because the setup link goes through the tenant route" "$1"; }
 
 # The Tenants of this group. delta (free) and kilo (subscription) are full Tenants; the case Tenants provision only
-# auth, postgres and notification (golf not even notification), to stay inside a small kind node.
+# auth, postgres, notification and redis, which notification depends on (golf only auth and postgres), to stay inside a
+# small kind node.
 B_FREE=delta B_SUB=kilo B_SMOKE=foxtrot B_NOINV=golf B_OUT=hotel
 M8_TENANTS=("${B_FREE}" "${B_SUB}" "${B_SMOKE}" "${B_NOINV}" "${B_OUT}")
 declare -A M8_FIRST=([delta]=Odessa [kilo]=Bertram [foxtrot]=Imelda [golf]=Lucan [hotel]=Philippa)
 declare -A M8_LAST=([delta]=Thornquist [kilo]=Vexley [foxtrot]=Crayshaw [golf]=Wexmoor [hotel]=Quenby)
-M8_MIN_FEATURES='{"messaging":{"enabled":false},"realtime-gateway":{"enabled":false},"workspace":{"enabled":false},"redis":{"enabled":false}}'
+M8_MIN_FEATURES='{"messaging":{"enabled":false},"realtime-gateway":{"enabled":false},"workspace":{"enabled":false}}'
 PII_NAMES="${PII_NAMES}|Odessa|Thornquist|Bertram|Vexley|Imelda|Crayshaw|Lucan|Wexmoor|Philippa|Quenby"
 
 # What bs_setup reads from the blueprints. The defaults are the brief's values (section 6.1), for --self-test.
@@ -896,8 +897,11 @@ m8_save_tenant_logs() { # <tenant>
   m8_save_logs "tenant-$1" "app.kubernetes.io/name=${HOOK_INVITE_BP}" "svc-$1-${HOOK_INVITE_BP}"
 }
 
-tenant_events() { # <tenant>: its events as compact JSON {reason, type, count, message}
-  k get events -A -o json 2>/dev/null | jq -c --arg t "$1" '[.items[]|select(.involvedObject.kind=="Tenant" and .involvedObject.name==$t)|{reason, type, count, message}]'
+tenant_events() { # <tenant>: this Tenant object's events as compact JSON {reason, type, count, message}
+  # Matched by UID too: events outlive a deleted Tenant for an hour, so a same-named Tenant from an earlier run would add its own.
+  local uid
+  uid="$(k get tenant "$1" -o jsonpath='{.metadata.uid}' 2>/dev/null)"
+  k get events -A -o json 2>/dev/null | jq -c --arg t "$1" --arg u "${uid}" '[.items[]|select(.involvedObject.kind=="Tenant" and .involvedObject.name==$t and ($u=="" or .involvedObject.uid==$u))|{reason, type, count, message}]'
 }
 
 m8_password() { # <file>: a run-generated test password (20 characters) in a private file, registered
@@ -1067,7 +1071,7 @@ bs_order() {
   ev_open 72-bootstrap-order.txt "Bootstrap after TenantReady, one admin per Tenant, status per step, two Tenants independent (AC 12, 14, 15, 19, 20, 22)"
   m8_create "AC 14" "${B_FREE}" free '{}'
   m8_create "AC 20" "${B_SUB}" subscription '{}'
-  m8_create "AC 33" "${B_NOINV}" free "$(jq -c '. + {notification:{enabled:false}}' <<<"${M8_MIN_FEATURES}")"
+  m8_create "AC 33" "${B_NOINV}" free "$(jq -c '. + {notification:{enabled:false},redis:{enabled:false}}' <<<"${M8_MIN_FEATURES}")"
   local t line
   for t in "${B_FREE}" "${B_SUB}"; do
     wait_until "${READY_TIMEOUT}" "Tenant ${t} Ready with invitationSent" tenant_is "${t}" '.status.invitationSent==true'
@@ -2158,7 +2162,7 @@ bootstrap_log_report() {
 
 # Run by summary: every evidence file, for every registered value.
 m08_summary_checks() {
-  [[ "${BOOTSTRAP_RAN}" -eq 1 ]] || return 0
+  [[ "${BOOTSTRAP_RAN}" -eq 1 || "${HARDENING_RAN:-0}" -eq 1 ]] || return 0
   local hits rc
   printf '$ %s\n' "leak_scan \$(evidence_files)   # run tokens, passwords, JWT values, M8 admin emails and names; file:line kind only" >>"${EV}"
   hits="$(cd "${EVIDENCE_DIR}" && leak_scan $(evidence_files))"

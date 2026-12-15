@@ -258,6 +258,32 @@ func (c *tc) onboardingOwner() []string {
 	return owners
 }
 
+// statusOwners returns the field managers that own status.<field>.
+func (c *tc) statusOwners(field string) []string {
+	var owners []string
+	for _, mf := range c.tenant().ManagedFields {
+		if mf.Subresource == opStatus && mf.FieldsV1 != nil && strings.Contains(mf.FieldsV1.GetRawString(), `"f:`+field+`"`) {
+			owners = append(owners, mf.Manager)
+		}
+	}
+	return owners
+}
+
+// pollLogs returns the pollAfter values the operator logged for this Tenant.
+func (c *tc) pollLogs() []string {
+	var out []string
+	for line := range strings.SplitSeq(logs.String(), "\n") {
+		if !strings.Contains(line, "the admin hasn't completed setup yet") || !strings.Contains(line, `"tenant": "`+c.name+`"`) {
+			continue
+		}
+		if _, v, ok := strings.Cut(line, `"pollAfter": "`); ok {
+			v, _, _ = strings.Cut(v, `"`)
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
 // isStatus reports whether a status write records field set to true.
 func setsFlag(obj client.Object, flag string) bool {
 	t, ok := obj.(*tlmv1alpha1.Tenant)

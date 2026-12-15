@@ -97,8 +97,12 @@ var _ = Describe("Tenant onboarding", func() {
 			To(Equal(meta.FindStatusCondition(before.Status.Conditions, tlmv1alpha1.TenantConditionTenantReady)))
 		Expect(c.cond().ObservedGeneration).To(Equal(after.Generation))
 
-		By("owning the AdminProvisioned condition under its own field manager")
+		By("owning the AdminProvisioned condition and invitationSentAt under its own field manager")
 		Expect(c.onboardingOwner()).To(ConsistOf(FieldOwner))
+		Expect(after.Status.InvitationSentAt).NotTo(BeNil())
+		Expect(after.Status.InvitationSentAt.Time).To(BeTemporally("~", time.Now(), timeout))
+		Expect(c.statusOwners("invitationSentAt")).To(ConsistOf(FieldOwner))
+		Expect(c.statusOwners("invitationSent")).To(ConsistOf(FieldOwner))
 
 		By("polling until the admin completes setup, then never going back")
 		c.app.activate(c.key())
@@ -287,6 +291,45 @@ var _ = Describe("Tenant onboarding", func() {
 			Expect(inv[0].duplicate).To(BeFalse())
 			Expect(inv[1].duplicate).To(BeTrue())
 			Expect(c.app.sent()).To(Equal(1))
+			Expect(c.tenant().Status.InvitationSentAt).NotTo(BeNil(), "written by the same patch as invitationSent")
+		})
+
+		It("after a resend: the fresh operator polls at the 30s minimum, timed from invitationSentAt", func() {
+			c := newCase()
+			first := startOperator(c.app)
+			c.setReady()
+			c.expectProvisioned(true, false)
+
+			By("dating the first invitation an hour back, so its age alone would poll every 6 minutes")
+			hourAgo := metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
+			Eventually(func() error {
+				t := c.tenant()
+				meta.FindStatusCondition(t.Status.Conditions, tlmv1alpha1.TenantConditionAdminProvisioned).LastTransitionTime = hourAgo
+				t.Status.InvitationSentAt = &hourAgo
+				return k8sClient.Status().Update(ctx, t)
+			}, timeout, interval).Should(Succeed())
+
+			c.annotate(tlmv1alpha1.AnnotationResendInvite, "r1")
+			Eventually(func() string { return c.tenant().Status.InviteResendHandled }, timeout, interval).Should(Equal("r1"))
+			c.expectProvisioned(true, false)
+			Eventually(c.app.sent, timeout, interval).Should(Equal(2))
+			first.stop()
+			rv := c.settled()
+			resent := c.tenant().Status
+			Expect(resent.InvitationSentAt.Time).To(BeTemporally("~", time.Now(), timeout))
+			Expect(meta.FindStatusCondition(resent.Conditions, tlmv1alpha1.TenantConditionAdminProvisioned).LastTransitionTime).
+				To(Equal(hourAgo), "a resend keeps the condition True, so its lastTransitionTime stays an hour old")
+			polls, logged := c.app.count(stepAdminStatus), len(c.pollLogs())
+
+			By("starting a fresh operator with the production poll bounds")
+			startOperator(c.app, func(op *operator) { op.pollMin, op.pollMax = DefaultPollMin, DefaultPollMax })
+			Eventually(c.pollLogs, timeout, interval).Should(HaveLen(logged + 1))
+			Expect(c.pollLogs()[logged:]).To(Equal([]string{DefaultPollMin.String()}))
+			Consistently(func() int { return c.app.count(stepAdminStatus) }, 3*time.Second, interval).Should(Equal(polls + 1))
+
+			By("writing nothing on the fresh operator's pass")
+			Expect(c.tenant().ResourceVersion).To(Equal(rv))
+			Expect(c.tenant().Status).To(Equal(resent))
 		})
 	})
 

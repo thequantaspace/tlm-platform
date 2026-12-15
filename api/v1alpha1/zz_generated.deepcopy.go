@@ -602,6 +602,10 @@ func (in *TenantStatus) DeepCopyInto(out *TenantStatus) {
 		*out = make([]ServiceStatus, len(*in))
 		copy(*out, *in)
 	}
+	if in.InvitationSentAt != nil {
+		in, out := &in.InvitationSentAt, &out.InvitationSentAt
+		*out = (*in).DeepCopy()
+	}
 	if in.Conditions != nil {
 		in, out := &in.Conditions, &out.Conditions
 		*out = make([]v1.Condition, len(*in))

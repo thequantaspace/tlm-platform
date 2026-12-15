@@ -481,6 +481,8 @@ delete_e2e_tenants() {
 
 webhook_answers() { # a raw dry-run of a Tenant whose only fault is an unknown key gets the webhook's Status
   local st
+  # The probe document is written by the webhooks group's setup; a bootstrap-only run (AC 56) comes here without it.
+  [[ -s "${M}/probe-unknown.json" ]] || doc probe-unknown.json "$(tenant_new e2e-webhook-probe e2e-webhook-probe '.spec.features={"e2e-webhook-probe-unknown":{"enabled":true}}')"
   kubectl --context "${CONTEXT}" --request-timeout=30s create --raw '/apis/tlm.quantaspace.com/v1alpha1/tenants?dryRun=All' \
     -f "${M}/probe-unknown.json" -v=9 >"${TMP}/wa.out" 2>"${TMP}/wa.err"
   st="$(status_json "${TMP}/wa.out" "${TMP}/wa.err")"
@@ -858,10 +860,10 @@ wh_tenants() {
   denied_create "AC 18" T-dependency "postgres disabled" '{"spec":{"features":{"postgres":{"enabled":false}}}}' \
     "$(m_dep_disabled postgres 'auth, messaging, workspace')"
   denied_create "AC 18" T-dependency "redis disabled alone" '{"spec":{"features":{"redis":{"enabled":false}}}}' \
-    "$(m_dep_disabled redis 'messaging, realtime-gateway')"
+    "$(m_dep_disabled redis 'messaging, notification, realtime-gateway')"
   allowed_create "AC 18" "notification disabled (nothing depends on it)" '{"spec":{"features":{"notification":{"enabled":false}}}}'
-  allowed_create "AC 18" "redis, messaging and realtime-gateway disabled together, video-calls off" \
-    '{"spec":{"features":{"redis":{"enabled":false},"messaging":{"enabled":false},"realtime-gateway":{"enabled":false}}}}'
+  allowed_create "AC 18" "redis, messaging, notification and realtime-gateway disabled together, video-calls off" \
+    '{"spec":{"features":{"redis":{"enabled":false},"messaging":{"enabled":false},"notification":{"enabled":false},"realtime-gateway":{"enabled":false}}}}'
 
   note "## AC 19, D43: applicability changes, and dependencies that would not apply (hack/e2e/blueprint-dependency-rules.yaml)"
   cmd "k apply --server-side --field-manager=tlm-e2e -f hack/e2e/blueprint-dependency-rules.yaml"
@@ -936,7 +938,7 @@ wh_tenants() {
   denied_create "AC 6" "T-feature-unknown T-param-min T-dependency" "unknown key, a bad parameter and a disabled dependency at once" \
     '{"spec":{"features":{"chat-bots":{"enabled":true},"video-calls":{"enabled":true,"parameters":{"maxParticipants":1}},"redis":{"enabled":false}}}}' \
     "$(m_unknown chat-bots)" "$(m_param video-calls maxParticipants 'Invalid value: 1: must be greater than or equal to 2')" \
-    "$(m_dep_disabled redis 'messaging, realtime-gateway, video-calls')"
+    "$(m_dep_disabled redis 'messaging, notification, realtime-gateway, video-calls')"
 
   note "## AC 22: the subdomain is immutable (schema rule T-subdomain-immutable), stored Tenant ${H}"
   g="$(tenant_gen "${H}")"
@@ -1690,7 +1692,7 @@ m07_self_test() {
   one="The ServiceBlueprint \"video.calls\" is invalid: <nil>: Invalid value: \"object\": ${M_D41}"
   down_wh="Error from server (InternalError): Internal error occurred: $(jq -r '.details.causes[0].message' <<<"${so}")"
   local c1 c2
-  c1="$(m_unknown chat-bots)"; c2="$(m_dep_disabled redis 'messaging, realtime-gateway')"
+  c1="$(m_unknown chat-bots)"; c2="$(m_dep_disabled redis 'messaging, notification, realtime-gateway')"
 
   # Who denied, from the Status message.
   t "status_by_webhook on the webhook's Status" pass status_by_webhook "${sw}" "${WH_TENANT}"

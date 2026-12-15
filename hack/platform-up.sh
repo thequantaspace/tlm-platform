@@ -67,6 +67,7 @@ GATEWAY_DIR="${ROOT}/deploy/platform/gateway"
 MAIL_DIR="${ROOT}/deploy/platform/mail"
 DASHBOARDS_DIR="${ROOT}/deploy/platform/observability/dashboards"
 ACME_TEMPLATE="${ROOT}/deploy/platform/pki/acme/cloudflare-clusterissuer.yaml"
+COREDNS_BLOCK="${ROOT}/deploy/kind/coredns-localdomain.conf"
 CRD_NAMES=(
   tenants.tlm.quantaspace.com
   extendednamespaces.tlm.quantaspace.com
@@ -117,6 +118,43 @@ install_calico() {
   k -n kube-system rollout status ds/calico-node --timeout="${WAIT_TIMEOUT}"
   k -n kube-system rollout status deploy/calico-kube-controllers --timeout="${WAIT_TIMEOUT}"
   k wait --for=condition=Ready nodes --all --timeout="${WAIT_TIMEOUT}"
+}
+
+# --- CoreDNS: answer kind's host search domain locally ------------------------------------------
+
+# Prints a Corefile (read on stdin) without our block, so a rerun replaces the block, never adds a
+# second one.
+strip_coredns_block() {
+  awk '/^# BEGIN tlm localdomain$/ {skip=1} !skip {print} /^# END tlm localdomain$/ {skip=0}'
+}
+
+# Prints the Corefile we want: the current one (stdin) without our block, one blank line, then
+# the block. Command substitution drops trailing newlines, so a rerun renders the same text.
+render_corefile() {
+  local base
+  base="$(strip_coredns_block)"
+  printf '%s\n\n%s\n' "${base}" "$(cat "${COREDNS_BLOCK}")"
+}
+
+# kind's nodes copy the host's resolv.conf search domain (localdomain) into every pod's search
+# list. With ndots:5 a relative name tries it last, and CoreDNS forwarded it upstream, where it
+# could wait out a timeout. We add a server block that answers that zone with NXDOMAIN. Kind
+# only: the charts stay untouched. A rerun with the block in place changes nothing and restarts
+# nothing.
+configure_coredns() {
+  log "making CoreDNS answer localdomain locally"
+  local current desired
+  current="$(k -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}')"
+  desired="$(render_corefile <<<"${current}")"
+  if [[ "${current}" == "${desired}" ]]; then
+    log "CoreDNS already answers localdomain; unchanged"
+    return
+  fi
+  k -n kube-system create configmap coredns --from-literal=Corefile="${desired}" \
+    --dry-run=client -o yaml | k apply --server-side --force-conflicts --field-manager=tlm-platform-up -f -
+  # The reload plugin would pick it up within about a minute; a restart makes it take effect now.
+  k -n kube-system rollout restart deploy/coredns
+  k -n kube-system rollout status deploy/coredns --timeout="${WAIT_TIMEOUT}"
 }
 
 install_envoy_gateway() {
@@ -349,6 +387,7 @@ main() {
   preflight
   create_cluster
   install_calico
+  configure_coredns
   install_envoy_gateway
   install_pki
   # Observability before the gateway: the EnvoyProxy's tracing backendRef needs the Collector Service

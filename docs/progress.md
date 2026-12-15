@@ -14,6 +14,7 @@ Status legend: Not started / In progress / In review / Verified / Blocked.
 | 6 | Build the tenant reconciler: the ExtendedNamespace, blueprint resolution, ordering by dependsOn, the child CRs, the tenant's HTTPRoute and the status roll-up | Verified | Senior Software Engineer, Senior Platform Engineer, Senior DevOps Engineer | Tenant operator with blueprint resolution, dependsOn ordering, and one HTTPRoute per routed blueprint (decision 39) whose BackendTLSPolicies trust each service's own Secret; an Envoy client certificate; readiness per decision 34 and phase from workload rollout progress per decision 40; an optional Cloudflare DNS-01 issuer; the cross-tenant communication feature removed (decision 36). |
 | 7 | Add the validating and defaulting webhooks | Verified | Senior Software Engineer, Senior Platform Engineer, Senior DevOps Engineer | Validating webhooks for Tenants and ServiceBlueprints in the tenant operator, sharing the reconciler's applicability code; CRD rules that hold without the webhook, including the plan default; blueprint names whose segments start with a letter (decision 41); subdomain uniqueness with the oldest Tenant keeping the host (decision 42); the dependency rule and `ParameterInvalid` (decision 43); webhook TLS from its own CA; HTTPS metrics with denial counters. |
 | 8 | Add the admin bootstrap and the welcome email | Verified | Senior Software Engineer, Senior Platform Engineer, Senior DevOps Engineer | Admin bootstrap through blueprint onboarding hooks (decisions 45 to 50), the generated `auth-jwt` Secret, a single-use setup link in one welcome email, and one shared Mailpit in `platform-mail` with one egress NetworkPolicy per tenant (decision 44); gate fixes in decisions 51 to 55. Verified on a fresh kind cluster (see Milestone 8). |
+| 8b | Harden milestone 8: welcome dedupe across replicas, a persisted invite time, and local `localdomain` answers in CoreDNS | Verified | Senior Software Engineer, Senior Platform Engineer, Senior DevOps Engineer | Notification claims each welcome key in the tenant's Redis (decision 56), Tenant status persists `invitationSentAt` for the `adminStatus` poll (decision 57), CoreDNS answers `localdomain` with NXDOMAIN on kind (decision 58), and notification now depends on redis (decision 59). Every criterion but one is verified on the existing cluster; the contract-fixture re-sync (H1.9) waits for the nexus commit (see Milestone 8b). |
 | 9 | Add finalizer cleanup | Not started | Senior Software Engineer | Finalizer cleanup on deletion. |
 | 10 | Write envtest tests and a kind e2e demo that registers a seventh service through a blueprint; then the README, a demo GIF and the sandeepu.dev project write-up | Not started | Senior Software Engineer | envtest tests, kind e2e demo, README, demo GIF and write-up. |
 
@@ -152,17 +153,118 @@ Evidence file names are short: `71` means `71-generated-secret.txt`. "Evidence g
 
 Every criterion has saved evidence, so milestone 8 is Verified.
 
+## Milestone 8b: hardening before milestone 9
+
+Evidence lives in `.verification/m08b-hardening/`, which git ignores. The brief and its criteria are in `00-brief.md` there. The owner approved this scope, items 1 to 3 of the milestone 8 open questions, and the one download it needs, redis-py. Both repositories use the branch `milestone/08b-hardening`, stacked on `milestone/08-admin-bootstrap`.
+
+### Plan
+
+We followed the brief's three items:
+- **H1** (nexus): notification claims each welcome `Idempotency-Key` in the tenant's Redis instead of a per-replica memory. This touches `services/notification` (a new `claims.py`), the notification chart, blueprint and CRD, the contract test and `docs/notification.md`. We added unit tests for the claim store and for `POST /welcome`.
+- **H2** (tlm-platform): Tenant `status.invitationSentAt` replaces the onboarding controller's in-memory map. This touches the API type, the CRD, `onboarding/reconciler.go`, the envtest and `poll_test.go`, and the two design docs.
+- **H3** (tlm-platform): `platform-up` makes CoreDNS answer `localdomain` locally on kind, and `platform-check` checks it.
+- A new e2e group, `hardening` (`hack/e2e/m08b-groups.sh`), checks the three items on kind: evidence `89-h0` to `89-h9`.
+
+### What we did
+
+- **H1, the welcome claims (decision 56).** `POST /welcome` runs `SET notification:welcome:<key> in-flight NX EX 120` before it sends, and `SET <key> sent EX 604800` (7 days) after the mail server accepts the message. A key that holds `sent` gets `200 duplicate`. A key that holds `in-flight` is polled every 100 ms for up to 5 s, then answers `duplicate`, is claimed again if the other send released it, or answers `503 in_flight`. We chose 503 over 409, because the contract retries every 5xx and treats a 4xx as rejected. A failed send deletes the claim and answers `502`. An unreachable Redis answers `503 store_unavailable` (each call has a 1 s timeout and one retry), and we never send without a claim. Notification reaches Redis over TLS with its own `notification-tls` certificate, and the chart reads the host, port and password from the `redis-auth` Secret by `secretKeyRef`. The in-process per-key lock stays as a fast path.
+- **The redis dependency (decision 59).** The notification blueprint now has `dependsOn: [auth, redis]`. So a Tenant can't disable `redis` while notification is enabled: the webhook names notification among redis's dependents.
+- **H2, the persisted invite time (decision 57).** The onboarding controller writes `status.invitationSentAt` in the same status patch as `invitationSent: true`, on the first invite and on each resend, and never clears it. The `adminStatus` poll interval is clamp(age/10, 30 s, 10 min), where age runs from the later of `invitationSentAt` and the AdminProvisioned condition's `lastTransitionTime`. We removed the in-memory map, so the poll schedule survives an operator restart.
+- **H3, CoreDNS (decision 58).** `hack/platform-up.sh` (`configure_coredns`) adds the server block in `deploy/kind/coredns-localdomain.conf`, which answers `localdomain` with NXDOMAIN. It writes and restarts CoreDNS only when the Corefile changes. `hack/platform-check.sh` checks from a pod that a `.localdomain` name gets NXDOMAIN and a relative name resolves, each within 1 s. Notification keeps its absolute `SMTP_HOST`.
+
+We fixed these during the gate run:
+- **Nexus operator test.** `ensure_dependencies` in `tests/operators/nx.py` created only a blueprint's direct dependencies. Notification now needs redis and auth's own chain, so the test creates the whole `dependsOn` closure in order. After that fix, step 16 passed.
+- **E2e expectations for the redis dependency.** The first e2e run (`19-tenant-e2e-interrupted.txt`) failed in the state group, because its expectations predated notification's redis dependency. We stopped it and updated them:
+  - AC 18 and AC 6 now expect notification among redis's dependents, and AC 18's accepted case disables notification too.
+  - The M8 Tenants, foxtrot and hotel among them, keep redis on.
+  - The no-invite-hook Tenant, golf, turns redis off along with notification.
+- **`tenant_events` (AC 33).** It now matches a Tenant's events by UID as well as by name. Events outlive a deleted Tenant for an hour, so a same-named Tenant from an earlier run added a second `InvitationNotSent` event. This is the one failure in step 19.
+- **`webhook_answers` (AC 56).** It now creates its probe document when the webhooks group didn't run first. That's the one failure in step 19r2, a bootstrap-only rerun.
+
+### How we verified it
+
+We ran the gate once on the existing cluster, per our cadence for a hardening branch, and resumed from the failed step after each fix.
+
+| Step | What | Result | Evidence |
+|------|------|--------|----------|
+| 10 | `make test NEXUS_DIR=../nexus`, `make lint`, `make collector-redaction-test` | Every package `ok`; lint `0 issues.`; the Collector strips the query and drops `url.query`; `exit=0` | `10-tlm-test-lint.txt` |
+| 11 | Nexus static suite: test, lint, chart, generator, blueprint, CRD, RBAC and golden checks | Notification `158 passed, 5 skipped` (the real-Redis variants, which need `NOTIFICATION_TEST_REDIS_URL`); `exit=0` | `11-nexus-static.txt` |
+| 12 | Build and load the images | `exit=0` | `12-build-images.txt` |
+| 13 | `make platform-up` with the CoreDNS change | `making CoreDNS answer localdomain locally`; `platform-check: all checks passed`; `exit=0` | `13-platform-up.txt` |
+| 14 | Install the operators and blueprints | `check-operators: all 27 checks passed`; `exit=0` | `14-install.txt` |
+| 15 | Nexus contract and store contract tests | `POST /welcome with Redis down 503 store_unavailable`; `exit=0` | `15-nexus-contract.txt` |
+| 16 | Nexus operator suite, after the `ensure_dependencies` fix | `TOTAL 179 checks, 179 PASS, 0 FAIL` | `16-operator-test.txt` |
+| 17 | `hack/platform-check.sh` | `CoreDNS answers localdomain NXDOMAIN and a relative name resolves, each within 1s`; `all checks passed` | `17-platform-check.txt` |
+| 18 | e2e self-test | `489 tests, 0 failed` | `18-e2e-selftest.txt` |
+| 19i | `hack/tenant-e2e.sh state webhooks bootstrap hardening`, first try | Stopped in the state group: the expectations predated the redis dependency | `19-tenant-e2e-interrupted.txt` |
+| 19 | The same groups, with the updated expectations | `TOTAL 864 PASS, 1 FAIL`; the failure is the AC 33 event-matching test bug | `19-tenant-e2e.txt` |
+| 19r1 | `bootstrap`, after the `tenant_events` fix | `TOTAL 376 PASS, 19 FAIL`; AC 33 passes; 18 failures are timing failures from a host sleep, and one is AC 56's missing probe document | `19r1-tenant-e2e-bootstrap.txt` |
+| 19r2 | `bootstrap:74,80,81`, the steps that failed in 19r1 (the script ran 72, 73, 74, 76, 77, 80, 81 and 87) | `TOTAL 209 PASS, 1 FAIL`; the failure is AC 56's missing probe document | `19r2-tenant-e2e-bootstrap.txt` |
+| 19r3 | `bootstrap:81`, after the `webhook_answers` fix (the script ran 72, 76, 81 and 87) | `TOTAL 137 PASS, 0 FAIL` | `19r3-tenant-e2e-bootstrap.txt` |
+| 20 | `make platform-up` again | `CoreDNS already answers localdomain; unchanged`; `platform-check: all checks passed` | `20-platform-up-rerun.txt` |
+| 21 | The onboarding envtest, by spec name (no code change; run to name the specs) | `Ran 21 of 21 Specs`; `TestPollIntervalRestartsAtEachInvitation` passes; `exit=0` | `21-onboarding-envtest.txt` |
+| 22 | The notification unit tests, by name (no code change; run to name the tests) | `149 passed, 5 skipped`; `exit=0` | `22-notification-unit.txt` |
+
+About the reruns:
+- 19r1 isn't a product failure. The host slept during the run: its section timestamps jump from 01:14 to 02:06 and from 02:16 to 03:07, and it took 9235 s, against 1301 s for 19r2. The failures are waits that ran out and probe pods that died during the sleep: AC 26's 60 s activation limit, and the AC 43 to 45 probes ending with exit 137 and `container not found`. The 19th failure, AC 56, times out the same way in 19r2, a run without a sleep, which is how we found the missing probe document. As the known limitation says, a wall-clock wait in `hack/` can fail falsely on a suspended host, but never pass falsely. So we reran the steps that failed rather than trust that run.
+- We didn't rerun the hardening group after 19. It had no failure there, and none of the later fixes touched it.
+
+Each group's final result is the last run that included it:
+- state, webhooks and hardening: step 19.
+- Bootstrap steps 71, 75, 78, 79, 83 to 86 and 88: step 19r1.
+- Bootstrap steps 73, 74, 77 and 80: step 19r2.
+- Bootstrap steps 70, 72, 76, 81, 82 and 87, and the summary `69`: step 19r3.
+
+No evidence file from 40 to 89 holds a `FAIL` line.
+
+### Acceptance criteria
+
+The brief doesn't number its criteria, so we label them by item. Evidence file names are short: `89-h1` means `89-h1-notification-dedupe.txt`.
+
+| AC | Criterion | Status | Evidence |
+|----|-----------|--------|----------|
+| H1.1 | `POST /welcome` claims the key with `SET notification:welcome:<key> in-flight NX EX <ttl>`, then sets `sent` | Verified: Redis holds `notification:welcome:<key> = sent` after a send on kind; the unit test checks the key and both TTLs | 89-h1, 22 (`test_redis_keys_and_ttls[fake-redis]`, `test_first_claim_wins_and_others_see_in_flight`) |
+| H1.2 | A key already `sent` answers `200 duplicate` without sending | Verified | 89-h1 (the same key again on every pod), 22 (`test_sent_then_duplicate`, `test_a_key_another_replica_sent_is_a_duplicate`) |
+| H1.3 | A key `in-flight` waits within the 10 s budget, then answers `duplicate`, or a retryable 409 or 503 (we chose `503 in_flight`, documented in `docs/notification.md`) | Verified: on kind, the second pod answered `200 duplicate` 53 ms after the first pod's `202` | 89-h1, 22 (`test_a_key_still_in_flight_after_the_wait_is_a_retryable_503`, `test_in_flight_wait_fits_inside_the_operator_hook_budget`, `test_a_released_claim_lets_the_waiting_request_send`) |
+| H1.4 | A failed send deletes the claim and answers 502 | Verified | 22 (`test_smtp_failure_is_502_and_releases_the_claim`, `test_release_lets_the_next_claim_win`), 15 (`with no SMTP server 502`) |
+| H1.5 | The `sent` TTL is at least the 72 h link lifetime | Verified: 7 days, checked by the TTL test | 22 (`test_redis_keys_and_ttls`) |
+| H1.6 | Redis unreachable answers `503 store_unavailable`, and nothing is sent | Verified | 89-h1 (Redis scaled to 0), 15 (`with Redis down 503 store_unavailable`), 22 (`test_store_down_is_503_and_nothing_is_sent`, `test_unreachable_redis_is_a_fast_503`) |
+| H1.7 | The blueprint has `dependsOn: [auth, redis]`; the chart reads the password from `redis-auth` by `secretKeyRef`; the client uses TLS | Verified: the chart test asserts the `secretKeyRef` env; the kind run works against the TLS-only Redis; no Redis password in the log | 11 (chart test, blueprint test, golden check), 15 (`notification log holds no Redis password`), 89-h1, 19 (AC 18 denial naming notification) |
+| H1.8 | The CRD, golden, chart-test and blueprint-test outputs are regenerated | Verified | 11 (`crd-check`, `golden-check`: every file `ok`) |
+| H1.9 | The TLM contract fixtures are re-synced after the nexus commit | Verified: after the nexus commit `ef51656` we re-synced, `SOURCE` reads `nexus ef51656…` with no uncommitted changes, and `--check` exits 0 | 23 |
+| H1.10 | redis-py is in `pyproject.toml` and `uv.lock` | Verified | the nexus diff of both files; 11 (the tests import it) |
+| H1.11 | Unit tests: two instances sharing a store send once; `sent` gives duplicate; a failed send releases; Redis down gives 503 | Verified, on the in-memory and fake-Redis stores; the real-Redis variants skip without `NOTIFICATION_TEST_REDIS_URL`, and the kind run covers a real Redis | 22 (`test_two_replicas_sharing_a_store_send_once`, `test_concurrent_claims_have_one_winner`, and the tests above), 89-h1 |
+| H1.12 | The contract test and `docs/notification.md` are updated; an ADR decision supersedes decision 55 | Verified | 15, `docs/notification.md`, decision 56 |
+| H2.1 | `status.invitationSentAt` is set on every successful invite, the first one and each resend, and kept per a documented rule | Verified: set by the first invite, moved by both resends, unchanged by the restart; we keep it (decision 57) | 89-h0, 89-h1, 89-h2, 21 (the field-owner spec) |
+| H2.2 | `pollInterval` uses `invitationSentAt`, falling back to the condition's `lastTransitionTime`; the in-memory map is gone | Verified | 21 (`TestPollIntervalRestartsAtEachInvitation`), `onboarding/reconciler.go` |
+| H2.3 | The CRD is regenerated; the proposal, `architecture.md` and the ADR are updated | Verified | 89-h2 (`the Tenant CRD has status.invitationSentAt (date-time)`), 10, decision 57 |
+| H2.4 | envtest: after a resend, a fresh manager polls at the 30 s minimum; `make test` and `make lint` pass | Verified | 21 (`restarts after a resend: the fresh operator polls at the 30s minimum, timed from invitationSentAt`), 10 |
+| H3.1 | `make platform-up` makes CoreDNS answer `localdomain`, and only that, with NXDOMAIN, on kind only | Verified | 13, `deploy/kind/coredns-localdomain.conf` |
+| H3.2 | A second `platform-up` changes nothing | Verified | 20 (`CoreDNS already answers localdomain; unchanged`) |
+| H3.3 | `platform-check` asserts a `.localdomain` NXDOMAIN and a relative name, each under 1 s, from a pod | Verified | 17, 20; 89-h3 adds `postgres-db-rw.<ns>.svc.cluster.local.localdomain.` and the relative `postgres-db-rw` |
+| H3.4 | Notification keeps its absolute `SMTP_HOST` | Verified: `smtp.host` is still `mailpit.platform-mail.svc.cluster.local.`, unchanged on this branch | 11 (golden check), nexus `charts/notification/values.yaml` |
+| E2E H1 | One key sent to each notification pod directly gives one `202`, `200 duplicate` from the rest, and one email; with Redis down, 503, and TLM retries without a second email once Redis is back | Verified | 89-h1 |
+| E2E H2 | After a resend and an operator restart, `adminActivated` is seen within 60 s of activation | Verified: 21 s | 89-h2 |
+| E2E H3 | platform-check's DNS check, and every timed welcome send under 2 s | Verified: no `smtp.send` span over 2 s, and every `POST /welcome` within 1 s (6 requests) | 17, 89-h3 |
+| E2E M8 | The M8 groups still pass: bootstrap, resend, mail outage and idempotency | Verified | 19, 19r1, 19r2, 19r3; 75, 77, 78, 72 hold no `FAIL` |
+| Gate | Steps 1 to 7 of the brief | Verified | 10, 11, 16, 12, 14, 13, 17, 19 to 19r3, 20 |
+
+Every criterion has saved evidence, so milestone 8b is Verified.
+
 ## Open questions
 
-Design gaps found before milestone 1 are settled in docs/adr/0001-design-clarifications.md (decisions 1–55).
+Design gaps found before milestone 1 are settled in docs/adr/0001-design-clarifications.md (decisions 1–59).
 
 Parked: cross-tenant discoverability, which replaces cross-tenant communication (ADR 0001 decision 36) and needs its own design.
 
 From milestone 8:
-1. Should we add a durable invite timestamp to Tenant status, so the `adminStatus` poll interval survives an operator restart?
-2. Should we fix the DNS stall for the whole platform by stopping CoreDNS from forwarding `localdomain` upstream?
-3. Should we stop the cross-replica duplicate email with a shared idempotency store or a single notification replica (ADR 0001 decision 55)?
-4. The milestone 8 commits and push are waiting for the owner's approval.
+1. Settled by milestone 8b: Tenant status persists `invitationSentAt` (ADR 0001 decision 57).
+2. Settled by milestone 8b: CoreDNS answers `localdomain` locally on kind (ADR 0001 decision 58).
+3. Settled by milestone 8b: notification claims welcome keys in the tenant's Redis (ADR 0001 decision 56).
+4. Settled: the milestone 8 commits are pushed, with a pull request in each repo.
+
+From milestone 8b:
+1. The milestone 8b push waits for the owner's approval.
 
 ## Known limitations
 
@@ -206,10 +308,10 @@ The tenant operator can read any Secret in a tenant namespace by name (ADR 0001 
 
 The welcome email is at-least-once in one crash window: the invite succeeds, and the operator stops before it records `invitationSent` (ADR 0001 decision 46).
 
-A retry that reaches another notification replica can send a second email, because notification has no shared idempotency store (ADR 0001 decision 55).
+A Redis restart drops notification's welcome claims, because the tenant's Redis keeps no persistence. A replay after that sends a second email with the same link only if the operator also missed its status write between the send and recording `invitationSent` (ADR 0001 decision 56).
+
+A Tenant can't disable `redis` while `notification` is enabled, because notification keeps its welcome claims there (ADR 0001 decision 59).
 
 A deleted generated Secret comes back only at the next requeue of a settled Tenant, up to 5 minutes later (ADR 0001 decision 50).
 
-The `adminStatus` poll interval lives in the operator's memory. After an operator restart it starts from the `AdminProvisioned` condition's `lastTransitionTime`, so it polls less often than it would right after an invite.
-
-On kind, `postgres-db-rw` has the same 10-second DNS stall that `SMTP_HOST` had before we made it absolute (ADR 0001 decision 54).
+CoreDNS answers only the `localdomain` search domain locally on kind. A host with another search domain would still stall relative names on DNS (ADR 0001 decision 58).

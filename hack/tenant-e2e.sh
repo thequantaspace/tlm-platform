@@ -22,6 +22,9 @@
 #     testblueprints deletion                       (milestone 6, unchanged: evidence 40 to 54)
 #     webhooks conflict                             (milestone 7, hack/e2e/m07-groups.sh: evidence 55 to 67)
 #     bootstrap                                     (milestone 8, hack/e2e/m08-groups.sh: evidence 70 to 88)
+#     hardening                                     (milestone 8b, hack/e2e/m08b-groups.sh: evidence 89-h*)
+#   hardening:<step,...> runs only those of h1 (notification dedupe, Redis down), h2 (invitationSentAt, operator
+#   restart, activation) and h3 (localdomain DNS, welcome send latency); its setup (h0) and teardown (h9) always run.
 #   bootstrap:<step,...> runs only those bootstrap steps, named by evidence number (bootstrap:74,83), plus
 #   the steps they need: 70 and 72 always (the clean slate and the fixture Tenants), 73 for the setup links,
 #   and the steps whose Tenants or counters a later step reads (m8_select_steps). 82, 87 and the summary always run.
@@ -42,6 +45,7 @@
 #   bootstrap only: E2E_PRODUCT_NAME (Nexus), E2E_SETUP_LINK_FORM (query, or fragment after D47's switch),
 #   E2E_ACTIVATION_SECONDS (60), E2E_RECONCILE_SETTLE_SECONDS (20), E2E_POLL_FLAT_SECONDS (90),
 #   E2E_BOOTSTRAP_TIMEOUT (420)
+#   hardening only: E2E_H2_MIN_AGE_SECONDS (900) and the E2E_H_* contract names at the top of hack/e2e/m08b-groups.sh
 #
 # Hygiene: the e2e reads Secrets only for their public ca.crt key (through a pipe, into a private temp file
 # or sha256sum), the webhook serving Secret's public tls.crt (its serial), and, for AC 22, the pg-auth-app
@@ -73,7 +77,7 @@ OBS_NS=platform-observability
 T1=acme   # deploy/samples/tenant-free.yaml
 T2=bravo  # hack/e2e/tenant-bravo.yaml
 ALL_GROUPS=(contract provision state traffic mtls observability idempotency isolation plan catalog drift testblueprints deletion
-  webhooks conflict bootstrap)
+  webhooks conflict bootstrap hardening)
 
 # AC 46: "<method> <path> <service>" for every routed path, then the video-calls paths.
 # AC 40: "<service> <path type> <path> <port>" for every rule the tenant's HTTPRoutes must hold (D33).
@@ -574,6 +578,7 @@ scale_operator() {
 }
 
 cleanup() {
+  declare -F m08b_cleanup >/dev/null && m08b_cleanup
   declare -F m08_cleanup >/dev/null && m08_cleanup
   declare -F m07_cleanup >/dev/null && m07_cleanup
   if [[ -n "${PROBER_PID}" ]]; then
@@ -1643,6 +1648,7 @@ self_test() {
 
   m07_self_test
   m08_self_test
+  m08b_self_test
 
   echo "self-test: ${n} tests, ${fails} failed"
   [[ "${fails}" -eq 0 ]]
@@ -1655,8 +1661,11 @@ main() {
     if [[ "${g}" == bootstrap:* ]]; then   # bootstrap:<step,...>: only those bootstrap steps (m8_select_steps)
       m8_select_steps "${g#bootstrap:}" || exit 2
       g=bootstrap
+    elif [[ "${g}" == hardening:* ]]; then   # hardening:<step,...>: only those of h1 h2 h3 (hd_select_steps)
+      hd_select_steps "${g#hardening:}" || exit 2
+      g=hardening
     fi
-    [[ " ${ALL_GROUPS[*]} " == *" ${g} "* ]] || { echo "unknown group ${g}; groups: ${ALL_GROUPS[*]}, or bootstrap:<step,...>" >&2; exit 2; }
+    [[ " ${ALL_GROUPS[*]} " == *" ${g} "* ]] || { echo "unknown group ${g}; groups: ${ALL_GROUPS[*]}, or bootstrap:<step,...>, hardening:<step,...>" >&2; exit 2; }
     groups+=("${g}")
   done
   [[ ${#groups[@]} -gt 0 ]] || groups=("${ALL_GROUPS[@]}")
@@ -1664,8 +1673,8 @@ main() {
     command -v "${tool}" >/dev/null || { echo "missing tool: ${tool}" >&2; exit 2; }
   done
   python3 -I -c 'import yaml' 2>/dev/null || { echo "python3 needs PyYAML (for the golden comparison)" >&2; exit 2; }
-  if [[ " ${groups[*]} " == *" bootstrap "* ]]; then
-    for tool in helm od; do command -v "${tool}" >/dev/null || { echo "missing tool: ${tool} (bootstrap group)" >&2; exit 2; }; done
+  if [[ " ${groups[*]} " == *" bootstrap "* || " ${groups[*]} " == *" hardening "* ]]; then
+    for tool in helm od; do command -v "${tool}" >/dev/null || { echo "missing tool: ${tool} (bootstrap and hardening groups)" >&2; exit 2; }; done
   fi
   if [[ " ${groups[*]} " == *" webhooks "* ]]; then
     command -v openssl >/dev/null || { echo "missing tool: openssl (webhooks group, certificate serials)" >&2; exit 2; }
@@ -1695,6 +1704,9 @@ source "${E2E}/m07-groups.sh"
 # The milestone 8 group, helpers and self-tests. They use the helpers of both files above.
 # shellcheck source=hack/e2e/m08-groups.sh
 source "${E2E}/m08-groups.sh"
+# The milestone 8b group (H1 to H3) and its self-tests. It uses the helpers of the three files above.
+# shellcheck source=hack/e2e/m08b-groups.sh
+source "${E2E}/m08b-groups.sh"
 
 # Sourcing the file (for a dry run of its helpers) defines the functions without running anything.
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

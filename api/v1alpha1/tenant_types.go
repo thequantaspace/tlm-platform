@@ -157,6 +157,11 @@ type TenantStatus struct {
 	// +optional
 	InvitationSent bool `json:"invitationSent,omitempty"`
 
+	// InvitationSentAt is when the app last accepted an invitation, the first one or a resend. It is
+	// written with invitationSent and kept afterwards, also once the admin is active.
+	// +optional
+	InvitationSentAt *metav1.Time `json:"invitationSentAt,omitempty"`
+
 	// AdminActivated is true once the administrator has accepted the invitation.
 	// +optional
 	AdminActivated bool `json:"adminActivated,omitempty"`

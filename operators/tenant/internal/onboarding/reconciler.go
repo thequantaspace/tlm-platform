@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -80,10 +79,6 @@ type Reconciler struct {
 
 	PollMin, PollMax time.Duration
 	Now              func() time.Time
-
-	// invitedAt holds, per Tenant UID, when this process last sent the invitation, so a resend
-	// restarts the poll backoff. After a restart the AdminProvisioned condition's age stands in.
-	invitedAt sync.Map
 }
 
 // pass is one Reconcile's view of a Tenant.
@@ -325,9 +320,10 @@ func (p *pass) invite(ctx context.Context) error {
 	if err != nil {
 		return errors.Join(p.condition(ctx, true, ReasonInvitationFailed, p.hookFailure("inviteAdmin", err)), fmt.Errorf("inviteAdmin: %w", err))
 	}
-	p.r.invitedAt.Store(p.t.UID, p.r.now())
+	sentAt := metav1.NewTime(p.r.now())
 	return p.record(ctx, func(st *tlmv1alpha1.TenantStatus) {
 		st.InvitationSent = true
+		st.InvitationSentAt = &sentAt
 		p.setCondition(st, true, ReasonInvitationSent, fmt.Sprintf("blueprint %s accepted the invitation%s", h.Blueprint, p.activationNote()))
 	})
 }
@@ -344,7 +340,6 @@ func (p *pass) poll(ctx context.Context) (ctrl.Result, error) {
 		return ctrl.Result{}, fmt.Errorf("adminStatus: %w", err)
 	}
 	if state == StateActive {
-		p.r.invitedAt.Delete(p.t.UID)
 		if err := p.markActivated(ctx, false, ""); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -353,11 +348,14 @@ func (p *pass) poll(ctx context.Context) (ctrl.Result, error) {
 		}
 		return ctrl.Result{}, nil
 	}
-	return ctrl.Result{RequeueAfter: p.pollInterval()}, nil
+	after := p.pollInterval()
+	logf.FromContext(ctx).V(1).Info("the admin hasn't completed setup yet", "pollAfter", after.String())
+	return ctrl.Result{RequeueAfter: after}, nil
 }
 
 // pollInterval is clamp(age/10, PollMin, PollMax), age being the time since the last invitation
-// (A15): the later of the AdminProvisioned condition's last transition and this process's last send.
+// (A15): the later of status.invitationSentAt and the AdminProvisioned condition's last transition.
+// The condition stands in for Tenants invited before invitationSentAt existed.
 func (p *pass) pollInterval() time.Duration {
 	lo, hi := p.r.PollMin, p.r.PollMax
 	if lo <= 0 {
@@ -370,8 +368,8 @@ func (p *pass) pollInterval() time.Duration {
 	if c := meta.FindStatusCondition(p.t.Status.Conditions, tlmv1alpha1.TenantConditionAdminProvisioned); c != nil {
 		since = c.LastTransitionTime.Time
 	}
-	if v, ok := p.r.invitedAt.Load(p.t.UID); ok && v.(time.Time).After(since) {
-		since = v.(time.Time)
+	if at := p.t.Status.InvitationSentAt; at != nil && at.After(since) {
+		since = at.Time
 	}
 	age := time.Duration(0)
 	if !since.IsZero() {

@@ -27,7 +27,8 @@ import (
 )
 
 // A15: the poll interval is clamp(age/10, 30s, 10m), age being the time since the last invitation,
-// so a resend long after the first invite polls at the minimum again.
+// so a resend long after the first invite polls at the minimum again. The age comes from persisted
+// status only, so a fresh process computes the same interval.
 func TestPollIntervalRestartsAtEachInvitation(t *testing.T) {
 	now := time.Date(2026, 12, 14, 11, 0, 0, 0, time.UTC)
 	tenant := &tlmv1alpha1.Tenant{ObjectMeta: metav1.ObjectMeta{UID: "u1"}}
@@ -35,18 +36,29 @@ func TestPollIntervalRestartsAtEachInvitation(t *testing.T) {
 		Type: tlmv1alpha1.TenantConditionAdminProvisioned, Status: metav1.ConditionTrue, Reason: ReasonInvitationSent,
 		LastTransitionTime: metav1.NewTime(now.Add(-20 * time.Minute)),
 	})
-	r := &Reconciler{Now: func() time.Time { return now }}
-	p := &pass{r: r, t: tenant}
+	p := &pass{r: &Reconciler{Now: func() time.Time { return now }}, t: tenant}
+	sentAt := func(d time.Duration) *metav1.Time { at := metav1.NewTime(now.Add(d)); return &at }
 
-	if got, want := p.pollInterval(), 2*time.Minute; got != want {
-		t.Fatalf("20 minutes after the condition changed: interval %s, want %s", got, want)
+	for _, tc := range []struct {
+		name   string
+		sentAt *metav1.Time
+		want   time.Duration
+	}{
+		{"no invitationSentAt (a Tenant from before the field): the condition's age", nil, 2 * time.Minute},
+		{"10 seconds after a resend", sentAt(-10 * time.Second), DefaultPollMin},
+		{"5 minutes after a resend", sentAt(-5 * time.Minute), DefaultPollMin},
+		{"15 minutes after a resend", sentAt(-15 * time.Minute), 90 * time.Second},
+		{"a send older than the condition's last transition", sentAt(-time.Hour), 2 * time.Minute},
+	} {
+		tenant.Status.InvitationSentAt = tc.sentAt
+		if got := p.pollInterval(); got != tc.want {
+			t.Errorf("%s: interval %s, want %s", tc.name, got, tc.want)
+		}
 	}
-	r.invitedAt.Store(tenant.UID, now.Add(-10*time.Second))
-	if got, want := p.pollInterval(), DefaultPollMin; got != want {
-		t.Fatalf("10 seconds after a resend: interval %s, want %s", got, want)
-	}
-	r.invitedAt.Store(tenant.UID, now.Add(-time.Hour))
-	if got, want := p.pollInterval(), 2*time.Minute; got != want {
-		t.Fatalf("a send older than the condition change: interval %s, want %s", got, want)
+
+	tenant.Status.Conditions = nil
+	tenant.Status.InvitationSentAt = sentAt(-3 * time.Hour)
+	if got := p.pollInterval(); got != DefaultPollMax {
+		t.Errorf("3 hours after the last send: interval %s, want %s", got, DefaultPollMax)
 	}
 }

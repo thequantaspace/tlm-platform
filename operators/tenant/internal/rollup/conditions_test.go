@@ -197,6 +197,7 @@ func TestApply(t *testing.T) {
 			Services:            []tlmv1alpha1.ServiceStatus{{Name: "gone"}},
 			AdminProvisioned:    true,
 			InvitationSent:      true,
+			InvitationSentAt:    &old,
 			AdminActivated:      false,
 			InviteResendHandled: "r1",
 			ObservedGeneration:  1,
@@ -253,6 +254,7 @@ func TestApply(t *testing.T) {
 		g.Expect(st.Phase).To(Equal(tlmv1alpha1.TenantPhaseProvisioning))
 		g.Expect(st.AdminProvisioned).To(BeTrue())
 		g.Expect(st.InvitationSent).To(BeTrue())
+		g.Expect(st.InvitationSentAt).To(Equal(&old))
 		g.Expect(st.AdminActivated).To(BeFalse())
 		g.Expect(st.InviteResendHandled).To(Equal("r1"))
 	})
@@ -263,6 +265,7 @@ func TestApply(t *testing.T) {
 		Apply(&st, Inputs{Generation: 1, Namespace: nsCond(true), Ingress: ingCond(true)}, siteURL)
 		g.Expect(st.AdminProvisioned).To(BeFalse())
 		g.Expect(st.InvitationSent).To(BeFalse())
+		g.Expect(st.InvitationSentAt).To(BeNil())
 		g.Expect(st.AdminActivated).To(BeFalse())
 		g.Expect(st.InviteResendHandled).To(BeEmpty())
 		g.Expect(meta.FindStatusCondition(st.Conditions, tlmv1alpha1.TenantConditionAdminProvisioned)).To(BeNil())
