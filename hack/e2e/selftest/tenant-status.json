@@ -1,0 +1,5 @@
+{"metadata": {"name": "acme", "generation": 3},
+ "status": {"observedGeneration": 3, "phase": "Ready", "url": "https://acme.127.0.0.1.nip.io",
+  "conditions": [
+   {"type": "NamespaceReady", "status": "True", "reason": "NamespaceReady", "message": "namespace tenant-acme and its prerequisites are ready", "observedGeneration": 3},
+   {"type": "TenantReady", "status": "True", "reason": "TenantReady", "message": "namespace, 7 services and ingress are ready", "observedGeneration": 3}]}}

@@ -1,0 +1,4 @@
+{"level":"info","ts":"2026-12-13T10:00:00Z","logger":"admission","msg":"denied","kind":"Tenant","name":"e2e-probe","tenant":"e2e-probe","operation":"CREATE","reasons":["T-feature-unknown","T-dependency"]}
+{"level":"info","ts":"2026-12-13T10:00:01Z","logger":"admission","msg":"denied","kind":"ServiceBlueprint","name":"e2e-vm","operation":"CREATE","reasons":["B-vm-ref"]}
+{"level":"info","ts":"2026-12-13T10:00:02Z","logger":"admission","msg":"denied","kind":"Tenant","name":"e2e-probe","operation":"UPDATE","reasons":["T-email"]}
+{"level":"info","ts":"2026-12-13T10:00:03Z","logger":"admission","msg":"denied","kind":"Tenant","name":"e2e-probe","tenant":"e2e-probe","operation":"UPDATE","reasons":[]}

@@ -1,0 +1,47 @@
+# Copyright 2026 The TLM Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# We scrape the shared Envoy proxy pods that Envoy Gateway runs for tlm-gateway. Each proxy serves its
+# stats on the "metrics" container port (19001) at /stats/prometheus, through a static listener in its
+# bootstrap that forwards to the admin interface, so we scrape it the same way Envoy Gateway's own
+# prometheus.io annotations describe.
+#
+# Envoy's metrics carry no tenant. Envoy Gateway names the cluster of every HTTPRoute rule after the
+# route, as httproute/<route namespace>/<route name>/rule/<index>, and the tenant operator puts each
+# tenant's HTTPRoute in tenant-<t>. So we copy <t> out of envoy_cluster_name into a tenant label, which
+# lines the gateway series up with the services' own tenant label. Series of other clusters (xds, stats,
+# the local cluster) keep no tenant label. Tenant names are DNS labels, so <t> never contains a slash.
+#
+# kube-prometheus-stack selects PodMonitors in every namespace (podMonitorSelectorNilUsesHelmValues:
+# false). envoy-gateway-system has no NetworkPolicy, so the scrape needs no policy change.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: envoy-proxy
+  namespace: platform-observability
+spec:
+  namespaceSelector:
+    matchNames: [envoy-gateway-system]
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: envoy
+      app.kubernetes.io/component: proxy
+      app.kubernetes.io/managed-by: envoy-gateway
+  podMetricsEndpoints:
+    - port: metrics
+      path: /stats/prometheus
+      scheme: http
+      interval: 30s
+      scrapeTimeout: 10s
+      relabelings:
+        - sourceLabels: [__meta_kubernetes_pod_label_gateway_envoyproxy_io_owning_gateway_namespace, __meta_kubernetes_pod_label_gateway_envoyproxy_io_owning_gateway_name]
+          separator: /
+          targetLabel: gateway
+      metricRelabelings:
+        # Prometheus anchors the regex, so only route clusters match, for example
+        # httproute/tenant-acme/tenant/rule/3 gives tenant="acme".
+        - sourceLabels: [envoy_cluster_name]
+          regex: httproute/tenant-([^/]+)/.+
+          targetLabel: tenant
+          replacement: $1
+          action: replace

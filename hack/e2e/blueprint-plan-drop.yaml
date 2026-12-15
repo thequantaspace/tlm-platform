@@ -1,0 +1,18 @@
+# Copyright 2026 The TLM Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Test blueprint for milestone 7 AC 30: eligible on free at first; the e2e then removes free from its plans
+# while a free Tenant enables it. optIn and a made-up kind with no CRD.
+apiVersion: tlm.quantaspace.com/v1alpha1
+kind: ServiceBlueprint
+metadata:
+  name: e2e-plan-drop
+  labels:
+    tlm.quantaspace.com/e2e: "true"
+spec:
+  target: {apiVersion: e2e.example.test/v1alpha1, kind: E2eWidget}
+  eligibility:
+    plans: [free, subscription]
+  defaultEnablement: optIn
+  valueMapping: {tenantName: tenant.name}
+  readiness: {condition: Deployed}

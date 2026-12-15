@@ -1,0 +1,43 @@
+# Copyright 2026 The TLM Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Test blueprints for AC 29: two blueprints that depend on each other and apply to every Tenant.
+# The Tenant must show DependencyCycle on both, naming both, with TenantReady False and no crash.
+# Deleting them removes the cycle and the Tenant recovers.
+apiVersion: tlm.quantaspace.com/v1alpha1
+kind: ServiceBlueprint
+metadata:
+  name: e2e-cycle-a
+  labels:
+    tlm.quantaspace.com/e2e: "true"
+spec:
+  target:
+    apiVersion: e2e.example.test/v1alpha1
+    kind: E2eWidget
+  dependsOn: [e2e-cycle-b]
+  eligibility:
+    plans: [free, subscription]
+  defaultEnablement: optOut
+  valueMapping:
+    tenantName: tenant.name
+  readiness:
+    condition: Deployed
+---
+apiVersion: tlm.quantaspace.com/v1alpha1
+kind: ServiceBlueprint
+metadata:
+  name: e2e-cycle-b
+  labels:
+    tlm.quantaspace.com/e2e: "true"
+spec:
+  target:
+    apiVersion: e2e.example.test/v1alpha1
+    kind: E2eWidget
+  dependsOn: [e2e-cycle-a]
+  eligibility:
+    plans: [free, subscription]
+  defaultEnablement: optOut
+  valueMapping:
+    tenantName: tenant.name
+  readiness:
+    condition: Deployed

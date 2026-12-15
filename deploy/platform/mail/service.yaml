@@ -1,0 +1,21 @@
+# SMTP for tenants' mail-sending pods, and the web UI and API for people with cluster access (port-forward only).
+apiVersion: v1
+kind: Service
+metadata:
+  name: mailpit
+  namespace: platform-mail
+  labels:
+    app.kubernetes.io/name: mailpit
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: mailpit
+  ports:
+    - name: smtp
+      port: 1025
+      targetPort: smtp
+      protocol: TCP
+    - name: http
+      port: 8025
+      targetPort: http
+      protocol: TCP

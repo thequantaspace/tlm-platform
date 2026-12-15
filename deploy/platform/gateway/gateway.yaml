@@ -1,0 +1,144 @@
+# Shared entry point for all tenant traffic (decision D14).
+# The EnvoyProxy and Gateway live in envoy-gateway-system, which is also where Envoy Gateway
+# runs the proxy pods, so NetworkPolicies allow them.
+#
+# The Gateway serves HTTP on 80 and HTTPS on 443. The HTTPS listener terminates TLS with a
+# wildcard certificate from the platform-ca ClusterIssuer, so the shared PKI must exist first.
+#
+# kind has no LoadBalancer, so the proxy Service is a NodePort with fixed ports, and
+# deploy/kind/cluster.yaml maps host 80 and 443 to those node ports.
+#
+# Envoy reaches tenant Services over mutual TLS (decision 35): backendTLS presents the client
+# certificate from client-certificate.yaml, and BackendTLSPolicies verify the backends. The
+# services serve TLS 1.3 only (decision 24), so we pin the minimum to 1.3.
+#
+# Both listeners accept only *.<rootDomain>. The literal 127.0.0.1.nip.io is the default, and
+# hack/platform-up.sh replaces it when TLM_ROOT_DOMAIN is set.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: tlm-proxy
+  namespace: envoy-gateway-system
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: NodePort
+        patch:
+          type: StrategicMerge
+          value:
+            spec:
+              ports:
+                - name: http-80
+                  port: 80
+                  nodePort: 30080
+                  protocol: TCP
+                - name: https-443
+                  port: 443
+                  nodePort: 30443
+                  protocol: TCP
+  backendTLS:
+    clientCertificateRef:
+      kind: Secret
+      name: tlm-gateway-client-tls   # same namespace; EnvoyProxy refs cannot cross namespaces
+    minVersion: "1.3"
+  # Every request gets a gateway span, the parent of the service span (brief B7), sent to the
+  # OpenTelemetry Collector over OTLP/gRPC. The backendRef crosses namespaces with no ReferenceGrant:
+  # Envoy Gateway v1.10 allows it through its PermissiveTelemetryReferenceGrant flag (on by default)
+  # and logs that it did. A grant from EnvoyProxy or Gateway in envoy-gateway-system did not satisfy
+  # that check in M6, so a later Envoy Gateway upgrade must recheck tracing.
+  telemetry:
+    # The access log keeps Envoy Gateway's default JSON fields, except that the path drops its query string:
+    # the admin's setup link carries a single-use token in ?token= (milestone 8, brief section 8).
+    accessLog:
+      settings:
+        - format:
+            type: JSON
+            json:
+              start_time: "%START_TIME%"
+              method: "%REQ(:METHOD)%"
+              x-envoy-origin-path: "%REQ_WITHOUT_QUERY(X-ENVOY-ORIGINAL-PATH?:PATH)%"
+              protocol: "%PROTOCOL%"
+              response_code: "%RESPONSE_CODE%"
+              response_flags: "%RESPONSE_FLAGS%"
+              response_code_details: "%RESPONSE_CODE_DETAILS%"
+              connection_termination_details: "%CONNECTION_TERMINATION_DETAILS%"
+              upstream_transport_failure_reason: "%UPSTREAM_TRANSPORT_FAILURE_REASON%"
+              bytes_received: "%BYTES_RECEIVED%"
+              bytes_sent: "%BYTES_SENT%"
+              duration: "%DURATION%"
+              x-envoy-upstream-service-time: "%RESP(X-ENVOY-UPSTREAM-SERVICE-TIME)%"
+              x-forwarded-for: "%REQ(X-FORWARDED-FOR)%"
+              user-agent: "%REQ(USER-AGENT)%"
+              x-request-id: "%REQ(X-REQUEST-ID)%"
+              ":authority": "%REQ(:AUTHORITY)%"
+              upstream_host: "%UPSTREAM_HOST%"
+              upstream_cluster: "%UPSTREAM_CLUSTER%"
+              upstream_local_address: "%UPSTREAM_LOCAL_ADDRESS%"
+              downstream_local_address: "%DOWNSTREAM_LOCAL_ADDRESS%"
+              downstream_remote_address: "%DOWNSTREAM_REMOTE_ADDRESS%"
+              requested_server_name: "%REQUESTED_SERVER_NAME%"
+              route_name: "%ROUTE_NAME%"
+          sinks:
+            - type: File
+              file:
+                path: /dev/stdout
+    tracing:
+      samplingRate: 100
+      provider:
+        type: OpenTelemetry
+        serviceName: tlm-gateway
+        backendRefs:
+          - group: ""
+            kind: Service
+            name: otel-collector
+            namespace: platform-observability
+            port: 4317
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: tlm
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+  parametersRef:
+    group: gateway.envoyproxy.io
+    kind: EnvoyProxy
+    name: tlm-proxy
+    namespace: envoy-gateway-system
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: tlm-gateway
+  namespace: envoy-gateway-system
+spec:
+  gatewayClassName: tlm
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      hostname: "*.127.0.0.1.nip.io"
+      allowedRoutes:
+        # Only namespaces labelled by the tenant operator may attach routes.
+        namespaces:
+          from: Selector
+          selector:
+            matchExpressions:
+              - { key: tlm.quantaspace.com/tenant, operator: Exists }
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: "*.127.0.0.1.nip.io"
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: tlm-gateway-wildcard-tls   # same namespace, so no ReferenceGrant
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchExpressions:
+              - { key: tlm.quantaspace.com/tenant, operator: Exists }

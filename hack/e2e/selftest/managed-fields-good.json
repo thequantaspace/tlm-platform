@@ -1,0 +1,4 @@
+{"items": [{"metadata": {"name": "auth", "managedFields": [
+  {"manager": "tlm-tenant-operator", "operation": "Apply", "apiVersion": "nexus.quantaspace.com/v1alpha1"},
+  {"manager": "helm-operator", "operation": "Update", "apiVersion": "nexus.quantaspace.com/v1alpha1"},
+  {"manager": "helm-operator", "operation": "Update", "apiVersion": "nexus.quantaspace.com/v1alpha1", "subresource": "status"}]}}]}

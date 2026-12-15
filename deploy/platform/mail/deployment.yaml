@@ -1,0 +1,84 @@
+# Mailpit catches every tenant's mail and delivers nothing onward: no relay or forwarding flag is set (decision 44).
+# We pass settings as flags, not MP_* variables, because the pinned version's --help lists the flags.
+# v1.34.0 is the newest release at least two weeks old when we pinned it (published 2026-11-17).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mailpit
+  namespace: platform-mail
+  labels:
+    app.kubernetes.io/name: mailpit
+spec:
+  replicas: 1
+  # One writer on a ReadWriteOnce volume: the old pod stops before the new one starts.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mailpit
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mailpit
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: mailpit
+          image: docker.io/axllent/mailpit:v1.34.0@sha256:23a2ef85bc50853ab3093645d1d64679afd8887e89da5e48a88940c172591a4e
+          imagePullPolicy: IfNotPresent
+          args:
+            - --smtp=0.0.0.0:1025
+            - --listen=0.0.0.0:8025
+            - --database=/data/mailpit.db
+            - --max=500
+            - --disable-version-check
+            - --smtp-disable-rdns
+            # Errors only, so the log never names a sender or recipient (AC 46).
+            - --quiet
+          ports:
+            - name: smtp
+              containerPort: 1025
+            - name: http
+              containerPort: 8025
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: mailpit-data
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi

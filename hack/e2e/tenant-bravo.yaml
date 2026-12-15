@@ -1,0 +1,17 @@
+# Copyright 2026 The TLM Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# The second free Tenant of the milestone 6 e2e run (hack/tenant-e2e.sh). We use it for the two-tenant
+# cases: host isolation (AC 50), blueprint fan-out (AC 55, 57), deletion (AC 62 to 64) and network
+# isolation (AC 65). It never enables video-calls, so /rooms must give 404 on its host (AC 51).
+apiVersion: tlm.quantaspace.com/v1alpha1
+kind: Tenant
+metadata:
+  name: bravo
+spec:
+  displayName: Bravo
+  subdomain: bravo
+  admin:
+    firstName: Test
+    lastName: Admin
+    email: admin@bravo.example.com

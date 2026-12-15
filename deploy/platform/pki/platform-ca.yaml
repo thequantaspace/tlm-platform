@@ -1,0 +1,35 @@
+# Bootstrap issuer. It is namespaced, so it can sign only inside platform-pki, and
+# tenants never see a self-signed issuer.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: platform-pki-bootstrap
+  namespace: platform-pki
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: platform-root-ca
+  namespace: platform-pki
+spec:
+  isCA: true
+  commonName: TLM Platform Root CA
+  secretName: platform-root-ca
+  duration: 87600h        # 10 years: we have no root rotation story yet (open question Q2)
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    group: cert-manager.io
+    kind: Issuer
+    name: platform-pki-bootstrap
+---
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: platform-ca
+spec:
+  ca:
+    secretName: platform-root-ca   # read from the cluster resource namespace, platform-pki

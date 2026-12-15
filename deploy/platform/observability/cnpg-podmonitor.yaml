@@ -1,0 +1,31 @@
+# Copyright 2026 The TLM Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# We scrape every CloudNativePG instance pod in every namespace on its metrics port (9187), so a
+# tenant's Postgres is monitored the moment its Cluster exists, with no per-tenant object. The
+# tenant label is the pod label tlm.quantaspace.com/tenant, which the Cluster's inheritedMetadata
+# copies onto its pods; CNPG's own metrics carry no tenant. kube-prometheus-stack selects PodMonitors
+# in every namespace (podMonitorSelectorNilUsesHelmValues: false), and the allow-from-prometheus
+# policy in each tenant namespace admits the scrape.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: cnpg-instances
+  namespace: platform-observability
+spec:
+  namespaceSelector:
+    any: true
+  selector:
+    matchLabels:
+      cnpg.io/podRole: instance
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+      scheme: http
+      interval: 30s
+      scrapeTimeout: 10s
+      relabelings:
+        - sourceLabels: [__meta_kubernetes_pod_label_tlm_quantaspace_com_tenant]
+          targetLabel: tenant
+        - sourceLabels: [__meta_kubernetes_pod_label_cnpg_io_cluster]
+          targetLabel: cluster

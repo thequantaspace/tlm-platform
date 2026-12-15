@@ -1,0 +1,10 @@
+# An ExtendedNamespace on its own, without a Tenant. Since milestone 6 the tenant operator creates one
+# ExtendedNamespace per Tenant, named after it, so this sample uses a name no sample Tenant has.
+apiVersion: tlm.quantaspace.com/v1alpha1
+kind: ExtendedNamespace
+metadata:
+  name: standalone
+spec:
+  tenantName: standalone
+  plan: subscription
+  services: [echo]

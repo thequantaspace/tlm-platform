@@ -1,0 +1,19 @@
+fullnameOverride: tempo
+tempo:
+  reportingEnabled: false
+  receivers:
+    otlp:
+      protocols:
+        grpc: {endpoint: "0.0.0.0:4317"}
+        http: {endpoint: "0.0.0.0:4318"}
+  retention: 24h
+  # A full e2e run holds about 200Mi of traces, and the burst of trace reads at its end took Tempo past
+  # 512Mi: it was OOM-killed and, with no volume, lost every trace. We give it 1Gi, and GOMEMLIMIT
+  # below that makes the Go runtime collect garbage harder before it reaches the limit.
+  resources:
+    requests: {cpu: 50m, memory: 256Mi}
+    limits: {memory: 1Gi}
+  extraEnv:
+    - {name: GOMEMLIMIT, value: 800MiB}
+serviceMonitor:
+  enabled: true

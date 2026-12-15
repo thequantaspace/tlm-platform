@@ -1,0 +1,43 @@
+# Copyright 2026 The TLM Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# The tenant operator's client identity for onboarding hooks on tenant Services. Tenant services
+# trust only platform-ca client certificates (ADR 0001 decision 24), so this one comes from it, for
+# client auth only. Admission trust stays on the operator's own CA (webhook/certificates.yaml). The
+# kubelet mounts the Secret, so the operator needs no Secret permission in tlm-system.
+# The DNS SAN is tlmv1alpha1.TenantOperatorClientIdentity, the name apps list as an internal client.
+# No tenant certificate can carry it: blueprint names have no dots, and every other SAN of a service
+# certificate ends in tenant-<name>.svc. A test checks the two stay equal.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: tlm-tenant-operator-client
+  namespace: tlm-system
+spec:
+  secretName: tlm-tenant-operator-client-tls
+  dnsNames:
+    - tlm-tenant-operator.tlm-system.svc
+  usages:
+    - digital signature
+    - client auth
+  duration: 2160h
+  renewBefore: 720h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  issuerRef:
+    name: platform-ca
+    kind: ClusterIssuer
+    group: cert-manager.io

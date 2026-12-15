@@ -1,0 +1,3 @@
+{"items": [{"metadata": {"name": "auth", "managedFields": [
+  {"manager": "kubectl", "operation": "Apply", "apiVersion": "nexus.quantaspace.com/v1alpha1"},
+  {"manager": "tlm-tenant-operator", "operation": "Update", "apiVersion": "nexus.quantaspace.com/v1alpha1"}]}}]}

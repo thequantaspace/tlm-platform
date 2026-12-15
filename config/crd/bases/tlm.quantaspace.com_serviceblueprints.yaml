@@ -1,0 +1,415 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: serviceblueprints.tlm.quantaspace.com
+spec:
+  group: tlm.quantaspace.com
+  names:
+    kind: ServiceBlueprint
+    listKind: ServiceBlueprintList
+    plural: serviceblueprints
+    singular: serviceblueprint
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.target.kind
+      name: Kind
+      type: string
+    - jsonPath: .spec.defaultEnablement
+      name: Default
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: ServiceBlueprint is the Schema for the serviceblueprints API.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec defines the desired state of ServiceBlueprint.
+            properties:
+              defaultEnablement:
+                description: DefaultEnablement says whether the service is on for
+                  tenants that do not mention it.
+                enum:
+                - optIn
+                - optOut
+                type: string
+              dependsOn:
+                description: DependsOn lists ServiceBlueprint names that must be Ready
+                  first.
+                items:
+                  maxLength: 63
+                  minLength: 1
+                  pattern: ^[a-z][a-z0-9]*(-[a-z][a-z0-9]*)*$
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
+              eligibility:
+                description: Eligibility says which tenants may use the service.
+                properties:
+                  plans:
+                    description: Plans lists the plans that may use the service.
+                    items:
+                      description: |-
+                        Plan is a tenant's commercial plan. It drives which blueprints are eligible and the
+                        plan values resolved from operator config.
+                      enum:
+                      - free
+                      - subscription
+                      type: string
+                    minItems: 1
+                    type: array
+                    x-kubernetes-list-type: set
+                  tenantSelector:
+                    description: TenantSelector further restricts eligibility to tenants
+                      whose labels match.
+                    properties:
+                      matchExpressions:
+                        description: matchExpressions is a list of label selector
+                          requirements. The requirements are ANDed.
+                        items:
+                          description: |-
+                            A label selector requirement is a selector that contains values, a key, and an operator that
+                            relates the key and values.
+                          properties:
+                            key:
+                              description: key is the label key that the selector
+                                applies to.
+                              type: string
+                            operator:
+                              description: |-
+                                operator represents a key's relationship to a set of values.
+                                Valid operators are In, NotIn, Exists and DoesNotExist.
+                              type: string
+                            values:
+                              description: |-
+                                values is an array of string values. If the operator is In or NotIn,
+                                the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                the values array must be empty. This array is replaced during a strategic
+                                merge patch.
+                              items:
+                                type: string
+                              type: array
+                              x-kubernetes-list-type: atomic
+                          required:
+                          - key
+                          - operator
+                          type: object
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      matchLabels:
+                        additionalProperties:
+                          type: string
+                        description: |-
+                          matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                          map is equivalent to an element of matchExpressions, whose key field is "key", the
+                          operator is "In", and the values array contains only "value". The requirements are ANDed.
+                        type: object
+                    type: object
+                    x-kubernetes-map-type: atomic
+                required:
+                - plans
+                type: object
+              generatedSecrets:
+                description: |-
+                  GeneratedSecrets are Secrets TLM creates in the tenant namespace, each with a random value,
+                  before it creates this blueprint's child CR. TLM never overwrites them.
+                items:
+                  description: GeneratedSecret names a Secret and the data key that
+                    holds its random value.
+                  properties:
+                    key:
+                      description: Key is the data key that holds the value.
+                      maxLength: 253
+                      minLength: 1
+                      pattern: ^[-._a-zA-Z0-9]+$
+                      type: string
+                    name:
+                      description: |-
+                        Name is the Secret name, a DNS label. Names starting with "tlm-" are reserved for TLM, and
+                        names ending in "-tls" for the cert-manager Secret of each blueprint.
+                      maxLength: 253
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                      x-kubernetes-validations:
+                      - message: Secret names starting with tlm- are reserved
+                        rule: '!self.startsWith(''tlm-'')'
+                      - message: Secret names ending in -tls are reserved for the
+                          blueprint's certificate Secrets
+                        rule: '!self.endsWith(''-tls'')'
+                  required:
+                  - key
+                  - name
+                  type: object
+                maxItems: 8
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              ingress:
+                description: Ingress lists the HTTP paths this service serves on the
+                  tenant's host.
+                items:
+                  description: IngressPath is one HTTP path served on the tenant's
+                    host.
+                  properties:
+                    path:
+                      description: Path is the URL path. It must start with a slash.
+                      minLength: 1
+                      pattern: ^/
+                      type: string
+                    pathType:
+                      description: |-
+                        PathType is how the path is matched: Exact, PathPrefix or RegularExpression
+                        (Gateway API HTTPRoute path match types).
+                      enum:
+                      - Exact
+                      - PathPrefix
+                      - RegularExpression
+                      type: string
+                    servicePort:
+                      description: ServicePort is the port of the backend Service.
+                      format: int32
+                      maximum: 65535
+                      minimum: 1
+                      type: integer
+                  required:
+                  - path
+                  - pathType
+                  - servicePort
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - path
+                x-kubernetes-list-type: map
+              onboarding:
+                description: |-
+                  Onboarding declares endpoints on this blueprint's Service that TLM calls to bootstrap the
+                  tenant's first administrator. At most one applicable blueprint may declare each hook.
+                minProperties: 1
+                properties:
+                  adminStatus:
+                    description: AdminStatus reports whether the administrator has
+                      finished setup.
+                    properties:
+                      path:
+                        description: Path is the request path. It has no query or
+                          fragment.
+                        maxLength: 256
+                        pattern: ^/[^?#]*$
+                        type: string
+                      servicePort:
+                        description: ServicePort is the port of the blueprint's Service
+                          that serves the hook.
+                        format: int32
+                        maximum: 65535
+                        minimum: 1
+                        type: integer
+                    required:
+                    - path
+                    - servicePort
+                    type: object
+                  inviteAdmin:
+                    description: InviteAdmin sends the administrator the setup link.
+                    properties:
+                      path:
+                        description: Path is the request path. It has no query or
+                          fragment.
+                        maxLength: 256
+                        pattern: ^/[^?#]*$
+                        type: string
+                      servicePort:
+                        description: ServicePort is the port of the blueprint's Service
+                          that serves the hook.
+                        format: int32
+                        maximum: 65535
+                        minimum: 1
+                        type: integer
+                    required:
+                    - path
+                    - servicePort
+                    type: object
+                  provisionAdmin:
+                    description: ProvisionAdmin creates the administrator as a pending
+                      account and returns a setup token.
+                    properties:
+                      fields:
+                        additionalProperties:
+                          type: string
+                        description: Fields are literal strings merged into the request
+                          body. TLM's own fields can't be overridden.
+                        maxProperties: 16
+                        type: object
+                        x-kubernetes-validations:
+                        - message: fields may not override TLM's request fields
+                          rule: '!self.exists(k, k in [''firstName'', ''lastName'',
+                            ''email'', ''reissueSetupToken''])'
+                      path:
+                        description: Path is the request path. It has no query or
+                          fragment.
+                        maxLength: 256
+                        pattern: ^/[^?#]*$
+                        type: string
+                      servicePort:
+                        description: ServicePort is the port of the blueprint's Service
+                          that serves the hook.
+                        format: int32
+                        maximum: 65535
+                        minimum: 1
+                        type: integer
+                      setupPath:
+                        description: |-
+                          SetupPath is the routed path of the page where the administrator sets a password. TLM builds
+                          the setup link https://<host><setupPath>?token=<token> and smoke-checks GET <setupPath>. The
+                          validating webhook requires it to be one of this blueprint's Exact ingress paths.
+                        maxLength: 256
+                        pattern: ^/[^?#]*$
+                        type: string
+                    required:
+                    - path
+                    - servicePort
+                    - setupPath
+                    type: object
+                type: object
+              parameters:
+                additionalProperties:
+                  description: ParameterSpec describes one tenant-settable parameter.
+                  properties:
+                    default:
+                      description: Default is used when the tenant does not set the
+                        parameter.
+                      x-kubernetes-preserve-unknown-fields: true
+                    maximum:
+                      description: Maximum is the largest allowed value. It is a whole
+                        number and applies to every plan.
+                      format: int64
+                      type: integer
+                    minimum:
+                      description: Minimum is the smallest allowed value. It is a
+                        whole number and applies to every plan.
+                      format: int64
+                      type: integer
+                    type:
+                      description: Type is the value type of the parameter.
+                      enum:
+                      - integer
+                      - string
+                      - boolean
+                      - number
+                      type: string
+                  required:
+                  - type
+                  type: object
+                  x-kubernetes-validations:
+                  - message: minimum must be less than or equal to maximum
+                    rule: '!has(self.minimum) || !has(self.maximum) || self.minimum
+                      <= self.maximum'
+                  - message: minimum and maximum apply only to integer and number
+                      parameters
+                    rule: (!has(self.minimum) && !has(self.maximum)) || self.type
+                      in ['integer', 'number']
+                description: Parameters is the schema for the tenant's features.<name>.parameters,
+                  keyed by parameter name.
+                type: object
+                x-kubernetes-validations:
+                - message: parameter names are letters and digits starting with a
+                    letter, so valueMapping can reference them
+                  rule: self.all(k, k.size() <= 63 && k.matches('^[A-Za-z][A-Za-z0-9]*$'))
+              platformEgress:
+                description: |-
+                  PlatformEgress lists the platform endpoints this blueprint's pods may reach. The pods must
+                  carry the label tlm.quantaspace.com/service: <blueprint>.
+                items:
+                  description: PlatformEndpoint is a platform service that tenant
+                    pods may reach.
+                  enum:
+                  - mail
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
+              readiness:
+                description: Readiness says how to tell that the child CR is ready.
+                properties:
+                  condition:
+                    description: |-
+                      Condition is the status condition type on the child CR that means Ready.
+                      It has the shape of a metav1.Condition type.
+                    maxLength: 316
+                    minLength: 1
+                    pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                    type: string
+                required:
+                - condition
+                type: object
+              target:
+                description: Target is the child custom resource created for each
+                  tenant.
+                properties:
+                  apiVersion:
+                    description: APIVersion is the apiVersion of the child CR, for
+                      example example.com/v1.
+                    minLength: 1
+                    pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?v[0-9]+((alpha|beta)[0-9]+)?$
+                    type: string
+                  kind:
+                    description: Kind is the kind of the child CR.
+                    maxLength: 63
+                    minLength: 1
+                    pattern: ^[A-Z][A-Za-z0-9]*$
+                    type: string
+                required:
+                - apiVersion
+                - kind
+                type: object
+              valueMapping:
+                additionalProperties:
+                  type: string
+                description: ValueMapping maps a child CR value path to a source expression
+                  such as plan.replicas.
+                type: object
+            required:
+            - defaultEnablement
+            - eligibility
+            - readiness
+            - target
+            type: object
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: metadata.name must be lowercase segments joined by single '-',
+            each starting with a letter, at most 63 characters (ADR 0001 decision
+            41)
+          rule: self.metadata.name.size() <= 63 && self.metadata.name.matches('^[a-z][a-z0-9]*(-[a-z][a-z0-9]*)*$')
+        - message: 'metadata.name is reserved: names starting with tlm-, default and
+            otel-collector are already used by TLM and every tenant namespace'
+          rule: '!self.metadata.name.startsWith(''tlm-'') && !(self.metadata.name
+            in [''default'', ''otel-collector''])'
+        - message: spec.dependsOn must not list the blueprint itself
+          rule: '!has(self.spec.dependsOn) || !(self.metadata.name in self.spec.dependsOn)'
+    served: true
+    storage: true
+    subresources: {}

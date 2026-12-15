@@ -1,0 +1,9 @@
+# Mailpit for the demo and tests (decision 44). hack/platform-up.sh applies this server-side, after observability.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - pvc.yaml
+  - deployment.yaml
+  - service.yaml
+  - networkpolicies.yaml

@@ -1,0 +1,4 @@
+bin/
+.verification/
+cover.out
+.git

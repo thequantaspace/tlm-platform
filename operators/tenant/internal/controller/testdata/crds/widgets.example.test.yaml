@@ -1,0 +1,31 @@
+# Child kind with a Helm-operator-style status (conditions, deployedRelease) and a closed spec, so strict apply rejects unknown keys.
+# A made-up kind for the tenant operator's envtest suite.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: widgets.example.test
+spec:
+  group: example.test
+  scope: Namespaced
+  names: {plural: widgets, singular: widget, kind: Widget, listKind: WidgetList}
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      subresources: {status: {}}
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                tenantName: {type: string}
+                replicaCount: {type: integer}
+                size: {type: object, x-kubernetes-preserve-unknown-fields: true}
+                label: {type: string}
+                limit: {type: integer}
+                enabled: {type: boolean}
+            status:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true

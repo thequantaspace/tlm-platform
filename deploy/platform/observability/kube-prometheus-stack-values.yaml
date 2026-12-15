@@ -1,0 +1,58 @@
+fullnameOverride: kps
+
+# Alerting is out of scope (ADR 0001, decision 9), so we ship no Alertmanager and no default rules.
+alertmanager:
+  enabled: false
+defaultRules:
+  create: false
+
+# On kind these components listen on 127.0.0.1 only, so their targets would always be down.
+kubeEtcd: {enabled: false}
+kubeControllerManager: {enabled: false}
+kubeScheduler: {enabled: false}
+kubeProxy: {enabled: false}
+
+prometheusOperator:
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {memory: 256Mi}
+
+prometheus:
+  prometheusSpec:
+    # Select every ServiceMonitor, PodMonitor, Probe, rule and ScrapeConfig in every namespace,
+    # so a new blueprint service's ServiceMonitor is scraped with no platform change.
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    probeSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+    scrapeConfigSelectorNilUsesHelmValues: false
+    retention: 2d
+    resources:
+      requests: {cpu: 100m, memory: 400Mi}
+      limits: {memory: 1Gi}
+
+grafana:
+  # The admin password lives only in the kps-grafana-admin Secret. install_observability generates it
+  # once and never overwrites it. We use an existing Secret rather than the chart's own, because the
+  # chart hashes a freshly randomised password into the pod template and restarts Grafana on every rerun.
+  admin:
+    existingSecret: kps-grafana-admin
+    userKey: admin-user
+    passwordKey: admin-password
+  grafana.ini:
+    analytics:
+      reporting_enabled: false
+      check_for_updates: false
+  sidecar:
+    datasources:
+      alertmanager:
+        enabled: false   # otherwise the chart provisions a datasource that points at nothing
+  additionalDataSources:
+    - name: Tempo
+      type: tempo
+      uid: tempo
+      url: http://tempo.platform-observability.svc:3200
+      access: proxy
+  resources:
+    requests: {cpu: 50m, memory: 128Mi}
+    limits: {memory: 384Mi}

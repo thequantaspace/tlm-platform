@@ -1,0 +1,19 @@
+apiVersion: tlm.quantaspace.com/v1alpha1
+kind: Tenant
+metadata:
+  name: example
+  labels:
+    beta: "true"
+spec:
+  displayName: Example
+  subdomain: example
+  plan: subscription
+  features:
+    video-calls:
+      enabled: true
+      parameters:
+        maxParticipants: 50
+  admin:
+    firstName: Jane
+    lastName: Doe
+    email: admin@example.com
