@@ -34,6 +34,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -773,6 +774,93 @@ var _ = Describe("ExtendedNamespace controller", func() {
 	})
 
 	Describe("delete", func() {
+		It("treats an ExtendedNamespace the garbage collector already removed as done", func() {
+			tenant := uniqueTenant()
+			now := metav1.Now()
+			gone := &tlmv1alpha1.ExtendedNamespace{
+				ObjectMeta: metav1.ObjectMeta{Name: tenant, DeletionTimestamp: &now, Finalizers: []string{metav1.FinalizerDeleteDependents}},
+				Spec:       tlmv1alpha1.ExtendedNamespaceSpec{TenantName: tenant},
+			}
+			Expect(reconciler.reportTermination(ctx, gone)).To(Succeed())
+		})
+
+		It("reports Terminating with the namespace's deletion conditions, and applies and prunes nothing", func() {
+			tenant := uniqueTenant()
+			ns := "tenant-" + tenant
+			en := newEN(tenant, tlmv1alpha1.PlanFree, svcEcho)
+			en.UID = ""
+			// Stands in for the foregroundDeletion finalizer, which only the garbage collector clears.
+			en.Finalizers = []string{"example.test/hold"}
+			Expect(k8sClient.Create(ctx, en)).To(Succeed())
+			expectReason(tenant, metav1.ConditionFalse, tlmv1alpha1.ExtendedNamespaceReasonCertificatesNotReady)
+
+			Expect(k8sClient.Delete(ctx, en)).To(Succeed())
+			expectReason(tenant, metav1.ConditionFalse, tlmv1alpha1.ExtendedNamespaceReasonTerminating)
+			Expect(readyOf(tenant).Message).To(Equal("namespace " + ns + " is not deleted yet"))
+
+			By("applying and pruning nothing: a deleted child stays deleted, the others keep their versions")
+			var sa *corev1.ServiceAccount
+			for _, o := range namespacedChildren(ns) {
+				if s, ok := o.(*corev1.ServiceAccount); ok && s.Name == svcEcho {
+					sa = s
+				}
+			}
+			Expect(sa).NotTo(BeNil())
+			Expect(k8sClient.Delete(ctx, sa)).To(Succeed())
+			versions := resourceVersions(ns)
+			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: tenant}})
+			Expect(err).NotTo(HaveOccurred())
+			Consistently(func() map[string]string { return resourceVersions(ns) }, 2*time.Second, interval).Should(Equal(versions))
+			Expect(exists(&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: svcEcho}})).To(BeFalse())
+
+			By("carrying the True deletion conditions of the terminating namespace")
+			Expect(k8sClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}})).To(Succeed())
+			blocking := "Some content in the namespace has finalizers remaining: helm.sdk.operatorframework.io/uninstall-release in 1 resource instances"
+			Eventually(func() error {
+				namespace := &corev1.Namespace{}
+				if err := k8sClient.Get(ctx, types.NamespacedName{Name: ns}, namespace); err != nil {
+					return err
+				}
+				namespace.Status.Conditions = []corev1.NamespaceCondition{
+					{Type: corev1.NamespaceDeletionDiscoveryFailure, Status: corev1.ConditionFalse, Reason: "ResourcesDiscovered", Message: "All resources successfully discovered"},
+					{Type: corev1.NamespaceFinalizersRemaining, Status: corev1.ConditionTrue, Reason: "SomeFinalizersRemain", Message: blocking},
+				}
+				return k8sClient.Status().Update(ctx, namespace)
+			}, timeout, interval).Should(Succeed())
+			Eventually(func() string { return readyOf(tenant).Message }, timeout, interval).
+				Should(Equal("namespace " + ns + " is terminating: " + blocking))
+
+			By("saying so once the namespace is gone")
+			cs, err := kubernetes.NewForConfig(cfg)
+			Expect(err).NotTo(HaveOccurred())
+			Eventually(func(g Gomega) {
+				namespace, err := cs.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+				if apierrors.IsNotFound(err) {
+					return
+				}
+				g.Expect(err).NotTo(HaveOccurred())
+				if len(namespace.Spec.Finalizers) > 0 {
+					namespace.Spec.Finalizers = nil
+					_, err = cs.CoreV1().Namespaces().Finalize(ctx, namespace, metav1.UpdateOptions{})
+					g.Expect(err).NotTo(HaveOccurred())
+				}
+				g.Expect(client.IgnoreNotFound(cs.CoreV1().Namespaces().Delete(ctx, ns, metav1.DeleteOptions{}))).To(Succeed())
+				_, err = cs.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+				g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+			}, timeout, interval).Should(Succeed())
+			Eventually(func() string { return readyOf(tenant).Message }, timeout, interval).Should(Equal("namespace " + ns + " is gone"))
+			expectReason(tenant, metav1.ConditionFalse, tlmv1alpha1.ExtendedNamespaceReasonTerminating)
+
+			Eventually(func() error {
+				e := fetch(tenant)
+				e.Finalizers = nil
+				return k8sClient.Update(ctx, e)
+			}, timeout, interval).Should(Succeed())
+			Eventually(func() bool {
+				return apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: tenant}, &tlmv1alpha1.ExtendedNamespace{}))
+			}, timeout, interval).Should(BeTrue())
+		})
+
 		It("reconciles a deleted ExtendedNamespace without error and leaves GC to Kubernetes", func() {
 			tenant := uniqueTenant()
 			ns := "tenant-" + tenant

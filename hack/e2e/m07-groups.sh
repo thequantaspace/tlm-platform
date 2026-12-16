@@ -236,8 +236,11 @@ JQ_DENIAL_LINE='(.kind|type=="string") and ((.name // "")|length>0) and (.operat
 # "<group> <resource> <verb>" for every rule of a ClusterRole (nonResourceURLs as "- <url> <verb>").
 JQ_RBAC_TRIPLES='.rules[]|. as $r|$r.verbs[] as $v|((($r.apiGroups // [])[] as $g|($r.resources // [])[]|"\($g) \(.) \($v)"),
   (($r.nonResourceURLs // [])[]|"- \(.) \($v)"))'
+RBAC_M9_DELETION=("tlm.quantaspace.com tenants patch" "tlm.quantaspace.com extendednamespaces delete" " namespaces get")
 RBAC_ALLOWED_NEW=("authentication.k8s.io tokenreviews create" "authorization.k8s.io subjectaccessreviews create"
-  "events.k8s.io events create" "events.k8s.io events patch")
+  "events.k8s.io events create" "events.k8s.io events patch"
+  # Milestone 9: the cleanup finalizer patches Tenants, deletes the ExtendedNamespace and reads the namespace.
+  "${RBAC_M9_DELETION[@]}")
 RBAC_FORBIDDEN_RE=' (secrets|certificates|issuers|clusterissuers|validatingwebhookconfigurations|mutatingwebhookconfigurations) '
 # Prometheus: the operator's scrape target is HTTPS and up (AC 54).
 JQ_METRICS_TARGET='[.data.activeTargets[]|select(.labels.job==$job and .labels.namespace==$ns)] as $t |
@@ -250,7 +253,8 @@ rbac_new() { LC_ALL=C comm -13 <(jq -r "${JQ_RBAC_TRIPLES}" <<<"$1" | LC_ALL=C s
 # webhook configurations (AC 55).
 rbac_ok() {
   local line a ok
-  while read -r line; do
+  # IFS= keeps the leading space of a core-group triple (" namespaces get").
+  while IFS= read -r line; do
     [[ -n "${line}" ]] || continue
     ok=1
     for a in "${RBAC_ALLOWED_NEW[@]}"; do [[ "${line}" == "${a}" ]] && ok=0; done
@@ -459,15 +463,25 @@ create_tenant() {
 
 # release_held_tenants: removes our dummy finalizer from every e2e Tenant that still has it (an earlier run that
 # stopped mid-outage), so nothing of ours is left stuck in deletion.
+# Only HOLD_FINALIZER goes: since milestone 9 the operator's tlm.quantaspace.com/cleanup is on every Tenant too, and
+# removing it would skip the cleanup.
 release_held_tenants() {
-  local n
-  for n in $(k get tenants -l "${E2E_LABEL}=true" -o json 2>/dev/null |
-    jq -r --arg f "${HOLD_FINALIZER}" '.items[]|select((.metadata.finalizers // [])|index($f))|.metadata.name'); do
-    k patch tenant "${n}" --type=json -p '[{"op":"remove","path":"/metadata/finalizers"}]' >&2 || true
+  local j n
+  j="$(k get tenants -l "${E2E_LABEL}=true" -o json 2>/dev/null)"
+  for n in $(jq -r --arg f "${HOLD_FINALIZER}" '.items[]|select((.metadata.finalizers // [])|index($f))|.metadata.name' <<<"${j}"); do
+    k patch tenant "${n}" --type=json -p "$(finalizer_remove_patch "$(jq -c --arg n "${n}" '.items[]|select(.metadata.name==$n)' <<<"${j}")" "${HOLD_FINALIZER}")" >&2 || true
   done
 }
 
-# delete_e2e_tenants: deletes every Tenant with the e2e label and waits for their namespaces to go.
+# finalizer_remove_patch <object JSON> <finalizer>: a JSON patch that removes only that finalizer, with a test on its
+# index so a concurrent change of the list fails the patch instead of removing another finalizer. Nothing when the
+# object does not carry it.
+finalizer_remove_patch() {
+  jq -c --arg f "$2" '((.metadata.finalizers // [])|index($f)) as $i | if $i == null then empty else
+    [{op:"test",path:"/metadata/finalizers/\($i)",value:$f},{op:"remove",path:"/metadata/finalizers/\($i)"}] end' <<<"$1" 2>/dev/null
+}
+
+# delete_e2e_tenants: deletes every Tenant with the e2e label and waits for their namespaces and the Tenants to go.
 delete_e2e_tenants() {
   local names n
   release_held_tenants
@@ -476,6 +490,7 @@ delete_e2e_tenants() {
   cmd "k delete tenants -l ${E2E_LABEL}=true --wait=false"
   for n in ${names}; do
     wait_until 300 "namespace tenant-${n} gone" bash -c "! kubectl --context ${CONTEXT} get namespace tenant-${n} >/dev/null 2>&1"
+    wait_until 60 "Tenant ${n} gone" tenant_absent "${n}"   # our finalizer goes after the namespace: a recreate must wait
   done
 }
 
@@ -1316,6 +1331,8 @@ wh_outage() {
   try "k get tenant e2e-outage-held -o jsonpath='{.metadata.deletionTimestamp} {.metadata.finalizers}'"
   [[ "${OUT}" == 20*"${HOLD_FINALIZER}"* ]]
   check "AC 28" "e2e-outage-held is being deleted and waits on ${HOLD_FINALIZER}" $?
+  wait_until 300 "e2e-outage-held cleaned up, holding only ${HOLD_FINALIZER}" tenant_is e2e-outage-held ".metadata.finalizers==[\"${HOLD_FINALIZER}\"]"
+  check "AC 23" "the operator finished e2e-outage-held's cleanup before the outage: only ${HOLD_FINALIZER} is left" $?
   OPERATOR_REPLICAS="$(k -n "${OP_NS}" get deploy "${OP_DEPLOY}" -o jsonpath='{.spec.replicas}')"
   save_operator_log
   OPERATOR_SCALED_DOWN=1
@@ -1339,18 +1356,17 @@ wh_outage() {
   note "## $(date -u +%T) AC 28, 52: an object being deleted skips the webhook (matchConditions), so finalization works while it is down"
   try "k get validatingwebhookconfiguration ${WH_CONFIG} -o jsonpath='{range .webhooks[*]}{.name}: {.matchConditions}{\"\\n\"}{end}'"
   expect_allowed "AC 28" "remove ${HOLD_FINALIZER} from e2e-outage-held (an UPDATE of an object with a deletionTimestamp)" \
-    "k patch tenant e2e-outage-held --type=json -p '[{\"op\":\"remove\",\"path\":\"/metadata/finalizers\"}]'"
+    "k patch tenant e2e-outage-held --type=json -p '$(finalizer_remove_patch "$(tenant_json e2e-outage-held)" "${HOLD_FINALIZER}")'"
   wait_until 60 "e2e-outage-held gone" tenant_absent e2e-outage-held
   check "AC 28" "e2e-outage-held is finalized and gone while the operator is at 0" $?
   [[ "$(k get tenants -l "${E2E_LABEL}=true" -o json | jq --arg f "${HOLD_FINALIZER}" '[.items[]|select((.metadata.finalizers // [])|index($f))]|length')" == 0 ]] && HELD_TENANTS=0
   expect_allowed "AC 28" "foreground delete of e2e-outage-fg (the garbage collector removes foregroundDeletion by an UPDATE)" \
     "k delete tenant e2e-outage-fg --cascade=foreground --wait=false"
-  wait_until 300 "e2e-outage-fg gone" tenant_absent e2e-outage-fg
-  check "AC 52" "the foreground delete of e2e-outage-fg completes while the operator is at 0, before the webhook comes back" $? \
+  sleep 20
+  cmd "k get tenant e2e-outage-fg -o jsonpath='{.metadata.deletionTimestamp} {.metadata.finalizers}{\"\\n\"}'"
+  tenant_is e2e-outage-fg '.metadata.deletionTimestamp != null and ((.metadata.finalizers // [])|index("tlm.quantaspace.com/cleanup")) != null'
+  check "AC 23" "the foreground delete of e2e-outage-fg is accepted during the outage, and the Tenant waits on tlm.quantaspace.com/cleanup while the operator is at 0" $? \
     "$(k get tenant e2e-outage-fg -o jsonpath='{.metadata.finalizers}' 2>/dev/null)"
-  try "k get tenant e2e-outage-fg; k get extendednamespace e2e-outage-fg"
-  [[ "$(grep -c NotFound <<<"${OUT}")" -eq 2 ]]
-  check "AC 52" "e2e-outage-fg is fully gone: the Tenant and its ExtendedNamespace (foreground deletion removes dependents first)" $?
 
   note "## $(date -u +%T) AC 22, 52: schema rules still deny"
   deny_update "AC 22" schema - "patch ${H} subdomain while the webhook is down" tenants "${H}" '.spec.subdomain="e2e-elsewhere"' "k patch tenant ${H} --type=merge -p '{\"spec\":{\"subdomain\":\"e2e-elsewhere\"}}'" "${M_IMMUTABLE}"
@@ -1378,9 +1394,13 @@ wh_outage() {
   OPERATOR_SCALED_DOWN=0
   wait_until 60 "the webhook to answer" webhook_answers
   expect_allowed "AC 52" "the same apply of e2e-outage" "k apply --server-side --field-manager=tlm-e2e -f \$M/outage.json"
-  try "k get tenant e2e-outage-del"
-  [[ "${OUT}" == *NotFound* ]]
-  check "AC 28" "Tenant e2e-outage-del, deleted during the outage, is gone" $?
+  wait_until 300 "e2e-outage-del gone" tenant_absent e2e-outage-del
+  check "AC 28" "Tenant e2e-outage-del, deleted during the outage, is cleaned up and gone once the operator is back" $?
+  wait_until 300 "e2e-outage-fg gone" tenant_absent e2e-outage-fg
+  check "AC 23" "the foreground delete of e2e-outage-fg completes once the operator is back" $?
+  try "k get tenant e2e-outage-fg; k get extendednamespace e2e-outage-fg"
+  [[ "$(grep -c NotFound <<<"${OUT}")" -eq 2 ]]
+  check "AC 52" "e2e-outage-fg is fully gone: the Tenant and its ExtendedNamespace" $?
 }
 
 wh_teardown() {
@@ -1939,6 +1959,7 @@ m07_self_test() {
   t "rbac: secrets get added" fail rbac_ok "$(cat "${rb}")" "$(jq -c '.rules+=[{apiGroups:[""],resources:["secrets"],verbs:["get"]}]' "${ra}")"
   t "rbac: webhook configuration patch added" fail rbac_ok "$(cat "${rb}")" \
     "$(jq -c '.rules+=[{apiGroups:["admissionregistration.k8s.io"],resources:["validatingwebhookconfigurations"],verbs:["patch"]}]' "${ra}")"
+  t "rbac: the milestone 9 core namespaces get added" pass rbac_ok "$(cat "${rb}")" "$(jq -c '.rules+=[{apiGroups:[""],resources:["namespaces"],verbs:["get"]}]' "${ra}")"
   t "rbac: a new verb on an old resource" fail rbac_ok "$(cat "${rb}")" "$(jq -c '.rules+=[{apiGroups:["tlm.quantaspace.com"],resources:["tenants"],verbs:["update"]}]' "${ra}")"
   t "rbac: nonResourceURLs count as new rules" fail rbac_ok "$(cat "${rb}")" "$(jq -c '.rules+=[{nonResourceURLs:["/metrics"],verbs:["get"]}]' "${ra}")"
 

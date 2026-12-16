@@ -29,8 +29,10 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/prometheus/client_golang/prometheus"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -39,6 +41,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	tlmv1alpha1 "github.com/thequantaspace/tlm-platform/api/v1alpha1"
 	"github.com/thequantaspace/tlm-platform/operators/tenant/internal/ingress"
@@ -178,7 +181,97 @@ func newTenant(name string, plan tlmv1alpha1.Plan) *tlmv1alpha1.Tenant {
 func createTenant(t *tlmv1alpha1.Tenant) {
 	GinkgoHelper()
 	Expect(k8sClient.Create(ctx, t)).To(Succeed())
-	DeferCleanup(func() { Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, t))).To(Succeed()) })
+	DeferCleanup(func() { deleteTenant(t.Name) })
+}
+
+// deleteTenant deletes the Tenant and stands in for the garbage collector until our finalizer is
+// gone: envtest runs none, so the foreground delete of the ExtendedNamespace would never finish.
+func deleteTenant(name string) {
+	GinkgoHelper()
+	t := &tlmv1alpha1.Tenant{ObjectMeta: metav1.ObjectMeta{Name: name}}
+	Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, t))).To(Succeed())
+	Eventually(func() bool {
+		releaseEN(name)
+		return apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: name}, &tlmv1alpha1.Tenant{}))
+	}, timeout, interval).Should(BeTrue(), "Tenant %s is still there", name)
+}
+
+// releaseEN does the garbage collector's part of a foreground delete: it deletes the
+// ExtendedNamespace if needed and removes its foregroundDeletion finalizer, so it goes.
+func releaseEN(tenant string) {
+	GinkgoHelper()
+	en := &tlmv1alpha1.ExtendedNamespace{}
+	err := k8sClient.Get(ctx, types.NamespacedName{Name: tenant}, en)
+	if apierrors.IsNotFound(err) {
+		return
+	}
+	Expect(err).NotTo(HaveOccurred())
+	if en.DeletionTimestamp.IsZero() {
+		Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, en, client.PropagationPolicy(metav1.DeletePropagationForeground)))).To(Succeed())
+		return
+	}
+	patch := client.MergeFromWithOptions(en.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	en.Finalizers = slices.DeleteFunc(en.Finalizers, func(f string) bool { return f == metav1.FinalizerDeleteDependents })
+	err = k8sClient.Patch(ctx, en, patch)
+	Expect(apierrors.IsNotFound(err) || apierrors.IsConflict(err) || err == nil).To(BeTrue(), "releasing ExtendedNamespace %s: %v", tenant, err)
+}
+
+func expectTenantGone(name string) {
+	GinkgoHelper()
+	Eventually(func() bool {
+		return apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: name}, &tlmv1alpha1.Tenant{}))
+	}, timeout, interval).Should(BeTrue(), "Tenant %s is still there", name)
+}
+
+// tenantEvents lists the notes of the events of reason about Tenant name.
+func tenantEvents(name, reason string) []string {
+	GinkgoHelper()
+	list := &eventsv1.EventList{}
+	Expect(k8sClient.List(ctx, list)).To(Succeed())
+	var out []string
+	for _, e := range list.Items {
+		if e.Regarding.Kind != "Tenant" || e.Regarding.Name != name || e.Reason != reason {
+			continue
+		}
+		// The recorder folds a repeated event into a series, so a repeat shows as a count.
+		n := 1
+		if e.Series != nil {
+			n = int(e.Series.Count)
+		}
+		for range n {
+			out = append(out, e.Type+": "+e.Note)
+		}
+	}
+	return out
+}
+
+// deletingGauge reads tlm_tenants_deleting by state from the running manager's collector.
+func deletingGauge() map[string]float64 {
+	GinkgoHelper()
+	reg := prometheus.NewPedanticRegistry()
+	Expect(reg.Register(collector)).To(Succeed())
+	families, err := reg.Gather()
+	Expect(err).NotTo(HaveOccurred())
+	out := map[string]float64{}
+	for _, f := range families {
+		for _, m := range f.GetMetric() {
+			out[m.GetLabel()[0].GetValue()] = m.GetGauge().GetValue()
+		}
+	}
+	return out
+}
+
+// deletionCount is the sample count of tlm_tenant_deletion_duration_seconds.
+func deletionCount() uint64 {
+	GinkgoHelper()
+	families, err := ctrlmetrics.Registry.Gather()
+	Expect(err).NotTo(HaveOccurred())
+	for _, f := range families {
+		if f.GetName() == "tlm_tenant_deletion_duration_seconds" {
+			return f.GetMetric()[0].GetHistogram().GetSampleCount()
+		}
+	}
+	return 0
 }
 
 func getTenant(name string) *tlmv1alpha1.Tenant {

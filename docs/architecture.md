@@ -58,7 +58,7 @@ Every tenant runs in its own namespace, `tenant-<name>`. Kubernetes already has 
 - The tenant operator creates one `ExtendedNamespace` CR per Tenant, owned by that Tenant.
 - The extended namespace operator creates the namespace, plus every prerequisite the services need in it: service accounts, network policies and service connections.
 - It reports Ready in its status. The tenant operator creates the service CRs only after that.
-- When the CR is deleted, the namespace and everything in it are deleted too.
+- When the CR is deleted, the namespace and everything in it are deleted too. The tenant operator deletes it with foreground propagation, so it stays, with the `foregroundDeletion` finalizer, until `tenant-<name>` is gone. The operator adds no finalizer of its own. While the CR is deleting, it applies and prunes nothing, and reports `Ready=False` with reason `Terminating`. The message says what the namespace still waits for: the messages of its True `NamespaceFinalizersRemaining`, `NamespaceContentRemaining` and deletion-failure conditions, in that order so the cap never cuts the blocking finalizer's name, for example `Some content in the namespace has finalizers remaining: helm.sdk.operatorframework.io/uninstall-release in 1 resource instances`, capped at 1024 characters. Once the namespace is gone, it says `namespace tenant-<name> is gone`; for a namespace it doesn't control, `namespace tenant-<name> is not controlled by this ExtendedNamespace`.
 
 ### Prerequisites per tenant namespace
 
@@ -189,6 +189,44 @@ It lives in `tenant-<name>`, is controlled by the Tenant, and holds `token`, `se
 ### Identity and timeouts
 
 The tenant operator calls hooks at `https://<blueprint>.tenant-<name>.svc:<servicePort><path>` over mutual TLS 1.3. Its client certificate, `tlm-tenant-operator-client` in `tlm-system`, comes from `platform-ca` with the `client auth` usage only, and carries the DNS SAN `tlm-tenant-operator.tlm-system.svc`. A tenant service certificate can never carry that SAN, because blueprint names have no dots (decision 50). The operator verifies the hook's server certificate against the platform root and reloads its own key pair on renewal without a restart. Each call has 3 seconds to dial and 10 seconds in total, follows no redirects, and reads at most 64 KiB of response.
+
+## Deletion
+
+Deleting a Tenant removes everything TLM created for it, and the Tenant stays visible until its namespace is really gone. The tenant operator's finalizer, `tlm.quantaspace.com/cleanup`, does it; `docs/proposals/tenant-crd-and-controller.md` (Deletion) has the steps.
+
+1. `kubectl delete tenant <name>` sets the `deletionTimestamp`. The Tenant shows `phase: Deleting`, and TenantReady is False with reason `Deleting` and a message that says what it waits for. We emit the event `DeletionStarted`.
+2. The finalizer deletes the ExtendedNamespace with foreground propagation. The garbage collector deletes `tenant-<name>`, and the namespace controller deletes its contents: child CRs, HTTPRoutes, BackendTLSPolicies and Secrets. Each Helm operator runs its uninstall finalizer, and CloudNativePG runs `deleteDatabase`. We don't order the children ourselves, because a second, ordered walk would add a second place for a stuck child to block.
+3. Once `tenant-<name>` and the ExtendedNamespace are gone, the finalizer goes (at once when neither is ours, for example a namespace that reported NamespaceConflict), with the event `DeletionCompleted`, and the Tenant is removed. On kind this takes seconds. If another finalizer still holds the Tenant, TenantReady says `deleting: cleanup complete; waiting for finalizers <names>`.
+
+`kubectl delete tenant <name> --cascade=orphan` keeps the ExtendedNamespace and `tenant-<name>`: while the Tenant carries the `orphan` finalizer, we delete nothing, and TenantReady says `deleting: waiting for the garbage collector to orphan ExtendedNamespace <name>`. The garbage collector then removes our owner reference, our cleanup is done, and the Tenant goes. The orphaned ExtendedNamespace stays, and a new Tenant of the same name reports NamespaceConflict until someone deletes it.
+
+The onboarding controller calls no hook once the `deletionTimestamp` is set, and drops the Tenant's `tlm_onboarding_steps_total` series once the Tenant is gone. There's no deprovision hook: every piece of app state lives in the tenant namespace, so the namespace delete removes it.
+
+A subdomain stays with a Tenant until it is gone, so the next claimant gets the host only after the holder's namespace is gone, and two tenants never route one host.
+
+### Metrics
+
+- `tlm_tenant_deletion_duration_seconds`: a histogram with no labels, buckets from 5 s to 1 h, observed once per completed cleanup, from the `deletionTimestamp` to the finalizer's removal.
+- `tlm_tenants_deleting{state="in_progress"|"blocked"}`: a gauge of the Tenants being deleted that still carry our finalizer, computed at scrape time from the stored TenantReady reasons, so it is right after a restart. A deleting Tenant joins the gauge with our first status write after the `deletionTimestamp`, so while the tenant operator is down it isn't counted. A Tenant whose cleanup is done but that another finalizer still holds isn't counted. If the Tenants can't be listed, we log it and leave the gauge out of that scrape rather than fail the whole scrape.
+
+The Grafana dashboard `tlm-deletion` shows both.
+
+### Stuck deletion
+
+We never remove another controller's finalizer. A child's finalizer that never clears, for example while a Helm operator or CloudNativePG is down, keeps `tenant-<name>` Terminating. After `--deletion-blocked-after` (default 10m) on the tenant operator, TenantReady turns to `DeletionBlocked` with the namespace's own condition text, we emit one Warning event `DeletionBlocked`, and `tlm_tenants_deleting{state="blocked"}` goes up. To recover:
+
+1. Read the blocking finalizer and kind from the message: `kubectl get tenant <name> -o jsonpath='{.status.conditions[?(@.type=="TenantReady")].message}'`.
+2. Fix the controller that owns that finalizer, for example scale its operator back up. The deletion then completes on its own.
+3. Only if that controller is gone for good, remove its finalizer by hand from each blocking object, knowing that its cleanup step, such as a Helm uninstall, is skipped: `kubectl -n tenant-<name> patch <kind>/<object> --type=merge -p '{"metadata":{"finalizers":null}}'`.
+
+Removing TLM while Tenants exist hangs on our finalizer, because no operator is left to remove it. Delete the Tenants first. If the tenant operator is already gone, remove `tlm.quantaspace.com/cleanup` by hand, but only once `tenant-<name>` is gone. The webhook skips objects being deleted, so a deletion needs no webhook.
+
+### What deletion leaves behind
+
+- **PersistentVolumes** behind the tenant's PVCs go by the StorageClass reclaim policy, not by us. On kind, `standard` uses `Delete`, so they go shortly after the namespace. We don't wait for them: a `Retain` class keeps data by design and would otherwise hold a Tenant forever.
+- **Mailpit messages**: the admin's welcome email, with their name and address, stays in the shared Mailpit in `platform-mail` until Mailpit evicts it (it keeps up to 500 messages). The setup link in it is dead by then. Mailpit is the demo mail catcher, so we accept this as a known limitation.
+- **Tenant events** live in `default`, because the Tenant is cluster-scoped, and expire with the API server's event TTL, 1 h by default.
+- **Prometheus series and Tempo traces** labelled `tenant=<name>` expire with their retention.
 
 ## Observability
 
@@ -369,7 +407,7 @@ The ServiceBlueprint CRD is defined in `tlm-platform`, and the blueprint objects
 
 ## Milestones
 
-Milestones 1 to 8 are done. `docs/progress.md` tracks the status and the verification of each one.
+Milestones 1 to 9 are done. `docs/progress.md` tracks the status and the verification of each one.
 
 1. Scaffold the repo, plus the Tenant, ExtendedNamespace and ServiceBlueprint APIs.
 2. Install the shared PKI: cert-manager, the root CA and the `platform-ca` ClusterIssuer.
@@ -379,5 +417,5 @@ Milestones 1 to 8 are done. `docs/progress.md` tracks the status and the verific
 6. Build the tenant reconciler: the ExtendedNamespace, blueprint resolution, ordering by dependsOn, the child CRs, the tenant's HTTPRoute and the status roll-up.
 7. Add the validating and defaulting webhooks.
 8. Add the admin bootstrap and the welcome email (done: onboarding through blueprint hooks; see Onboarding).
-9. Add finalizer cleanup.
+9. Add finalizer cleanup (done: the Tenant finalizer `tlm.quantaspace.com/cleanup`; see Deletion).
 10. Write envtest tests and a kind e2e demo that registers a seventh service through a blueprint. Then the README, a demo GIF and the sandeepu.dev project write-up.

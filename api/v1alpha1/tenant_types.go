@@ -44,6 +44,10 @@ const AnnotationResendInvite = "tlm.quantaspace.com/resend-invite"
 // onboarding must put it on its pods, so TLM's NetworkPolicies can select them.
 const LabelService = "tlm.quantaspace.com/service"
 
+// TenantFinalizer is the tenant operator's finalizer. It keeps a deleted Tenant, in phase Deleting,
+// until its ExtendedNamespace and the namespace tenant-<name> are gone.
+const TenantFinalizer = "tlm.quantaspace.com/cleanup"
+
 // ServiceReadyConditionType returns the Tenant condition type that reports
 // whether one blueprint's service is ready. The blueprint name is split on
 // '-' and '.', each segment gets an upper-case first letter, and

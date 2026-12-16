@@ -32,10 +32,12 @@ func TestPhase(t *testing.T) {
 	tenantNotReady := Condition(tlmv1alpha1.TenantConditionTenantReady, false, ReasonServicesNotReady, "", 1)
 	nsTrue := nsCond(true)
 	nsFalse := nsCond(false)
-	failingSvc := Condition("AlphaServiceReady", false, readiness.ReasonIrreconcilable, "", 1)
-	waitingSvc := Condition("AlphaServiceReady", false, readiness.ReasonWorkloadsNotReady, "", 1)
+	failingSvc := Condition(alphaServiceReady, false, readiness.ReasonIrreconcilable, "", 1)
+	waitingSvc := Condition(alphaServiceReady, false, readiness.ReasonWorkloadsNotReady, "", 1)
 	failedAdmin := Condition(tlmv1alpha1.TenantConditionAdminProvisioned, false, ReasonApplyFailed, "", 1)
-	unknownFailure := metav1.Condition{Type: "AlphaServiceReady", Status: metav1.ConditionUnknown, Reason: ReasonApplyFailed}
+	unknownFailure := metav1.Condition{Type: alphaServiceReady, Status: metav1.ConditionUnknown, Reason: ReasonApplyFailed}
+	deleting := Condition(tlmv1alpha1.TenantConditionTenantReady, false, ReasonDeleting, "", 2)
+	blocked := Condition(tlmv1alpha1.TenantConditionTenantReady, false, ReasonDeletionBlocked, "", 2)
 	failedTenantReady := Condition(tlmv1alpha1.TenantConditionTenantReady, false, ReasonApplyFailed, "", 1)
 
 	ready, degraded, pending, provisioning := tlmv1alpha1.TenantPhaseReady, tlmv1alpha1.TenantPhaseDegraded,
@@ -51,6 +53,8 @@ func TestPhase(t *testing.T) {
 		want      tlmv1alpha1.TenantPhase
 	}{
 		{"TenantReady True is Ready", []metav1.Condition{tenantReady, failingSvc}, degraded, 1, 1, false, ready},
+		{"TenantReady Deleting is Deleting, over a failure", []metav1.Condition{deleting, nsTrue, failingSvc}, ready, 1, 2, false, tlmv1alpha1.TenantPhaseDeleting},
+		{"TenantReady DeletionBlocked is Deleting", []metav1.Condition{blocked, nsFalse}, tlmv1alpha1.TenantPhaseDeleting, 2, 2, false, tlmv1alpha1.TenantPhaseDeleting},
 		{"failure reason is Degraded", []metav1.Condition{tenantNotReady, nsTrue, failingSvc}, "", 0, 1, false, degraded},
 		{"failure wins over Pending", []metav1.Condition{tenantNotReady, nsFalse, failingSvc}, "", 0, 1, false, degraded},
 		{"failure on a new generation still Degraded", []metav1.Condition{tenantNotReady, nsTrue, failingSvc}, ready, 1, 2, false, degraded},

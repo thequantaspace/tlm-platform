@@ -487,4 +487,25 @@ var _ = Describe("Tenant onboarding", func() {
 		Consistently(func() int { return c.app.total() }, 2*time.Second, interval).Should(BeZero())
 	})
 
+	It("makes no hook call while the Tenant is being deleted, and drops its metric series once it is gone", func() {
+		c := newCase()
+		startOperator(c.app)
+		c.setReady()
+		c.expectProvisioned(true, false)
+		Eventually(func() int { return c.app.count(stepAdminStatus) }, timeout, interval).Should(BeNumerically(">", 0), "the poll runs")
+		Expect(seriesOf(c.name)).NotTo(BeZero())
+
+		By("deleting it while another finalizer holds it, as the tenant controller's cleanup does")
+		c.update(func(t *tlmv1alpha1.Tenant) { t.Finalizers = []string{"example.test/hold"} })
+		Expect(k8sClient.Delete(ctx, c.tenant())).To(Succeed())
+		time.Sleep(500 * time.Millisecond) // a pass already running may finish its call
+		calls, series := c.app.total(), seriesOf(c.name)
+		Consistently(func() int { return c.app.total() }, 3*time.Second, interval).Should(Equal(calls))
+		Expect(seriesOf(c.name)).To(Equal(series), "the series stay while the Tenant exists")
+
+		By("dropping every series of the Tenant once it is gone")
+		c.update(func(t *tlmv1alpha1.Tenant) { t.Finalizers = nil })
+		Eventually(func() int { return seriesOf(c.name) }, timeout, interval).Should(BeZero())
+		Expect(c.app.total()).To(Equal(calls))
+	})
 })

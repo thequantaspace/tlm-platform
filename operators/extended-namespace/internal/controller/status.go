@@ -48,6 +48,51 @@ func readyCondition(generation int64, phase corev1.NamespacePhase, services []st
 	}
 }
 
+// namespaceDeletionConditions are the Namespace conditions that say what its deletion waits for.
+// FinalizersRemaining comes first: it names the blocking finalizer, which the cap must never cut.
+var namespaceDeletionConditions = []corev1.NamespaceConditionType{
+	corev1.NamespaceFinalizersRemaining,
+	corev1.NamespaceContentRemaining,
+	corev1.NamespaceDeletionDiscoveryFailure,
+	corev1.NamespaceDeletionContentFailure,
+	corev1.NamespaceDeletionGVParsingFailure,
+}
+
+// maxTerminatingMessage caps the Terminating message; the Namespace conditions can list many kinds.
+const maxTerminatingMessage = 1024
+
+// terminatingCondition is Ready=False, reason Terminating. ns is nil when the namespace is gone; ours
+// says whether this ExtendedNamespace controls it. For our namespace, the message carries its True
+// deletion conditions.
+func terminatingCondition(generation int64, nsName string, ns *corev1.Namespace, ours bool) metav1.Condition {
+	switch {
+	case ns == nil:
+		return notReady(generation, tlmv1alpha1.ExtendedNamespaceReasonTerminating, fmt.Sprintf("namespace %s is gone", nsName))
+	case !ours:
+		return notReady(generation, tlmv1alpha1.ExtendedNamespaceReasonTerminating,
+			fmt.Sprintf("namespace %s is not controlled by this ExtendedNamespace", nsName))
+	}
+	msg := fmt.Sprintf("namespace %s is terminating", nsName)
+	if ns.DeletionTimestamp.IsZero() {
+		msg = fmt.Sprintf("namespace %s is not deleted yet", nsName)
+	}
+	var details []string
+	for _, t := range namespaceDeletionConditions {
+		for _, c := range ns.Status.Conditions {
+			if c.Type == t && c.Status == corev1.ConditionTrue && c.Message != "" {
+				details = append(details, c.Message)
+			}
+		}
+	}
+	if len(details) > 0 {
+		msg += ": " + strings.Join(details, "; ")
+	}
+	if len(msg) > maxTerminatingMessage {
+		msg = strings.ToValidUTF8(msg[:maxTerminatingMessage-3], "") + "..."
+	}
+	return notReady(generation, tlmv1alpha1.ExtendedNamespaceReasonTerminating, msg)
+}
+
 func notReady(generation int64, reason, message string) metav1.Condition {
 	return metav1.Condition{
 		Type:               tlmv1alpha1.ExtendedNamespaceConditionReady,

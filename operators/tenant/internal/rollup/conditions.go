@@ -65,6 +65,18 @@ const (
 	ReasonIngressNotReady   = "IngressNotReady"
 )
 
+// Reasons of TenantReady and NamespaceReady while the finalizer runs. They are waits, not failures:
+// DeletionBlocked says the deletion has taken longer than --deletion-blocked-after.
+const (
+	ReasonDeleting        = "Deleting"
+	ReasonDeletionBlocked = "DeletionBlocked"
+)
+
+// IsDeletion reports whether reason is one the finalizer writes.
+func IsDeletion(reason string) bool {
+	return reason == ReasonDeleting || reason == ReasonDeletionBlocked
+}
+
 // failureReasons need a change to the catalog, the Tenant or the cluster; the others are waits.
 var failureReasons = map[string]bool{
 	ReasonNamespaceFailed:                     true,
@@ -155,6 +167,8 @@ func NamespaceCondition(tenant string, en *tlmv1alpha1.ExtendedNamespace, gen in
 	case ready.ObservedGeneration < en.Generation:
 		return Condition(t, false, ReasonNamespaceProvisioning,
 			fmt.Sprintf("waiting for ExtendedNamespace %s: Ready condition is for generation %d, not %d", tenant, ready.ObservedGeneration, en.Generation), gen)
+	case ready.Reason == tlmv1alpha1.ExtendedNamespaceReasonTerminating:
+		return Condition(t, false, ReasonDeleting, fmt.Sprintf("ExtendedNamespace %s: %s", tenant, ready.Message), gen)
 	case ready.Status == metav1.ConditionTrue:
 		return Condition(t, true, ReasonNamespaceReady, fmt.Sprintf("namespace tenant-%s and its prerequisites are ready", tenant), gen)
 	case ready.Reason == tlmv1alpha1.ExtendedNamespaceReasonNamespaceNotReady || ready.Reason == tlmv1alpha1.ExtendedNamespaceReasonCertificatesNotReady:
@@ -231,4 +245,15 @@ func Apply(st *tlmv1alpha1.TenantStatus, in Inputs, url string) {
 	st.URL = url
 	st.ObservedGeneration = in.Generation
 	st.Phase = Phase(st.Conditions, prevPhase, prevGen, in.Generation, RolloutInProgress(in))
+}
+
+// ApplyDeleting writes the finalizer's view into st: NamespaceReady and TenantReady False, phase
+// Deleting. reason is ReasonDeleting or ReasonDeletionBlocked. Every other condition, services[] and
+// the URL stay as they were.
+func ApplyDeleting(st *tlmv1alpha1.TenantStatus, namespace metav1.Condition, reason, message string, gen int64) {
+	prevPhase, prevGen := st.Phase, st.ObservedGeneration
+	meta.SetStatusCondition(&st.Conditions, namespace)
+	meta.SetStatusCondition(&st.Conditions, Condition(tlmv1alpha1.TenantConditionTenantReady, false, reason, message, gen))
+	st.ObservedGeneration = gen
+	st.Phase = Phase(st.Conditions, prevPhase, prevGen, gen, false)
 }

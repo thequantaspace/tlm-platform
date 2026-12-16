@@ -14,3 +14,6 @@ configMapGenerator:
   - name: tlm-onboarding-dashboard
     files:
       - tlm-onboarding.json
+  - name: tlm-deletion-dashboard
+    files:
+      - tlm-deletion.json

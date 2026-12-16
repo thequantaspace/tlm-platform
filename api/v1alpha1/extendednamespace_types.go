@@ -39,6 +39,9 @@ const (
 	// ExtendedNamespaceReasonReservedServiceName means spec.services lists a name TLM or every
 	// tenant namespace already uses; the operator creates nothing for it.
 	ExtendedNamespaceReasonReservedServiceName = "ReservedServiceName"
+	// ExtendedNamespaceReasonTerminating means the ExtendedNamespace is being deleted; the message
+	// says what the namespace's own deletion still waits for.
+	ExtendedNamespaceReasonTerminating = "Terminating"
 )
 
 // ExtendedNamespaceSpec defines the desired state of an ExtendedNamespace.

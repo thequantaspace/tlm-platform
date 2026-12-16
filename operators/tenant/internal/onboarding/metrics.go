@@ -35,8 +35,8 @@ const (
 	stepResend      = "resend"
 )
 
-// The counter carries tenant: its series exist only for Tenants that exist, about 18 per Tenant
-// (6 steps by 3 results), so they're bounded by the platform's own size.
+// The counter carries tenant, about 18 series per Tenant (6 steps by 3 results). Reconcile drops a
+// Tenant's series once the Tenant is gone (forgetTenant), so they're bounded by the platform's own size.
 var (
 	stepsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "tlm_onboarding_steps_total",
@@ -51,6 +51,12 @@ var (
 
 func init() {
 	metrics.Registry.MustRegister(stepsTotal, stepDuration)
+}
+
+// forgetTenant deletes every series of a deleted Tenant, so a re-created Tenant of the same name
+// starts from zero.
+func forgetTenant(name string) {
+	stepsTotal.DeletePartialMatch(prometheus.Labels{"tenant": name})
 }
 
 // step times and counts one call, and logs its outcome with the step, blueprint and HTTP status.

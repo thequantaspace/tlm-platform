@@ -32,6 +32,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	tlmv1alpha1 "github.com/thequantaspace/tlm-platform/api/v1alpha1"
 )
@@ -297,4 +298,25 @@ func setsFlag(obj client.Object, flag string) bool {
 		return t.Status.InvitationSent
 	}
 	return false
+}
+
+// seriesOf counts the tlm_onboarding_steps_total series labelled tenant=name.
+func seriesOf(name string) int {
+	GinkgoHelper()
+	families, err := metrics.Registry.Gather()
+	Expect(err).NotTo(HaveOccurred())
+	n := 0
+	for _, f := range families {
+		if f.GetName() != "tlm_onboarding_steps_total" {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "tenant" && l.GetValue() == name {
+					n++
+				}
+			}
+		}
+	}
+	return n
 }

@@ -20,6 +20,7 @@ import (
 	"crypto/tls"
 	"flag"
 	"os"
+	"time"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -27,6 +28,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	ctrlwebhook "sigs.k8s.io/controller-runtime/pkg/webhook"
@@ -57,6 +59,7 @@ func main() {
 	var probeAddr, metricsAddr, certDir, clientCertDir, gatewayAddress string
 	var webhookPort int
 	var leaderElect bool
+	var deletionBlockedAfter time.Duration
 	var opts config.Options
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "Address the health probe endpoint binds to.")
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0",
@@ -75,6 +78,8 @@ func main() {
 		"Directory holding tls.crt, tls.key and ca.crt: the client identity for onboarding hooks and the platform root.")
 	flag.StringVar(&gatewayAddress, "gateway-address", "",
 		"host:port of the shared Gateway's Service, dialled by the onboarding smoke check; empty dials <tenant host>:443.")
+	flag.DurationVar(&deletionBlockedAfter, "deletion-blocked-after", controller.DefaultDeletionBlockedAfter,
+		"How long a Tenant deletion may wait for its namespace before TenantReady reports DeletionBlocked.")
 	zapOpts := zap.Options{}
 	zapOpts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -133,9 +138,14 @@ func main() {
 		Gateway: ingress.GatewayRef{
 			Namespace: opts.GatewayNamespace, Name: opts.GatewayName, Listener: opts.GatewayListener,
 		},
+		DeletionBlockedAfter: deletionBlockedAfter,
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "setting up controller")
+		os.Exit(1)
+	}
+	if err := ctrlmetrics.Registry.Register(controller.DeletingCollector{Reader: mgr.GetClient()}); err != nil {
+		setupLog.Error(err, "registering the deletion gauge")
 		os.Exit(1)
 	}
 	if err := setupOnboarding(mgr, cfg.RootDomain, clientCertDir, gatewayAddress); err != nil {
