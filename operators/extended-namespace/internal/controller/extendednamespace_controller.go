@@ -67,7 +67,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if !en.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, r.reportTermination(ctx, en)
 	}
 
 	cond, err := r.converge(ctx, en)
@@ -187,6 +187,24 @@ func (r *Reconciler) apply(ctx context.Context, objs []runtime.ApplyConfiguratio
 		}
 	}
 	return nil
+}
+
+// reportTermination writes Ready=False, reason Terminating, on a deleting ExtendedNamespace, with what
+// the namespace's own deletion waits for. It applies and prunes nothing: the foreground delete and
+// the namespace controller remove everything.
+func (r *Reconciler) reportTermination(ctx context.Context, en *tlmv1alpha1.ExtendedNamespace) error {
+	nsName := tenantNamespace(en.Spec.TenantName)
+	ns := &corev1.Namespace{}
+	switch err := r.APIReader.Get(ctx, types.NamespacedName{Name: nsName}, ns); {
+	case apierrors.IsNotFound(err):
+		ns = nil
+	case err != nil:
+		return err
+	}
+	cond := terminatingCondition(en.Generation, nsName, ns, ns != nil && metav1.IsControlledBy(ns, en))
+	// The garbage collector removes the ExtendedNamespace once the namespace is gone, often before
+	// this write lands; there is nothing left to report on then.
+	return client.IgnoreNotFound(r.writeStatus(ctx, en, cond))
 }
 
 // writeStatus patches the status only when it differs from the stored one.

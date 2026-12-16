@@ -399,7 +399,7 @@ JQ_SECRETS_ROLE='[.rules[]|{g:(.apiGroups // []|sort),r:(.resources // []|sort),
   [{g:[""],r:["secrets"],v:["create","delete","get","patch"],n:[]}]'
 
 # AC 48: the tenant operator's ClusterRole may gain only event create and patch over milestone 7's.
-RBAC_M8_ALLOWED=(" events create" " events patch" "events.k8s.io events create" "events.k8s.io events patch")
+RBAC_M8_ALLOWED=(" events create" " events patch" "events.k8s.io events create" "events.k8s.io events patch" "${RBAC_M9_DELETION[@]}")
 rbac8_ok() {
   local new l a ok
   new="$(rbac_new "$1" "$2")"
@@ -604,7 +604,8 @@ m8_delete_tenants() {
   [[ -n "${names}" ]] || return 0
   cmd "k delete tenants -l ${M8_LABEL}=true --wait=false"
   for n in ${names}; do
-    wait_until 300 "namespace tenant-${n} gone" bash -c "! kubectl --context ${CONTEXT} get namespace tenant-${n} >/dev/null 2>&1"
+    wait_until 300 "namespace tenant-${n} gone" bash -c "! kubectl --context ${CONTEXT} get namespace tenant-${n} >/dev/null 2>&1" \
+    && wait_until 60 "Tenant ${n} gone" tenant_absent "${n}"
   done
 }
 
@@ -1887,7 +1888,7 @@ bs_rbac() {
   cr="$(k get clusterrole "${OP_DEPLOY}" -o json)"
   rbac_new "$(cat "${ROOT}/hack/e2e/selftest/rbac-after.json")" "${cr}" | sed 's/^/  new: /' | tee -a "${EV}" >/dev/null
   rbac8_ok "$(cat "${ROOT}/hack/e2e/selftest/rbac-after.json")" "${cr}"
-  check "AC 48" "the tenant operator's ClusterRole gains only event create and patch over milestone 7" $?
+  check "AC 48" "the tenant operator's ClusterRole gains only event create and patch (milestone 8) and the deletion verbs (milestone 9) over milestone 7" $?
   note "## no tenant service account can read Secrets"
   for sa in $(k -n "${ns}" get serviceaccounts -o jsonpath='{.items[*].metadata.name}'); do
     if [[ "${sa}" == "${PG_CLUSTER}" ]]; then note "  ${ns}/${sa}: CloudNativePG's instance role (milestone 5), not a tenant service; skipped"; continue; fi
@@ -2430,6 +2431,8 @@ m08_self_test() {
   ra="$(jq -c '.rules+=[{apiGroups:[""],resources:["events"],verbs:["create","patch"]},{apiGroups:["events.k8s.io"],resources:["events"],verbs:["create","patch"]}]' "${rb}")"
   t "rbac8_ok: events create and patch added" pass rbac8_ok "$(cat "${rb}")" "${ra}"
   t "rbac8_ok: secrets get added" fail rbac8_ok "$(cat "${rb}")" "$(jq -c '.rules+=[{apiGroups:[""],resources:["secrets"],verbs:["get"]}]' <<<"${ra}")"
+  t "rbac8_ok: the milestone 9 deletion verbs added" pass rbac8_ok "$(cat "${rb}")" "$(jq -c '.rules+=[{apiGroups:["tlm.quantaspace.com"],resources:["tenants"],verbs:["patch"]},{apiGroups:["tlm.quantaspace.com"],resources:["extendednamespaces"],verbs:["delete"]},{apiGroups:[""],resources:["namespaces"],verbs:["get"]}]' <<<"${ra}")"
+  t "rbac8_ok: namespaces delete added" fail rbac8_ok "$(cat "${rb}")" "$(jq -c '.rules+=[{apiGroups:[""],resources:["namespaces"],verbs:["delete"]}]' <<<"${ra}")"
   t "rbac8_ok: events delete added" fail rbac8_ok "$(cat "${rb}")" "$(jq -c '.rules+=[{apiGroups:[""],resources:["events"],verbs:["delete"]}]' <<<"${ra}")"
   local bps
   bps='{"items":[{"metadata":{"name":"auth"},"spec":{"generatedSecrets":[{"name":"auth-jwt","key":"JWT_SECRET"}],"onboarding":{"provisionAdmin":{"path":"/users","servicePort":8443,"setupPath":"/setup"},"adminStatus":{"path":"/users/status","servicePort":8443}}}},

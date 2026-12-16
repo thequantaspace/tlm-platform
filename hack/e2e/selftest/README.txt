@@ -8,3 +8,10 @@ The status-*.json files are API server Status responses as the webhook, the CRD 
 them. kubectl-v8-denial.err (the older one-line "Response Body: {...}" format) and kubectl-v8-v137-denial.err
 (kubectl v1.37's multi-line klog value) are the stderr of a kubectl --raw request run with -v=8, without the
 request body, so no manifest. They test the matchers that tell a webhook refusal from a schema refusal by the Status message.
+
+Milestone 9 (hack/e2e/m09-groups.sh): tenant-deleting.json, a Tenant being deleted that carries our cleanup
+finalizer and the e2e dummy one, with phase Deleting, the Deleting conditions and managedFields entries of the
+e2e and the tenant operator (main resource and status). Its admin is a made-up example.com address.
+teardown-realtime-gateway.jsonl: the realtime-gateway Helm operator's log lines (stack traces left out) for one
+teardown of a tenant namespace, from a kind run: two 204-character "is being terminated" refusals and the status
+conflict after them. They test that the AC 13 collector's excerpt keeps the reason at the end of a long error.

@@ -121,6 +121,14 @@ A tenant service certificate can never carry that SAN, because blueprint names h
 
 The hooks are internal. Don't list them in the blueprint's `ingress`, so no HTTPRoute reaches them.
 
+## Deletion
+
+When a Tenant is deleted, TLM deletes its ExtendedNamespace in the foreground, so `tenant-<name>` and everything in it go: your child CRs, Deployments, Services, routes, Secrets and PVCs. The Tenant stays, with `phase: Deleting`, until the namespace is gone, and only then frees its subdomain. `architecture.md` (Deletion) has the details and the runbook.
+
+- **Your operator clears its own finalizers.** A finalizer on your child CR, such as a Helm operator's `helm.sdk.operatorframework.io/uninstall-release` or CloudNativePG's `cnpg.io/deleteDatabase`, keeps the namespace Terminating until your operator removes it. TLM never removes another controller's finalizer. If your operator is down, the deletion waits, and after `--deletion-blocked-after` the Tenant reports `DeletionBlocked` with the namespace's own message, which names your finalizer.
+- **There's no deprovision hook.** Onboarding hooks stop once the Tenant is being deleted. Keep every piece of a tenant's state inside its namespace, so the namespace delete removes it; state outside it, for example in an external service, isn't cleaned up by TLM.
+- **Volumes follow the StorageClass.** A PersistentVolume goes or stays by its reclaim policy. TLM doesn't wait for it.
+
 ## Rules for app authors
 
 - **No tokens or personal data in logs or traces.** Never log the setup token, the setup link, the admin's email or names, or a request or response body. Record route templates in spans, not URLs. The shared Gateway's access log drops query strings, and the platform OpenTelemetry Collector strips the query from span URLs (ADR 0001 decisions 47 and 50), but those protect only the hops TLM runs. Don't rely on them alone.

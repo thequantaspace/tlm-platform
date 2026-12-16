@@ -14,7 +14,7 @@
 # limitations under the License.
 
 # End-to-end run of the tenant reconciler (milestone 6), its webhooks (milestone 7) and the admin bootstrap
-# (milestone 8) on the kind cluster.
+# (milestone 8, 8b) and the deletion cleanup behind the finalizer (milestone 9) on the kind cluster.
 #
 # Usage: hack/tenant-e2e.sh [group ...]     or     hack/tenant-e2e.sh --self-test (offline helper tests)
 #   Groups, run in this order when none is given:
@@ -25,6 +25,10 @@
 #     hardening                                     (milestone 8b, hack/e2e/m08b-groups.sh: evidence 89-h*)
 #   hardening:<step,...> runs only those of h1 (notification dedupe, Redis down), h2 (invitationSentAt, operator
 #   restart, activation) and h3 (localdomain DNS, welcome send latency); its setup (h0) and teardown (h9) always run.
+#     finalizer                                     (milestone 9, hack/e2e/m09-groups.sh: evidence 40 to 47 in
+#                                                    E2E_MILESTONE=m09-finalizer-cleanup)
+#   finalizer:<step,...> runs only those of f1 (deletion timeline), f2 (Helm and CNPG teardown logs), f3 (a stuck
+#   child), f4 (operator restart mid-deletion), f5 (host hand-over) and f6 (metrics, dashboard); f0 and f9 always run.
 #   bootstrap:<step,...> runs only those bootstrap steps, named by evidence number (bootstrap:74,83), plus
 #   the steps they need: 70 and 72 always (the clean slate and the fixture Tenants), 73 for the setup links,
 #   and the steps whose Tenants or counters a later step reads (m8_select_steps). 82, 87 and the summary always run.
@@ -46,6 +50,9 @@
 #   E2E_ACTIVATION_SECONDS (60), E2E_RECONCILE_SETTLE_SECONDS (20), E2E_POLL_FLAT_SECONDS (90),
 #   E2E_BOOTSTRAP_TIMEOUT (420)
 #   hardening only: E2E_H2_MIN_AGE_SECONDS (900) and the E2E_H_* contract names at the top of hack/e2e/m08b-groups.sh
+#   finalizer only: E2E_FIN_UPGRADE (1; 0 skips the upgrade check), E2E_FIN_UPGRADE_TENANT, E2E_FIN_UPGRADE_SECONDS
+#   (360), the E2E_FIN_* contract names at the top of hack/e2e/m09-groups.sh, and the teardown collector's
+#   TEARDOWN_TIMEOUT_S (300) and MAX_ERRORS_PER_OBJECT (1)
 #
 # Hygiene: the e2e reads Secrets only for their public ca.crt key (through a pipe, into a private temp file
 # or sha256sum), the webhook serving Secret's public tls.crt (its serial), and, for AC 22, the pg-auth-app
@@ -77,7 +84,7 @@ OBS_NS=platform-observability
 T1=acme   # deploy/samples/tenant-free.yaml
 T2=bravo  # hack/e2e/tenant-bravo.yaml
 ALL_GROUPS=(contract provision state traffic mtls observability idempotency isolation plan catalog drift testblueprints deletion
-  webhooks conflict bootstrap hardening)
+  webhooks conflict bootstrap hardening finalizer)
 
 # AC 46: "<method> <path> <service>" for every routed path, then the video-calls paths.
 # AC 40: "<service> <path type> <path> <port>" for every rule the tenant's HTTPRoutes must hold (D33).
@@ -578,6 +585,7 @@ scale_operator() {
 }
 
 cleanup() {
+  declare -F m09_cleanup >/dev/null && m09_cleanup
   declare -F m08b_cleanup >/dev/null && m08b_cleanup
   declare -F m08_cleanup >/dev/null && m08_cleanup
   declare -F m07_cleanup >/dev/null && m07_cleanup
@@ -653,6 +661,7 @@ group_provision() {
       cmd "k delete tenant ${t} --wait=false"
       cmd "k wait --for=delete extendednamespace/${t} --timeout=300s"
       cmd "k wait --for=delete namespace/tenant-${t} --timeout=300s"
+      cmd "k wait --for=delete tenant/${t} --timeout=60s"   # the finalizer goes after the namespace (milestone 9)
     fi
   done
   local t0
@@ -1396,8 +1405,8 @@ group_deletion() {
   for t in "${T1}" "${T2}"; do
     out="$(quiet "k get tenant ${t} -o json | jq -c '.metadata.finalizers // []'")"
     note "  ${out}"
-    [[ "${out}" == "[]" ]]
-    check "AC 62" "Tenant ${t} has no finalizers" $? "${out}"
+    [[ "${out}" == '["tlm.quantaspace.com/cleanup"]' ]]
+    check "AC 62" "Tenant ${t} has exactly one finalizer, the operator's tlm.quantaspace.com/cleanup (milestone 9)" $? "${out}"
   done
   inv_before="$(inventory "${T2}")"
   snap1="$(snapshot "${T1}")"
@@ -1420,6 +1429,7 @@ group_deletion() {
   check "AC 64" "${T1}'s resourceVersions are unchanged and it is still Ready" $?
 
   ev_open 52-restart-mid-provisioning.txt "Recreate the deleted Tenant, restarting the operator mid-provisioning (AC 59, 64)"
+  cmd "k wait --for=delete tenant/${T2} --timeout=60s"   # the finalizer goes after the namespace: recreate only once it is gone
   (cd "${ROOT}" && apply_tenant hack/e2e/tenant-bravo.yaml)
   wait_until 300 "NamespaceReady on ${T2}" bash -c "kubectl --context ${CONTEXT} get tenant ${T2} -o json | jq -e '[.status.conditions[]?|select(.type==\"NamespaceReady\" and .status==\"True\")]|length==1' >/dev/null"
   if tenant_ready "${T2}"; then
@@ -1649,6 +1659,7 @@ self_test() {
   m07_self_test
   m08_self_test
   m08b_self_test
+  m09_self_test
 
   echo "self-test: ${n} tests, ${fails} failed"
   [[ "${fails}" -eq 0 ]]
@@ -1664,8 +1675,11 @@ main() {
     elif [[ "${g}" == hardening:* ]]; then   # hardening:<step,...>: only those of h1 h2 h3 (hd_select_steps)
       hd_select_steps "${g#hardening:}" || exit 2
       g=hardening
+    elif [[ "${g}" == finalizer:* ]]; then   # finalizer:<step,...>: only those of f1 to f6 (fin_select_steps)
+      fin_select_steps "${g#finalizer:}" || exit 2
+      g=finalizer
     fi
-    [[ " ${ALL_GROUPS[*]} " == *" ${g} "* ]] || { echo "unknown group ${g}; groups: ${ALL_GROUPS[*]}, or bootstrap:<step,...>, hardening:<step,...>" >&2; exit 2; }
+    [[ " ${ALL_GROUPS[*]} " == *" ${g} "* ]] || { echo "unknown group ${g}; groups: ${ALL_GROUPS[*]}, or bootstrap:<step,...>, hardening:<step,...>, finalizer:<step,...>" >&2; exit 2; }
     groups+=("${g}")
   done
   [[ ${#groups[@]} -gt 0 ]] || groups=("${ALL_GROUPS[@]}")
@@ -1673,8 +1687,8 @@ main() {
     command -v "${tool}" >/dev/null || { echo "missing tool: ${tool}" >&2; exit 2; }
   done
   python3 -I -c 'import yaml' 2>/dev/null || { echo "python3 needs PyYAML (for the golden comparison)" >&2; exit 2; }
-  if [[ " ${groups[*]} " == *" bootstrap "* || " ${groups[*]} " == *" hardening "* ]]; then
-    for tool in helm od; do command -v "${tool}" >/dev/null || { echo "missing tool: ${tool} (bootstrap and hardening groups)" >&2; exit 2; }; done
+  if [[ " ${groups[*]} " == *" bootstrap "* || " ${groups[*]} " == *" hardening "* || " ${groups[*]} " == *" finalizer "* ]]; then
+    for tool in helm od; do command -v "${tool}" >/dev/null || { echo "missing tool: ${tool} (bootstrap, hardening and finalizer groups)" >&2; exit 2; }; done
   fi
   if [[ " ${groups[*]} " == *" webhooks "* ]]; then
     command -v openssl >/dev/null || { echo "missing tool: openssl (webhooks group, certificate serials)" >&2; exit 2; }
@@ -1707,6 +1721,9 @@ source "${E2E}/m08-groups.sh"
 # The milestone 8b group (H1 to H3) and its self-tests. It uses the helpers of the three files above.
 # shellcheck source=hack/e2e/m08b-groups.sh
 source "${E2E}/m08b-groups.sh"
+# The milestone 9 group (finalizer, f0 to f9) and its self-tests. It uses the helpers of the four files above.
+# shellcheck source=hack/e2e/m09-groups.sh
+source "${E2E}/m09-groups.sh"
 
 # Sourcing the file (for a dry run of its helpers) defines the functions without running anything.
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

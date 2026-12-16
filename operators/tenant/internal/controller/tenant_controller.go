@@ -40,6 +40,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"k8s.io/client-go/tools/events"
@@ -69,6 +70,9 @@ type Reconciler struct {
 	Recorder events.EventRecorder
 	// Resync is how long a settled Tenant waits before its next pass; zero means DefaultResync.
 	Resync time.Duration
+	// DeletionBlockedAfter is how long a deletion waits before TenantReady says DeletionBlocked;
+	// zero means DefaultDeletionBlockedAfter.
+	DeletionBlockedAfter time.Duration
 
 	watches *watchSet
 
@@ -78,11 +82,13 @@ type Reconciler struct {
 	unknownFeaturesLogged map[string]loggedGeneration
 }
 
-// +kubebuilder:rbac:groups=tlm.quantaspace.com,resources=tenants,verbs=get;list;watch
+// +kubebuilder:rbac:groups=tlm.quantaspace.com,resources=tenants,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=tlm.quantaspace.com,resources=tenants/status,verbs=get;patch
 // +kubebuilder:rbac:groups=tlm.quantaspace.com,resources=tenants/finalizers,verbs=update
 // +kubebuilder:rbac:groups=tlm.quantaspace.com,resources=serviceblueprints,verbs=get;list;watch
-// +kubebuilder:rbac:groups=tlm.quantaspace.com,resources=extendednamespaces,verbs=get;list;watch;create;patch
+// +kubebuilder:rbac:groups=tlm.quantaspace.com,resources=extendednamespaces,verbs=get;list;watch;create;patch;delete
+// The finalizer reads tenant-<t> live through the APIReader, so no namespace informer starts.
+// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes;backendtlspolicies,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups=apps,resources=deployments;statefulsets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
@@ -100,8 +106,20 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	// No ExtendedNamespace or child is written before the finalizer is stored.
+	if t.DeletionTimestamp.IsZero() && !controllerutil.ContainsFinalizer(t, tlmv1alpha1.TenantFinalizer) {
+		if _, err := r.setFinalizer(ctx, t, true); err != nil {
+			return ctrl.Result{}, err
+		}
+		if t.DeletionTimestamp.IsZero() && !controllerutil.ContainsFinalizer(t, tlmv1alpha1.TenantFinalizer) {
+			return ctrl.Result{}, nil // gone or re-created; its own events queue it again
+		}
+	}
 	if !t.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, nil
+		if !controllerutil.ContainsFinalizer(t, tlmv1alpha1.TenantFinalizer) {
+			return ctrl.Result{}, nil
+		}
+		return r.finalize(ctx, t)
 	}
 
 	bps := &tlmv1alpha1.ServiceBlueprintList{}
@@ -571,8 +589,13 @@ func (r *Reconciler) logUnknownFeatures(ctx context.Context, t *tlmv1alpha1.Tena
 
 // event records a normal Tenant event. The note must never hold a value from a Secret or spec.admin.
 func (r *Reconciler) event(t *tlmv1alpha1.Tenant, reason, action, note string) {
+	r.eventOf(t, corev1.EventTypeNormal, reason, action, note)
+}
+
+// eventOf records a Tenant event of eventType, with the same rule for the note as event.
+func (r *Reconciler) eventOf(t *tlmv1alpha1.Tenant, eventType, reason, action, note string) {
 	if r.Recorder != nil {
-		r.Recorder.Eventf(t, nil, corev1.EventTypeNormal, reason, action, "%s", note)
+		r.Recorder.Eventf(t, nil, eventType, reason, action, "%s", note)
 	}
 }
 

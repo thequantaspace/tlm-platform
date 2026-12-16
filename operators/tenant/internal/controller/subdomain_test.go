@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"slices"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -81,7 +82,7 @@ var _ = Describe("subdomain owner rule", func() {
 
 		By("deleting the holder gives the host to the next claimant with no edit to it")
 		generation := getTenant(younger.Name).Generation
-		Expect(k8sClient.Delete(ctx, older)).To(Succeed())
+		deleteTenant(older.Name)
 		getRoute(youngerNS, bp.Name)
 		expectCond(younger.Name, tlmv1alpha1.TenantConditionIngressReady, metav1.ConditionFalse, ingress.ReasonRoutePending)
 		Eventually(func() string { return getTenant(younger.Name).Status.URL }, timeout, interval).
@@ -99,8 +100,8 @@ var _ = Describe("subdomain owner rule", func() {
 			if first.CreationTimestamp.Equal(&second.CreationTimestamp) {
 				return true
 			}
-			Expect(k8sClient.Delete(ctx, second)).To(Succeed())
-			Expect(k8sClient.Delete(ctx, first)).To(Succeed())
+			deleteTenant(second.Name)
+			deleteTenant(first.Name)
 			return false
 		}, timeout, interval).Should(BeTrue())
 		expectConflict(second.Name, first.Name)
@@ -153,9 +154,10 @@ var _ = Describe("subdomain owner rule", func() {
 
 		Eventually(func() error {
 			t := getTenant(first.Name)
-			t.Finalizers = nil
+			t.Finalizers = slices.DeleteFunc(t.Finalizers, func(f string) bool { return f == "example.test/hold" })
 			return k8sClient.Update(ctx, t)
 		}, timeout, interval).Should(Succeed())
+		deleteTenant(first.Name)
 		expectCond(second.Name, tlmv1alpha1.TenantConditionIngressReady, metav1.ConditionFalse, ingress.ReasonRoutePending)
 		expectConflict(third.Name, second.Name)
 	})

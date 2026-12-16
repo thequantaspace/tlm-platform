@@ -40,7 +40,7 @@ The root domain, for example `slack.com`, comes from operator config through a f
 
 ## Status
 
-- `phase`: Pending, Provisioning, Ready, Degraded or Deleting. It's Ready exactly when the TenantReady condition is True.
+- `phase`: Pending, Provisioning, Ready, Degraded or Deleting. It's Ready exactly when the TenantReady condition is True, and Deleting while the finalizer runs (see Deletion).
 - `url`: for example `https://anthropic.slack.com`
 - `services[]`: name, ready replicas, desired replicas
 - `adminProvisioned`, `invitationSent` and `adminActivated` (bools), so each onboarding step runs only once. `adminActivated` never goes back to false.
@@ -50,7 +50,7 @@ The root domain, for example `slack.com`, comes from operator config through a f
   - NamespaceReady
   - `<Blueprint>ServiceReady`, one per applicable blueprint. The name is the blueprint name in PascalCase, split on `-` and `.`, followed by `ServiceReady`: `auth` gives `AuthServiceReady`, `video-calls` gives `VideoCallsServiceReady`, and `realtime-gateway` gives `RealtimeGatewayServiceReady`. The api package's `ServiceReadyConditionType(blueprintName)` builds these names.
   - IngressReady
-  - TenantReady, True only when NamespaceReady, every `<Blueprint>ServiceReady` and IngressReady are all True.
+  - TenantReady, True only when NamespaceReady, every `<Blueprint>ServiceReady` and IngressReady are all True. Once the Tenant has a `deletionTimestamp`, TenantReady is False with reason `Deleting`, or `DeletionBlocked` once the deletion has waited longer than `--deletion-blocked-after`, and NamespaceReady is False with reason `Deleting`. Neither is a failure reason, so `phase` is Deleting, not Degraded.
   - AdminProvisioned, written only by the onboarding controller. TenantReady and `phase` never look at it, so a failing bootstrap leaves the Tenant Ready.
 
     | Status | Reason | When |
@@ -71,7 +71,7 @@ The root domain, for example `slack.com`, comes from operator config through a f
 
 ## Reconcile flow
 
-1. Add the finalizer if it's missing.
+1. Add the finalizer `tlm.quantaspace.com/cleanup` if it's missing, with a merge patch under an optimistic lock, as field owner `tlm-tenant-operator`. We write no ExtendedNamespace or child before the finalizer is stored. On a conflict we re-read and retry, so every other finalizer is kept. A Tenant that lacks it, such as one created before milestone 9, gets it on its next pass, at most the 5-minute resync. A Tenant with a `deletionTimestamp` runs the Deletion steps below instead of steps 2 to 9.
 2. Create the `ExtendedNamespace` CR for `tenant-<name>`. Wait until the extended namespace operator reports it Ready, with the prerequisites and certificates in place.
 3. List all `ServiceBlueprint` objects and resolve which apply to this tenant. A blueprint applies when the plan is eligible, the `tenantSelector` matches, and the feature is enabled, either by the tenant's own `features.<name>.enabled` or by the blueprint's `defaultEnablement`.
 4. Build the dependency graph from `dependsOn`, and reject cycles.
@@ -104,11 +104,22 @@ The steps are smoke_check, `provisionAdmin`, `inviteAdmin`, then `adminStatus` p
 
 ## Deletion
 
-The finalizer deletes the ExtendedNamespace CR, which removes the namespace, waits for it to be gone, and then removes the finalizer.
+The finalizer deletes the ExtendedNamespace CR, which removes the namespace, waits for it to be gone, and then removes the finalizer. We let the namespace delete remove everything inside it, child CRs, routes and Secrets alike, rather than walk the children in order: each app's operator runs its own uninstall finalizer there. Each pass of the finalizer reads persisted state only, so a restarted operator resumes at the right step:
+
+1. Read the ExtendedNamespace `<name>` live. If another owner controls it (NamespaceConflict, or one the garbage collector already orphaned), we leave it, and the cleanup is done. If this Tenant controls it (same UID) and the Tenant carries the `orphan` finalizer (`kubectl delete --cascade=orphan`), we delete nothing and wait: the garbage collector removes our owner reference and then the `orphan` finalizer, and the ExtendedNamespace and `tenant-<name>` stay, as the user asked. Otherwise, if it isn't being deleted yet, we delete it with `propagationPolicy: Foreground` and a UID precondition. The Namespace's owner reference has `blockOwnerDeletion`, so the ExtendedNamespace stays, with the `foregroundDeletion` finalizer, until `tenant-<name>` is gone. While it is being deleted, we wait.
+2. Once the ExtendedNamespace is gone, read the Namespace `tenant-<name>` live. While it exists with an owner reference to an ExtendedNamespace named `<name>`, we wait. This covers an ExtendedNamespace someone else deleted in the background. A namespace that's gone, or not ours, ends the wait.
+3. While we wait, write `phase: Deleting`, TenantReady False with reason `Deleting` and the message `deleting: waiting for <what>`, and NamespaceReady False with reason `Deleting`, carrying the ExtendedNamespace's `Terminating` message. Every other condition, `services[]` and `url` stay as they were. After `--deletion-blocked-after` (default 10m) the TenantReady reason becomes `DeletionBlocked`. We write status only on change.
+4. Once the wait is over, remove our finalizer with a merge patch under an optimistic lock. If another finalizer still holds the Tenant, we first write TenantReady `deleting: cleanup complete; waiting for finalizers <names>` and NamespaceReady `cleanup complete`, so the status doesn't name a wait that is over. A conflict re-reads the Tenant, and a Tenant that is already gone is no error. When our own patch removed the finalizer, we observe `tlm_tenant_deletion_duration_seconds`, emit `DeletionCompleted` and log `tenant cleanup finished`.
+
+While it waits, the finalizer comes back every 10 seconds, and the ExtendedNamespace's own events wake it earlier. It writes no ExtendedNamespace spec, child CR, route or Secret, and the onboarding controller calls no hook once the `deletionTimestamp` is set. We never remove another controller's finalizer: a stuck child holds the Tenant in `DeletionBlocked` until a person fixes its operator (`docs/architecture.md`, "Stuck deletion"). We don't wait for PersistentVolumes, because a `Retain` StorageClass keeps them by design.
+
+Events, each on a persisted transition, so a restart repeats none: `DeletionStarted` (Normal) when the stored phase first becomes Deleting, `DeletionBlocked` (Warning) when the stored TenantReady reason first becomes `DeletionBlocked`, and `DeletionCompleted` (Normal).
+
+While the holder of a subdomain is deleting, it still holds the host, so the next claimant takes it over only when the holder Tenant is gone, after its namespace is gone (ADR 0001 decision 42). A Tenant created during the teardown with the same subdomain is rejected by the webhook as a duplicate.
 
 ## RBAC
 
-Tenants and their status, ServiceBlueprints (read only), ExtendedNamespaces and HTTPRoutes (`gateway.networking.k8s.io`). The operator has no cluster-wide Secret access, because that would reach the root CA key in `platform-pki`. A ClusterRole, `tlm-tenant-operator-tenant-secrets`, with `get`, `create`, `patch` and `delete` on Secrets and no `list` or `watch`, is bound only inside tenant namespaces, by a RoleBinding the extended namespace operator creates (ADR 0001 decision 45). That covers the generated Secrets and `tlm-admin-invite`. For child CRs, the operator needs create, update, delete and watch on each target API group, which is `nexus.quantaspace.com` by default. Adopters who register kinds in their own group grant that through an extra ClusterRole bound to the operator's service account. Permissions for Deployments, Services, HPAs and PDBs belong to the Helm operators.
+Tenants and their status, ServiceBlueprints (read only), ExtendedNamespaces and HTTPRoutes (`gateway.networking.k8s.io`). The finalizer adds three verbs: `patch` on `tenants`, to add and remove it (no `update`), `delete` on `extendednamespaces`, and `get` on core `namespaces`, read live, with no `list` or `watch`, so no namespace informer starts. The operator has no cluster-wide Secret access, because that would reach the root CA key in `platform-pki`. A ClusterRole, `tlm-tenant-operator-tenant-secrets`, with `get`, `create`, `patch` and `delete` on Secrets and no `list` or `watch`, is bound only inside tenant namespaces, by a RoleBinding the extended namespace operator creates (ADR 0001 decision 45). That covers the generated Secrets and `tlm-admin-invite`. For child CRs, the operator needs create, update, delete and watch on each target API group, which is `nexus.quantaspace.com` by default. Adopters who register kinds in their own group grant that through an extra ClusterRole bound to the operator's service account. Permissions for Deployments, Services, HPAs and PDBs belong to the Helm operators.
 
 ## Service CRs
 

@@ -37,6 +37,9 @@ const (
 	siteURL = "https://acme.example.test"
 )
 
+// alphaServiceReady is the condition type of a service named alpha.
+const alphaServiceReady = "AlphaServiceReady"
+
 func ens(generation int64, ready *metav1.Condition) *tlmv1alpha1.ExtendedNamespace {
 	e := &tlmv1alpha1.ExtendedNamespace{}
 	e.Generation = generation
@@ -74,6 +77,8 @@ func TestNamespaceCondition(t *testing.T) {
 			metav1.ConditionFalse, ReasonNamespaceFailed, "ExtendedNamespace acme: NamespaceConflict: detail"},
 		{"ApplyFailed", ens(1, ensReady(metav1.ConditionFalse, tlmv1alpha1.ExtendedNamespaceReasonApplyFailed, 1)),
 			metav1.ConditionFalse, ReasonNamespaceFailed, "ExtendedNamespace acme: ApplyFailed: detail"},
+		{"Terminating", ens(2, ensReady(metav1.ConditionFalse, tlmv1alpha1.ExtendedNamespaceReasonTerminating, 2)),
+			metav1.ConditionFalse, ReasonDeleting, "ExtendedNamespace acme: detail"},
 		{"APIServerEndpointsUnavailable", ens(1, ensReady(metav1.ConditionFalse, "APIServerEndpointsUnavailable", 1)),
 			metav1.ConditionFalse, ReasonNamespaceFailed, "ExtendedNamespace acme: APIServerEndpointsUnavailable: detail"},
 	}
@@ -179,6 +184,7 @@ func TestIsFailure(t *testing.T) {
 		ReasonNamespaceNotReady, ReasonServicesNotReady, ReasonIngressNotReady,
 		readiness.ReasonServiceReady, readiness.ReasonConditionNotTrue, readiness.ReasonWorkloadsNotReady,
 		ingress.ReasonNoIngressPaths, ingress.ReasonRouteAccepted, ingress.ReasonRoutePending, ingress.ReasonBackendTLSPolicyPending,
+		ReasonDeleting, ReasonDeletionBlocked,
 	}
 	for _, r := range failures {
 		t.Run("failure "+r, func(t *testing.T) { NewWithT(t).Expect(IsFailure(r)).To(BeTrue()) })
@@ -204,7 +210,7 @@ func TestApply(t *testing.T) {
 			Conditions: []metav1.Condition{
 				{Type: tlmv1alpha1.TenantConditionAdminProvisioned, Status: metav1.ConditionTrue, Reason: "Done", LastTransitionTime: old},
 				{Type: "GoneServiceReady", Status: metav1.ConditionFalse, Reason: "X", LastTransitionTime: old},
-				{Type: "AlphaServiceReady", Status: metav1.ConditionTrue, Reason: "Old", LastTransitionTime: old, ObservedGeneration: 1},
+				{Type: alphaServiceReady, Status: metav1.ConditionTrue, Reason: "Old", LastTransitionTime: old, ObservedGeneration: 1},
 				{Type: "CustomThing", Status: metav1.ConditionTrue, Reason: "Keep", LastTransitionTime: old},
 				{Type: tlmv1alpha1.TenantConditionNamespaceReady, Status: metav1.ConditionTrue, Reason: ReasonNamespaceReady, LastTransitionTime: old},
 			},
@@ -231,7 +237,7 @@ func TestApply(t *testing.T) {
 		g.Expect(custom).NotTo(BeNil())
 		g.Expect(custom.Reason).To(Equal("Keep"))
 
-		alphaCond := meta.FindStatusCondition(st.Conditions, "AlphaServiceReady")
+		alphaCond := meta.FindStatusCondition(st.Conditions, alphaServiceReady)
 		g.Expect(alphaCond.Reason).To(Equal(readiness.ReasonServiceReady))
 		g.Expect(alphaCond.ObservedGeneration).To(Equal(int64(2)))
 		g.Expect(alphaCond.LastTransitionTime).To(Equal(old), "status unchanged keeps lastTransitionTime")
@@ -277,7 +283,7 @@ func TestApply(t *testing.T) {
 		st := prior()
 		Apply(&st, Inputs{Generation: 2, Namespace: nsCond(true), Ingress: ingCond(true)}, siteURL)
 		g.Expect(st.Services).To(BeNil())
-		g.Expect(meta.FindStatusCondition(st.Conditions, "AlphaServiceReady")).To(BeNil())
+		g.Expect(meta.FindStatusCondition(st.Conditions, alphaServiceReady)).To(BeNil())
 		g.Expect(meta.FindStatusCondition(st.Conditions, tlmv1alpha1.TenantConditionAdminProvisioned)).NotTo(BeNil())
 	})
 
@@ -291,4 +297,32 @@ func TestApply(t *testing.T) {
 		Apply(&st, Inputs{Generation: 4, Namespace: nsCond(true), Ingress: ingCond(false)}, siteURL)
 		g.Expect(st.Phase).To(Equal(tlmv1alpha1.TenantPhaseProvisioning))
 	})
+}
+
+func TestApplyDeleting(t *testing.T) {
+	g := NewWithT(t)
+	old := metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	svcCond := metav1.Condition{Type: alphaServiceReady, Status: metav1.ConditionTrue, Reason: "ServiceReady", LastTransitionTime: old, ObservedGeneration: 1}
+	admin := metav1.Condition{Type: tlmv1alpha1.TenantConditionAdminProvisioned, Status: metav1.ConditionTrue, Reason: "Done", LastTransitionTime: old}
+	st := tlmv1alpha1.TenantStatus{
+		Phase: tlmv1alpha1.TenantPhaseReady, URL: siteURL, ObservedGeneration: 1, AdminProvisioned: true,
+		Services:   []tlmv1alpha1.ServiceStatus{{Name: alpha, ReadyReplicas: 1, DesiredReplicas: 1}},
+		Conditions: []metav1.Condition{svcCond, admin, Condition(tlmv1alpha1.TenantConditionTenantReady, true, ReasonTenantReady, "ok", 1)},
+	}
+	ns := Condition(tlmv1alpha1.TenantConditionNamespaceReady, false, ReasonDeleting, "ExtendedNamespace acme: terminating", 2)
+
+	ApplyDeleting(&st, ns, ReasonDeletionBlocked, "deleting: waiting", 2)
+
+	g.Expect(st.Phase).To(Equal(tlmv1alpha1.TenantPhaseDeleting))
+	g.Expect(st.ObservedGeneration).To(Equal(int64(2)))
+	tr := meta.FindStatusCondition(st.Conditions, tlmv1alpha1.TenantConditionTenantReady)
+	g.Expect(tr.Status).To(Equal(metav1.ConditionFalse))
+	g.Expect(tr.Reason).To(Equal(ReasonDeletionBlocked))
+	g.Expect(tr.Message).To(Equal("deleting: waiting"))
+	g.Expect(meta.FindStatusCondition(st.Conditions, tlmv1alpha1.TenantConditionNamespaceReady).Reason).To(Equal(ReasonDeleting))
+	g.Expect(*meta.FindStatusCondition(st.Conditions, alphaServiceReady)).To(Equal(svcCond))
+	g.Expect(*meta.FindStatusCondition(st.Conditions, tlmv1alpha1.TenantConditionAdminProvisioned)).To(Equal(admin))
+	g.Expect(st.URL).To(Equal(siteURL))
+	g.Expect(st.Services).To(HaveLen(1))
+	g.Expect(st.AdminProvisioned).To(BeTrue())
 }

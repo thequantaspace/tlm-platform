@@ -304,7 +304,8 @@ hd_setup() {
   note "## a clean slate: ${HD_TENANT} of an earlier run"
   if k get tenant "${HD_TENANT}" >/dev/null 2>&1; then
     cmd "k delete tenant ${HD_TENANT} --wait=false"
-    wait_until 300 "namespace tenant-${HD_TENANT} gone" bash -c "! kubectl --context ${CONTEXT} get namespace tenant-${HD_TENANT} >/dev/null 2>&1"
+    wait_until 300 "namespace tenant-${HD_TENANT} gone" bash -c "! kubectl --context ${CONTEXT} get namespace tenant-${HD_TENANT} >/dev/null 2>&1" \
+    && wait_until 60 "Tenant ${HD_TENANT} gone" tenant_absent "${HD_TENANT}"
   fi
   M8_DOC[${HD_TENANT}]="$(hd_tenant_doc "${HD_TENANT}")"
   doc "${HD_TENANT}.json" "${M8_DOC[${HD_TENANT}]}"
@@ -542,7 +543,8 @@ hd_teardown() {
     check "AC H1" "$(basename "${f}"): no admin email or name, token or password" $?
   done
   cmd "k delete tenant ${HD_TENANT} --wait=false --ignore-not-found"
-  wait_until 300 "namespace tenant-${HD_TENANT} gone" bash -c "! kubectl --context ${CONTEXT} get namespace tenant-${HD_TENANT} >/dev/null 2>&1"
+  wait_until 300 "namespace tenant-${HD_TENANT} gone" bash -c "! kubectl --context ${CONTEXT} get namespace tenant-${HD_TENANT} >/dev/null 2>&1" \
+    && wait_until 60 "Tenant ${HD_TENANT} gone" tenant_absent "${HD_TENANT}"
   check "setup" "Tenant ${HD_TENANT} and its namespace are gone" $?
 }
 

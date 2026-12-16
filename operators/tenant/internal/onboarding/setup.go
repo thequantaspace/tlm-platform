@@ -63,12 +63,12 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Complete(r)
 }
 
-// onboardingRelevant admits creates, and updates that change the generation (the AdminProvisioned
+// onboardingRelevant admits creates, deletes (Reconcile then drops the Tenant's metric series), and updates that change the generation (the AdminProvisioned
 // condition then reports the new one), TenantReady's status, the resend annotation or an onboarding
 // flag. Label and other metadata changes don't concern the bootstrap.
 var onboardingRelevant = predicate.Funcs{
 	CreateFunc:  func(event.CreateEvent) bool { return true },
-	DeleteFunc:  func(event.DeleteEvent) bool { return false },
+	DeleteFunc:  func(event.DeleteEvent) bool { return true },
 	GenericFunc: func(event.GenericEvent) bool { return true },
 	UpdateFunc: func(e event.UpdateEvent) bool {
 		oldT, ok1 := e.ObjectOld.(*tlmv1alpha1.Tenant)

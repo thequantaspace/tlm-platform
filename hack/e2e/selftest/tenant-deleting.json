@@ -1,0 +1,32 @@
+{
+  "apiVersion": "tlm.quantaspace.com/v1alpha1",
+  "kind": "Tenant",
+  "metadata": {
+    "name": "november",
+    "uid": "U9",
+    "creationTimestamp": "2026-12-14T10:00:00Z",
+    "deletionTimestamp": "2026-12-14T10:00:04Z",
+    "finalizers": ["e2e.tlm.quantaspace.com/m09-keep", "tlm.quantaspace.com/cleanup"],
+    "labels": {"e2e.tlm.quantaspace.com/m09": "true"},
+    "managedFields": [
+      {"manager": "tlm-e2e", "operation": "Apply", "time": "2026-12-14T10:00:00Z", "fieldsType": "FieldsV1",
+       "fieldsV1": {"f:metadata": {"f:finalizers": {"v:\"e2e.tlm.quantaspace.com/m09-keep\"": {}}}, "f:spec": {}}},
+      {"manager": "tlm-tenant-operator", "operation": "Update", "time": "2026-12-14T10:00:01Z", "fieldsType": "FieldsV1",
+       "fieldsV1": {"f:metadata": {"f:finalizers": {"v:\"tlm.quantaspace.com/cleanup\"": {}}}}},
+      {"manager": "tlm-tenant-operator", "operation": "Apply", "subresource": "status", "time": "2026-12-14T10:00:05Z", "fieldsType": "FieldsV1",
+       "fieldsV1": {"f:status": {"f:phase": {}}}}
+    ]
+  },
+  "spec": {
+    "subdomain": "november",
+    "plan": "free",
+    "admin": {"email": "november-admin-st@example.com", "firstName": "Ottoline", "lastName": "Farquhar"}
+  },
+  "status": {
+    "phase": "Deleting",
+    "conditions": [
+      {"type": "TenantReady", "status": "False", "reason": "Deleting", "message": "deleting: waiting for\n  ExtendedNamespace november"},
+      {"type": "NamespaceReady", "status": "False", "reason": "Deleting", "message": "ExtendedNamespace november: Terminating"}
+    ]
+  }
+}

@@ -24,7 +24,6 @@ import (
 	. "github.com/onsi/gomega"
 
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -105,7 +104,7 @@ var _ = Describe("Tenant controller", func() {
 			}
 			Expect(condOf(tenant, tlmv1alpha1.TenantConditionAdminProvisioned)).To(BeNil())
 			Expect(t.Status.AdminProvisioned || t.Status.InvitationSent || t.Status.AdminActivated).To(BeFalse())
-			Expect(t.Finalizers).To(BeEmpty())
+			Expect(t.Finalizers).To(Equal([]string{tlmv1alpha1.TenantFinalizer}))
 		})
 	})
 
@@ -502,7 +501,7 @@ var _ = Describe("Tenant controller", func() {
 	})
 
 	Describe("delete", func() {
-		It("sets owner references on everything it writes and does nothing for a deleted Tenant", func() {
+		It("sets owner references on everything it writes and does nothing for a Tenant that is gone", func() {
 			alpha := createBlueprint(unique(bpAlpha), routes(exactPath("/alpha")))
 			createTenant(newTenant(tenant, tlmv1alpha1.PlanFree))
 			namespaceReady(tenant)
@@ -517,10 +516,7 @@ var _ = Describe("Tenant controller", func() {
 				Expect(appliedByUs(o)).To(BeTrue(), o.GetName())
 			}
 
-			Expect(k8sClient.Delete(ctx, t)).To(Succeed())
-			Eventually(func() bool {
-				return apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: tenant}, &tlmv1alpha1.Tenant{}))
-			}, timeout, interval).Should(BeTrue())
+			deleteTenant(tenant)
 			res, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: tenant}})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(res).To(Equal(ctrl.Result{}))
