@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -69,6 +70,20 @@ func fetch(name string) *tlmv1alpha1.ExtendedNamespace {
 	en := &tlmv1alpha1.ExtendedNamespace{}
 	Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name}, en)).To(Succeed())
 	return en
+}
+
+// updateEN applies change to a fresh copy of the ExtendedNamespace and retries on a conflict,
+// since the controller writes the same object (its finalizer and status) while we change it.
+func updateEN(name string, change func(*tlmv1alpha1.ExtendedNamespace)) {
+	GinkgoHelper()
+	Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		en := &tlmv1alpha1.ExtendedNamespace{}
+		if err := k8sClient.Get(ctx, types.NamespacedName{Name: name}, en); err != nil {
+			return err
+		}
+		change(en)
+		return k8sClient.Update(ctx, en)
+	})).To(Succeed())
 }
 
 func readyOf(name string) *metav1.Condition {
@@ -351,9 +366,7 @@ var _ = Describe("ExtendedNamespace controller", func() {
 			before := resourceVersions(ns)
 
 			By("adding a service")
-			en := fetch(tenant)
-			en.Spec.Services = []string{svcEcho, svcWeb, svcAPI}
-			Expect(k8sClient.Update(ctx, en)).To(Succeed())
+			updateEN(tenant, func(en *tlmv1alpha1.ExtendedNamespace) { en.Spec.Services = []string{svcEcho, svcWeb, svcAPI} })
 			Eventually(func() error {
 				_, err := getCert(ns, svcAPI)
 				return err
@@ -367,9 +380,7 @@ var _ = Describe("ExtendedNamespace controller", func() {
 			}
 
 			By("removing a service")
-			en = fetch(tenant)
-			en.Spec.Services = []string{svcEcho, svcAPI}
-			Expect(k8sClient.Update(ctx, en)).To(Succeed())
+			updateEN(tenant, func(en *tlmv1alpha1.ExtendedNamespace) { en.Spec.Services = []string{svcEcho, svcAPI} })
 			Eventually(func() bool {
 				_, err := getCert(ns, svcWeb)
 				return apierrors.IsNotFound(err)
@@ -396,9 +407,7 @@ var _ = Describe("ExtendedNamespace controller", func() {
 			Expect(k8sClient.Create(ctx, foreignSA)).To(Succeed())
 			Expect(k8sClient.Create(ctx, foreignRole)).To(Succeed())
 
-			en := fetch(tenant)
-			en.Spec.Services = []string{svcEcho}
-			Expect(k8sClient.Update(ctx, en)).To(Succeed())
+			updateEN(tenant, func(en *tlmv1alpha1.ExtendedNamespace) { en.Spec.Services = []string{svcEcho} })
 
 			Eventually(func() bool {
 				return exists(&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: svcWeb}})
@@ -416,9 +425,7 @@ var _ = Describe("ExtendedNamespace controller", func() {
 			create(tenant, tlmv1alpha1.PlanFree)
 			expectReason(tenant, metav1.ConditionTrue, tlmv1alpha1.ExtendedNamespaceReasonReady)
 
-			en := fetch(tenant)
-			en.Spec.Plan = tlmv1alpha1.PlanSubscription
-			Expect(k8sClient.Update(ctx, en)).To(Succeed())
+			updateEN(tenant, func(en *tlmv1alpha1.ExtendedNamespace) { en.Spec.Plan = tlmv1alpha1.PlanSubscription })
 
 			Eventually(func(g Gomega) {
 				namespace := &corev1.Namespace{}
@@ -544,17 +551,13 @@ var _ = Describe("ExtendedNamespace controller", func() {
 			By("re-reconciling after an annotation touch without changing any child")
 			time.Sleep(time.Second)
 			before := resourceVersions(ns)
-			en := fetch(tenant)
-			en.Annotations = map[string]string{"example.test/touch": "1"}
-			Expect(k8sClient.Update(ctx, en)).To(Succeed())
+			updateEN(tenant, func(en *tlmv1alpha1.ExtendedNamespace) { en.Annotations = map[string]string{"example.test/touch": "1"} })
 			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: tenant}})
 			Expect(err).NotTo(HaveOccurred())
 			Consistently(func() map[string]string { return resourceVersions(ns) }, time.Second, interval).Should(Equal(before))
 
 			By("emptying both lists")
-			en = fetch(tenant)
-			en.Spec.MailEgress, en.Spec.OperatorAccess = nil, nil
-			Expect(k8sClient.Update(ctx, en)).To(Succeed())
+			updateEN(tenant, func(en *tlmv1alpha1.ExtendedNamespace) { en.Spec.MailEgress, en.Spec.OperatorAccess = nil, nil })
 			Eventually(func() bool { return exists(policy(ns, policyEgressMail)) }, timeout, interval).Should(BeFalse())
 			Eventually(func() bool { return exists(policy(ns, policyFromTenantOperator)) }, timeout, interval).Should(BeFalse())
 			Expect(exists(policy(ns, "default-deny"))).To(BeTrue())
@@ -729,9 +732,7 @@ var _ = Describe("ExtendedNamespace controller", func() {
 				RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: kindClusterRole, Name: "view"},
 			})).To(Succeed())
 
-			en := fetch(tenant)
-			en.Spec.Services = []string{svcEcho}
-			Expect(k8sClient.Update(ctx, en)).To(Succeed())
+			updateEN(tenant, func(en *tlmv1alpha1.ExtendedNamespace) { en.Spec.Services = []string{svcEcho} })
 
 			Eventually(func() error {
 				_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: tenant}})

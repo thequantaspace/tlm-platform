@@ -6,6 +6,12 @@ networking:
   disableDefaultCNI: true
   # Matches the pool in the Calico manifest.
   podSubnet: 192.168.0.0/16
+# The kubelet's default of 110 pods is too few for the full e2e run on one node: the earlier groups' Tenants,
+# the optional search service on each of them, and three more Tenants come to about 130 pods.
+kubeadmConfigPatches:
+  - |
+    kind: KubeletConfiguration
+    maxPods: 250
 nodes:
   - role: control-plane
     extraPortMappings:

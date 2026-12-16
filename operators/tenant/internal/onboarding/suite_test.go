@@ -22,6 +22,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -81,15 +82,35 @@ var _ = BeforeSuite(func() {
 })
 
 var _ = AfterSuite(func() {
+	// We stop the control plane first, so a failing check below can't leave etcd and
+	// kube-apiserver running.
+	cancel()
+	Expect(testEnv.Stop()).To(Succeed())
+
 	By("checking that no log line of any spec holds the admin's details, a token or a setup link")
 	out := logs.String()
-	Expect(out).To(ContainSubstring("onboarding step succeeded"), "the check saw the operator's logs")
+	if ranNoStep(out) {
+		// A focused run of specs that call no hook (NoProvisionHook, SecretConflict, an early
+		// resend) logs no step at all, so there is no step line to find. We still check that the
+		// controller's own lines reached the sink, and the full run checks for a step line.
+		By("skipping the step-line check: a focused run in which no onboarding step ran")
+		Expect(out).To(ContainSubstring(`"controller": "`+ControllerName+`"`), "the check saw the operator's logs")
+	} else {
+		Expect(out).To(ContainSubstring("onboarding step succeeded"), "the check saw the operator's logs")
+	}
 	for _, v := range []string{testAdmin.Email, testAdmin.FirstName, testAdmin.LastName, "someone-else", "tok-", "token="} {
 		Expect(out).NotTo(ContainSubstring(v), "a log line holds %q", v)
 	}
-	cancel()
-	Expect(testEnv.Stop()).To(Succeed())
 })
+
+// ranNoStep reports whether this run was narrowed to some specs and logged no onboarding step,
+// succeeded or failed. A full run always logs one.
+func ranNoStep(out string) bool {
+	suite, _ := GinkgoConfiguration()
+	focused := len(suite.FocusStrings) > 0 || len(suite.FocusFiles) > 0 || len(suite.SkipStrings) > 0 ||
+		len(suite.SkipFiles) > 0 || suite.LabelFilter != ""
+	return focused && !strings.Contains(out, "onboarding step ")
+}
 
 // operator is one run of the tenant operator's onboarding controller, in a manager of its own.
 type operator struct {

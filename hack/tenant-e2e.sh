@@ -14,7 +14,8 @@
 # limitations under the License.
 
 # End-to-end run of the tenant reconciler (milestone 6), its webhooks (milestone 7) and the admin bootstrap
-# (milestone 8, 8b) and the deletion cleanup behind the finalizer (milestone 9) on the kind cluster.
+# (milestone 8, 8b), the deletion cleanup behind the finalizer (milestone 9) and the onboarding of a new app
+# service with no TLM change (milestone 10) on the kind cluster.
 #
 # Usage: hack/tenant-e2e.sh [group ...]     or     hack/tenant-e2e.sh --self-test (offline helper tests)
 #   Groups, run in this order when none is given:
@@ -29,6 +30,11 @@
 #                                                    E2E_MILESTONE=m09-finalizer-cleanup)
 #   finalizer:<step,...> runs only those of f1 (deletion timeline), f2 (Helm and CNPG teardown logs), f3 (a stuck
 #   child), f4 (operator restart mid-deletion), f5 (host hand-over) and f6 (metrics, dashboard); f0 and f9 always run.
+#     search                                        (milestone 10, hack/e2e/m10-groups.sh: evidence 40 to 47 in
+#                                                    E2E_MILESTONE=m10-demo-and-docs)
+#   search:<step,...> runs only those of s1 (before registration), s2 (registration), s3 (per-tenant control,
+#   subscription), s7 (the app: sign-in, channels, messages, websocket, video, search, isolation; evidence 74 to 76
+#   and 79), s6 (metrics, dashboard), s4 (deletion) and s5 (unregistration); s0 and s9 always run.
 #   bootstrap:<step,...> runs only those bootstrap steps, named by evidence number (bootstrap:74,83), plus
 #   the steps they need: 70 and 72 always (the clean slate and the fixture Tenants), 73 for the setup links,
 #   and the steps whose Tenants or counters a later step reads (m8_select_steps). 82, 87 and the summary always run.
@@ -53,6 +59,8 @@
 #   finalizer only: E2E_FIN_UPGRADE (1; 0 skips the upgrade check), E2E_FIN_UPGRADE_TENANT, E2E_FIN_UPGRADE_SECONDS
 #   (360), the E2E_FIN_* contract names at the top of hack/e2e/m09-groups.sh, and the teardown collector's
 #   TEARDOWN_TIMEOUT_S (300) and MAX_ERRORS_PER_OBJECT (1)
+#   search only: E2E_SR_WAIT_SECONDS (300), E2E_M10_BASE (3f96228, the AC 3 diff base) and the E2E_SR_* contract
+#   names at the top of hack/e2e/m10-groups.sh
 #
 # Hygiene: the e2e reads Secrets only for their public ca.crt key (through a pipe, into a private temp file
 # or sha256sum), the webhook serving Secret's public tls.crt (its serial), and, for AC 22, the pg-auth-app
@@ -84,7 +92,7 @@ OBS_NS=platform-observability
 T1=acme   # deploy/samples/tenant-free.yaml
 T2=bravo  # hack/e2e/tenant-bravo.yaml
 ALL_GROUPS=(contract provision state traffic mtls observability idempotency isolation plan catalog drift testblueprints deletion
-  webhooks conflict bootstrap hardening finalizer)
+  webhooks conflict bootstrap hardening finalizer search)
 
 # AC 46: "<method> <path> <service>" for every routed path, then the video-calls paths.
 # AC 40: "<service> <path type> <path> <port>" for every rule the tenant's HTTPRoutes must hold (D33).
@@ -97,11 +105,13 @@ FREE_SERVICES=(auth messaging notification postgres realtime-gateway redis works
 ROUTE_CASES=("POST /login auth" "POST /setup auth" "GET /channels workspace" "POST /channels/abc/members workspace"
   "GET /members workspace" "POST /messages messaging" "GET /channels/abc/messages messaging" "GET /ws realtime-gateway")
 VIDEO_CASES=("POST /rooms video-calls" "GET /rooms/abc video-calls")
-# AC 46, 52: the answer each routed case must get, as "<code>/<source>" (answer_src). A stub answers
-# "501/<service>". Since M8, auth implements POST /setup, and our body-less POST is a made-up token:
-# 400 {"error":"invalid_token"} (nexus docs/auth.md, M8 AC 25). Envoy never writes that body.
-declare -A ROUTE_ANSWER=(["POST /setup"]="400/error=invalid_token")
-route_want() { local w="${ROUTE_ANSWER["$1 $2"]:-}"; printf '%s\n' "${w:-501/$3}"; }   # <method> <path> <service>
+# AC 46, 52: the answer each routed case must get, as "<code>/<service>": the status code and the service the
+# X-Nexus-Service response header names (answer_src). Since M10 every Nexus service checks a JWT before anything
+# else, so our anonymous request gets 401 from the service that owns the path. auth's POST /login and POST /setup
+# take no JWT: our body-less POSTs get 400 (invalid_request and invalid_token). Envoy never sends the header.
+declare -A ROUTE_ANSWER=(["POST /login"]="400/auth" ["POST /setup"]="400/auth")
+route_want() { local w="${ROUTE_ANSWER["$1 $2"]:-}"; printf '%s\n' "${w:-401/$3}"; }   # <method> <path> <service>
+route_code() { local w; w="$(route_want "$@")"; printf '%s\n' "${w%%/*}"; }            # the code alone
 # AC 47 and 48: Envoy must answer these itself with 404.
 UNKNOWN_CASES=("GET /nope" "GET /channels/abc")
 INTERNAL_CASES=("GET /validate" "POST /users" "POST /publish" "GET /healthz" "GET /metrics")
@@ -355,9 +365,9 @@ extract_ca() {
   [[ -s "${CA_FILE}" ]]
 }
 
-# gw <subdomain> <method> <path>: one request through the Gateway. Sets GW_CODE, GW_SVC and GW_UPSTREAM.
-# GW_UPSTREAM is yes when Envoy forwarded the request (x-envoy-upstream-service-time), so a 404 with "no"
-# came from Envoy itself.
+# gw <subdomain> <method> <path>: one request through the Gateway. Sets GW_CODE, GW_SVC (the X-Nexus-Service
+# header, answer_src) and GW_UPSTREAM. GW_UPSTREAM is yes when Envoy forwarded the request
+# (x-envoy-upstream-service-time), so a 404 with "no" came from Envoy itself.
 gw() {
   local host="$1.${ROOT_DOMAIN}" data=()
   [[ "$2" == POST ]] && data=(-d '')
@@ -365,17 +375,17 @@ gw() {
     "$2" "${data[*]:+ -d ''}" "${host}" "${host}" "$3" >>"${EV}"
   GW_CODE="$(curl -sS -X "$2" "${data[@]}" --max-time 15 --cacert "${CA_FILE}" --resolve "${host}:443:127.0.0.1" \
     -D "${TMP}/h" -o "${TMP}/b" -w '%{http_code}' "https://${host}$3" 2>"${TMP}/e")" || GW_CODE="curl-error"
-  GW_SVC="$(answer_src "${TMP}/b")"
+  GW_SVC="$(answer_src "${TMP}/h")"
   if grep -qi '^x-envoy-upstream-service-time:' "${TMP}/h" 2>/dev/null; then GW_UPSTREAM=yes; else GW_UPSTREAM=no; fi
-  note "  -> ${GW_CODE} upstream=${GW_UPSTREAM} body=$(head -c 200 "${TMP}/b" 2>/dev/null | tr -d '\n') $(head -c 200 "${TMP}/e" | tr -d '\n')"
+  note "  -> ${GW_CODE} x-nexus-service=${GW_SVC:--} upstream=${GW_UPSTREAM} body=$(head -c 200 "${TMP}/b" 2>/dev/null | tr -d '\n') $(head -c 200 "${TMP}/e" | tr -d '\n')"
 }
 
 # answer_is <want> <code> <headers file>: <want> is an exact status code, or envoy5xx: a 5xx that Envoy produced
-# itself (no x-envoy-upstream-service-time header). 501 never counts as envoy5xx: it is the stubs' own answer,
-# and a 5?? glob would accept it.
+# itself: no x-envoy-upstream-service-time header and no X-Nexus-Service header. A service's own 5xx (503
+# unavailable) always names the service, so it never counts.
 answer_is() {
   if [[ "$1" == envoy5xx ]]; then
-    [[ "$2" =~ ^5[0-9][0-9]$ && "$2" != 501 ]] && ! grep -qi '^x-envoy-upstream-service-time:' "$3" 2>/dev/null
+    [[ "$2" =~ ^5[0-9][0-9]$ ]] && ! grep -qi '^x-envoy-upstream-service-time:' "$3" 2>/dev/null && [[ -z "$(answer_src "$3")" ]]
   else
     [[ "$2" == "$1" ]]
   fi
@@ -390,41 +400,49 @@ gw_is() { # gw_is <subdomain> <method> <path> <code|envoy5xx>: one request, for 
   answer_is "$4" "${code}" "${h}"
 }
 
-expect_501() { # expect_501 <AC> <subdomain> <method> <path> <service>
+expect_answer() { # expect_answer <AC> <subdomain> <method> <path> <service>: route_want's answer, once
+  local want
+  want="$(route_want "$3" "$4" "$5")"
   gw "$2" "$3" "$4"
-  [[ "${GW_CODE}" == 501 && "${GW_SVC}" == "$5" ]]
-  check "$1" "$3 https://$2.${ROOT_DOMAIN}$4 gives 501 from $5" $? "got ${GW_CODE} service=${GW_SVC:-none}"
+  [[ "${GW_CODE}/${GW_SVC}" == "${want}" ]]
+  check "$1" "$3 https://$2.${ROOT_DOMAIN}$4 gives ${want%%/*} from $5 (X-Nexus-Service)" $? "got ${GW_CODE} service=${GW_SVC:-none}"
 }
 
-# gw_answer <subdomain> <method> <path>: prints "<code>/<service from the JSON body, or ->". Not recorded.
+# gw_answer <subdomain> <method> <path>: prints "<code>/<X-Nexus-Service, or ->". Not recorded.
 gw_answer() {
   local host="$1.${ROOT_DOMAIN}" data=() code svc f="${TMP}/answer.${BASHPID}"
   [[ "$2" == POST ]] && data=(-d '')
-  code="$(curl -s -o "${f}" -X "$2" "${data[@]}" --max-time 10 --cacert "${CA_FILE}" --resolve "${host}:443:127.0.0.1" \
+  : >"${f}.h"
+  code="$(curl -s -o "${f}" -D "${f}.h" -X "$2" "${data[@]}" --max-time 10 --cacert "${CA_FILE}" --resolve "${host}:443:127.0.0.1" \
     -w '%{http_code}' "https://${host}$3")"
-  svc="$(answer_src "${f}")"
+  svc="$(answer_src "${f}.h")"
   echo "${code:-000}/${svc:--}"
 }
 
-# answer_src <body file>: who wrote a JSON answer. A stub names itself ("service"); an implemented handler
-# gives "error=<code>". Prints nothing for an empty or non-JSON body (Envoy's own answers).
-answer_src() { jq -r '.service // (if (.error|type)=="string" then "error=" + .error else empty end)' "$1" 2>/dev/null; }
+# answer_src <headers file>: the service that answered: the X-Nexus-Service header of the last response in a
+# curl -D dump (every Nexus service sets it on every answer, M10). Prints nothing when it is absent: Envoy's own
+# answers (404 for an unrouted path, 5xx) never carry it.
+answer_src() {
+  tr -d '\r' <"$1" 2>/dev/null | awk 'toupper($0) ~ /^HTTP\// { s = "" }
+    { i = index($0, ":"); if (i > 1 && tolower(substr($0, 1, i - 1)) == "x-nexus-service") { v = substr($0, i + 1); gsub(/^[ \t]+|[ \t]+$/, "", v); s = v } }
+    END { if (s != "") print s }'
+}
 
 # gw_correct <subdomain> <method> <path> <service> [want]: want defaults to route_want's answer for the case.
 gw_correct() { [[ "$(gw_answer "$1" "$2" "$3")" == "${5:-$(route_want "$2" "$3" "$4")}" ]]; }
 
-# expect_501_stable <AC> <subdomain> <method> <path> <service>: the first request may retry for up to 15s
+# expect_answer_stable <AC> <subdomain> <method> <path> <service>: the first request may retry for up to 15s
 # (the Gateway programs a new route shortly after TenantReady); after the first correct answer, every one of
 # the next 11 answers (one recorded with its body, then 10) must be that same answer. The correct answer is
-# route_want's: 501 from the stub <service>, or the real answer of a path the service implements (AC 46).
-expect_501_stable() {
+# route_want's: 401 from <service> for an anonymous call, or 400 from auth on its unauthenticated paths (AC 46).
+expect_answer_stable() {
   local answers=() a bad=0 first i want
   want="$(route_want "$3" "$4" "$5")"
   wait_until 15 "the first ${want} from $5 on $3 $4" gw_correct "$2" "$3" "$4" "$5" "${want}"
   first=$?
   gw "$2" "$3" "$4"
   [[ "${GW_CODE}/${GW_SVC}" == "${want}" ]] || bad=1
-  printf '$ %s\n' "for i in \$(seq 10); do curl -s -X $3 --cacert \"\$CA\" --resolve $2.${ROOT_DOMAIN}:443:127.0.0.1 https://$2.${ROOT_DOMAIN}$4; done   # code/source" >>"${EV}"
+  printf '$ %s\n' "for i in \$(seq 10); do curl -s -D - -X $3 --cacert \"\$CA\" --resolve $2.${ROOT_DOMAIN}:443:127.0.0.1 https://$2.${ROOT_DOMAIN}$4; done   # code/x-nexus-service" >>"${EV}"
   for i in $(seq 10); do
     a="$(gw_answer "$2" "$3" "$4")"
     answers+=("${a}")
@@ -435,15 +453,18 @@ expect_501_stable() {
   check "$1" "$3 https://$2.${ROOT_DOMAIN}$4: ${want} from $5 within 15s, then 11 consecutive correct answers" $? "${answers[*]}"
 }
 
-# start_prober <subdomain> <file>: in a subshell, every 0.5s, POST /login and GET /members, one line per answer.
-# stop_prober ends it and waits for it, so no process outlives the group.
+# start_prober <subdomain> <file>: in a subshell, every 0.5s, POST /login and GET /members, one line per answer
+# (route_want's: 400 from auth, 401 from workspace; neither runs bcrypt). stop_prober ends it and waits for it,
+# so no process outlives the group.
 start_prober() {
+  local w_login w_members
+  w_login="$(route_want POST /login auth)" w_members="$(route_want GET /members workspace)"
   : >"$2"
   touch "${TMP}/prober.on"
   (
     while [[ -e "${TMP}/prober.on" ]]; do
-      echo "$(date -u +%T.%3N) POST /login want=501/auth got=$(gw_answer "$1" POST /login)"
-      echo "$(date -u +%T.%3N) GET /members want=501/workspace got=$(gw_answer "$1" GET /members)"
+      echo "$(date -u +%T.%3N) POST /login want=${w_login} got=$(gw_answer "$1" POST /login)"
+      echo "$(date -u +%T.%3N) GET /members want=${w_members} got=$(gw_answer "$1" GET /members)"
       sleep 0.5
     done >>"$2"
   ) &
@@ -585,6 +606,7 @@ scale_operator() {
 }
 
 cleanup() {
+  declare -F m10_cleanup >/dev/null && m10_cleanup
   declare -F m09_cleanup >/dev/null && m09_cleanup
   declare -F m08b_cleanup >/dev/null && m08b_cleanup
   declare -F m08_cleanup >/dev/null && m08_cleanup
@@ -905,10 +927,10 @@ group_traffic() {
   check_routes "${T2}" "${EXPECTED_RULES[@]}"
 
   local c m p s
-  note "## AC 46: each routed path reaches its service over mutual TLS (a stub's 501 with the service named in the body; auth's own 400 invalid_token on POST /setup since M8)"
+  note "## AC 46: each routed path reaches its service over mutual TLS (401 from the service named in X-Nexus-Service for an anonymous call; 400 from auth on POST /login and POST /setup)"
   for c in "${ROUTE_CASES[@]}" "${VIDEO_CASES[@]}"; do
     read -r m p s <<<"${c}"
-    expect_501_stable "AC 46" "${T1}" "${m}" "${p}" "${s}"
+    expect_answer_stable "AC 46" "${T1}" "${m}" "${p}" "${s}"
   done
   note "## AC 47: unknown paths"
   for c in "${UNKNOWN_CASES[@]}"; do read -r m p <<<"${c}"; expect_envoy_404 "AC 47" "${T1}" "${m}" "${p}"; done
@@ -934,10 +956,11 @@ group_traffic() {
   expect_envoy_404 "AC 49" nobody POST /login
 
   note "## AC 50: each host reaches only its own namespace (per-tenant /login counters)"
-  wait_until 15 "the first 501 on ${T2}/login" gw_correct "${T2}" POST /login auth
-  local q1 q2 a1 a2 b1 b2 i
-  q1="sum(http_requests_total{namespace=\"tenant-${T1}\",tenant=\"${T1}\",route=\"/login\",code=\"501\"}) or vector(0)"
-  q2="sum(http_requests_total{namespace=\"tenant-${T2}\",tenant=\"${T2}\",route=\"/login\",code=\"501\"}) or vector(0)"
+  local q1 q2 a1 a2 b1 b2 i lc
+  lc="$(route_code POST /login auth)"
+  wait_until 15 "the first ${lc} on ${T2}/login" gw_correct "${T2}" POST /login auth
+  q1="sum(http_requests_total{namespace=\"tenant-${T1}\",tenant=\"${T1}\",route=\"/login\",code=\"${lc}\"}) or vector(0)"
+  q2="sum(http_requests_total{namespace=\"tenant-${T2}\",tenant=\"${T2}\",route=\"/login\",code=\"${lc}\"}) or vector(0)"
   for t in "${T1}" "${T2}"; do
     wait_until 120 "a scrape of tenant-${t}" scraped_after "tenant-${t}" "$(date -u +%s)"
     a1="$(quiet "promq '${q1}'" | jq -r '.data.result[0].value[1]')"
@@ -948,7 +971,7 @@ group_traffic() {
     wait_until 120 "a scrape of tenant-${T2}" scraped_after "tenant-${T2}" "${t_req}"
     b1="$(quiet "promq '${q1}'" | jq -r '.data.result[0].value[1]')"
     b2="$(quiet "promq '${q2}'" | jq -r '.data.result[0].value[1]')"
-    note "  /login 501 counters: ${T1} ${a1} -> ${b1}, ${T2} ${a2} -> ${b2}"
+    note "  /login ${lc} counters: ${T1} ${a1} -> ${b1}, ${T2} ${a2} -> ${b2}"
     if [[ "${t}" == "${T1}" ]]; then
       awk -v a="${a1}" -v b="${b1}" -v c="${a2}" -v d="${b2}" 'BEGIN { exit !(b - a >= 3 && d == c) }'
     else
@@ -1005,23 +1028,23 @@ group_mtls() {
   wait_until 120 "the tenant operator pods to go" bash -c "[[ -z \"\$(kubectl --context ${CONTEXT} -n ${OP_NS} get pods -l ${OP_SELECTOR} -o name)\" ]]"
   cmd "k -n ${ns} patch backendtlspolicies auth --type=merge -p '{\"spec\":{\"validation\":{\"hostname\":\"${wrong}\"}}}'"
   # Pooled upstream connections keep the old validation for about 15s, so we keep sampling until Envoy
-  # itself answers 5xx (not the stub's 501), for up to 60s, and FAIL if it never does.
+  # itself answers 5xx (no service header, not forwarded), for up to 60s, and FAIL if it never does.
   wait_until 60 "POST /login to fail with a 5xx from Envoy" gw_is "${T1}" POST /login envoy5xx
   local poll=$?
   gw "${T1}" POST /login
   [[ "${poll}" -eq 0 ]] && answer_is envoy5xx "${GW_CODE}" "${TMP}/h"
   local ok=$?
-  check "AC 45" "with hostname ${wrong}, /login gives a 5xx from Envoy (not 501, not forwarded)" "${ok}" \
+  check "AC 45" "with hostname ${wrong}, /login gives a 5xx from Envoy (no X-Nexus-Service, not forwarded)" "${ok}" \
     "poll $([[ ${poll} -eq 0 ]] && echo saw || echo never saw) one in 60s; last answer ${GW_CODE} upstream=${GW_UPSTREAM}"
-  expect_501 "AC 45" "${T1}" GET /channels workspace   # the other services are unaffected
+  expect_answer "AC 45" "${T1}" GET /channels workspace   # the other services are unaffected
   scale_operator "${OPERATOR_REPLICAS}"
   wait_until 180 "the tenant operator Available" operator_available
   OPERATOR_SCALED_DOWN=0
   wait_until 120 "the operator to restore the auth hostname" \
     bash -c "[[ \"\$(kubectl --context ${CONTEXT} -n ${ns} get backendtlspolicies auth -o jsonpath='{.spec.validation.hostname}')\" == ${good} ]]"
   check "AC 45" "the tenant operator restored hostname ${good}" $?
-  wait_until 90 "POST /login to give 501 again" gw_is "${T1}" POST /login 501
-  expect_501 "AC 45" "${T1}" POST /login auth
+  wait_until 90 "POST /login to give $(route_code POST /login auth) again" gw_is "${T1}" POST /login "$(route_code POST /login auth)"
+  expect_answer "AC 45" "${T1}" POST /login auth
   return 0
 }
 
@@ -1036,12 +1059,12 @@ group_observability() {
   t_req="$(date -u +%s)"
   wait_until 120 "a scrape of tenant-${T1} after the requests" scraped_after "tenant-${T1}" "${t_req}"
 
-  note "## AC 52: http_requests_total{tenant=\"${T1}\"} by service and route: code 501 from each stub, 400 from auth's POST /setup (M8)"
+  note "## AC 52: http_requests_total{tenant=\"${T1}\"} by service and route: code 401 from each JWT-protected path, 400 from auth's POST /login and POST /setup"
   res="$(cmd "promq 'sum by (service, route, code) (http_requests_total{namespace=\"tenant-${T1}\",tenant=\"${T1}\"})' | jq -r '.data.result|sort_by(.metric.service,.metric.route)[]|\"\\(.metric.service) \\(.metric.route) \\(.metric.code) \\(.value[1])\"'")"
   for c in "${ROUTE_CASES[@]}" "${VIDEO_CASES[@]}"; do
     read -r m p s <<<"${c}"
     route="$(sed -E 's#/abc(/|$)#/{id}\1#' <<<"${p}")"
-    code="$(route_want "${m}" "${p}" "${s}")" code="${code%%/*}"
+    code="$(route_code "${m}" "${p}" "${s}")"
     grep -qE "^${s} ${route//[\{\}]/.} ${code} [1-9]" <<<"${res}"
     check "AC 52" "series service=${s} route=${route} code=${code} tenant=${T1} has samples" $?
   done
@@ -1260,7 +1283,7 @@ group_catalog() {
   route_has_backend "${T1}" video-calls && btp_exists "${T1}" video-calls
   check "AC 56" "re-enabled: the video-calls HTTPRoute, its rules and its BackendTLSPolicy are back" $?
   cmd "route_rules_table ${T1}"
-  expect_501_stable "AC 56" "${T1}" POST /rooms video-calls
+  expect_answer_stable "AC 56" "${T1}" POST /rooms video-calls
   cmd "k patch tenant ${T1} --type=merge --patch-file hack/e2e/patch-video-off.yaml"
   wait_until 300 "the video-calls route and policy gone" video_ingress_gone "${T1}"
   wait_until "${READY_TIMEOUT}" "Tenant ${T1} Ready without video" tenant_ready "${T1}"
@@ -1271,7 +1294,7 @@ group_catalog() {
   note "  live traffic during the change: ${n_total} requests, ${n_bad} wrong answers, ${n_503} of them 503"
   grep -vE 'want=([^ ]+) got=\1$' "${probe_file}" | head -20 | tee -a "${EV}"
   [[ "${n_total}" -gt 0 && "${n_bad}" -eq 0 ]]
-  check "AC 72" "every /login and /members answer during enable and disable was a 501 from auth or workspace (zero 503s)" $?
+  check "AC 72" "every /login and /members answer during enable and disable was route_want's ($(route_want POST /login auth), $(route_want GET /members workspace); zero 503s)" $?
   printf '$ %s\n' "san_failures ${T1}" >>"${EV}"
   san_after="$(san_failures "${T1}")"
   note "${san_after}"
@@ -1531,17 +1554,20 @@ self_test() {
     "$@" >/dev/null 2>&1 && got=pass
     if [[ "${got}" == "${want}" ]]; then echo "ok   ${n}: ${desc}: ${want}"; else echo "FAIL ${n}: ${desc}: want ${want}, got ${got}"; fails=$((fails + 1)); fi
   }
-  printf 'HTTP/2 501\r\ncontent-type: application/json\r\nx-envoy-upstream-service-time: 3\r\n' >"${h}.up"
+  printf 'HTTP/2 400\r\ncontent-type: application/json\r\nx-nexus-service: auth\r\nx-envoy-upstream-service-time: 3\r\n' >"${h}.up"
   printf 'HTTP/2 503\r\ncontent-type: text/plain\r\n' >"${h}.local"
+  printf 'HTTP/2 503\r\ncontent-type: application/json\r\nX-Nexus-Service: messaging\r\n' >"${h}.svc503"
+  printf 'HTTP/2 501\r\ncontent-type: application/json\r\n' >"${h}.501"
   : >"${h}.empty"
-  t "answer_is envoy5xx on the stub's 501" fail answer_is envoy5xx 501 "${h}.local"
-  t "answer_is envoy5xx on a forwarded 501" fail answer_is envoy5xx 501 "${h}.up"
   t "answer_is envoy5xx on a forwarded 503" fail answer_is envoy5xx 503 "${h}.up"
   t "answer_is envoy5xx on Envoy's own 503" pass answer_is envoy5xx 503 "${h}.local"
   t "answer_is envoy5xx on Envoy's own 502" pass answer_is envoy5xx 502 "${h}.empty"
+  t "answer_is envoy5xx on a 501 without the service header (no longer special)" pass answer_is envoy5xx 501 "${h}.501"
+  t "answer_is envoy5xx on a service's own 503 (X-Nexus-Service, no upstream time)" fail answer_is envoy5xx 503 "${h}.svc503"
   t "answer_is envoy5xx on curl failure (000)" fail answer_is envoy5xx 000 "${h}.empty"
-  t "answer_is 501 on 501" pass answer_is 501 501 "${h}.up"
-  t "answer_is 501 on 404" fail answer_is 501 404 "${h}.local"
+  t "answer_is envoy5xx on a 4xx from Envoy" fail answer_is envoy5xx 404 "${h}.local"
+  t "answer_is 400 on 400" pass answer_is 400 400 "${h}.up"
+  t "answer_is 400 on 404" fail answer_is 400 404 "${h}.local"
 
   # gw_is against a stub curl: it writes the headers given in ST_HEADERS to the -D file and prints ST_CODE.
   curl() {
@@ -1550,12 +1576,26 @@ self_test() {
     [[ -n "${dfile}" ]] && cp "${ST_HEADERS}" "${dfile}"
     printf '%s' "${ST_CODE}"
   }
-  ST_CODE=501 ST_HEADERS="${h}.up" t "gw_is envoy5xx while the stub answers 501" fail gw_is acme POST /login envoy5xx
+  ST_CODE=400 ST_HEADERS="${h}.up" t "gw_is envoy5xx while auth answers 400" fail gw_is acme POST /login envoy5xx
   ST_CODE=503 ST_HEADERS="${h}.local" t "gw_is envoy5xx when Envoy answers 503" pass gw_is acme POST /login envoy5xx
-  ST_CODE=501 ST_HEADERS="${h}.up" t "gw_is 501 while the stub answers 501" pass gw_is acme POST /login 501
-  ST_CODE=503 ST_HEADERS="${h}.local" t "gw_is 501 when Envoy answers 503" fail gw_is acme POST /login 501
+  ST_CODE=503 ST_HEADERS="${h}.svc503" t "gw_is envoy5xx when the service itself answers 503" fail gw_is acme POST /login envoy5xx
+  ST_CODE=400 ST_HEADERS="${h}.up" t "gw_is 400 while auth answers 400" pass gw_is acme POST /login 400
+  ST_CODE=503 ST_HEADERS="${h}.local" t "gw_is 400 when Envoy answers 503" fail gw_is acme POST /login 400
   local POLL=1
-  ST_CODE=501 ST_HEADERS="${h}.up" t "wait_until gw_is envoy5xx times out while the answer stays 501" fail wait_until 2 "x" gw_is acme POST /login envoy5xx
+  ST_CODE=400 ST_HEADERS="${h}.up" t "wait_until gw_is envoy5xx times out while the answer stays 400 from auth" fail wait_until 2 "x" gw_is acme POST /login envoy5xx
+  # gw and gw_answer take the service from the response headers, never from the body.
+  printf '%s' '{"error":"unauthorized","service":"messaging"}' >"${h}.body"
+  local saved_ev="${EV}"
+  EV=/dev/null
+  ST_CODE=401 ST_HEADERS="${h}.up" gw acme GET /channels >/dev/null 2>&1
+  t "gw: GW_SVC is the X-Nexus-Service header" pass test "${GW_CODE}/${GW_SVC}/${GW_UPSTREAM}" == 401/auth/yes
+  ST_CODE=404 ST_HEADERS="${h}.local" gw acme GET /nope >/dev/null 2>&1
+  t "gw: Envoy's answer has no service" pass test "${GW_CODE}/${GW_SVC:--}/${GW_UPSTREAM}" == 404/-/no
+  EV="${saved_ev}"
+  t "gw_answer: code and header service" pass test "$(ST_CODE=400 ST_HEADERS="${h}.up" gw_answer acme POST /login)" == 400/auth
+  t "gw_answer: Envoy's 404 gives -" pass test "$(ST_CODE=404 ST_HEADERS="${h}.local" gw_answer acme GET /nope)" == 404/-
+  ST_CODE=400 ST_HEADERS="${h}.up" t "gw_correct: POST /login answered 400 by auth" pass gw_correct acme POST /login auth
+  ST_CODE=401 ST_HEADERS="${h}.svc503" t "gw_correct: 401 from the wrong service" fail gw_correct acme GET /channels workspace
   unset -f curl
 
   # check must report FAIL for a non-zero status, and $? must be captured before any substitution.
@@ -1588,17 +1628,27 @@ self_test() {
   t "secret_scan: a PGPASSWORD assignment" pass test -n "$(secret_scan "${h}.pwenv")"
   t "secret_scan: a quoted password assignment" pass test -n "$(secret_scan "${h}.pwq")"
 
-  # AC 46, 52: the answer each routed case must get, and who wrote an answer.
-  t "route_want: a stub path wants 501 from its service" pass test "$(route_want GET /channels workspace)" == 501/workspace
-  t "route_want: POST /setup wants auth's 400 invalid_token (M8)" pass test "$(route_want POST /setup auth)" == 400/error=invalid_token
-  t "route_want: GET /setup is not POST /setup" pass test "$(route_want GET /setup auth)" == 501/auth
-  printf '%s' '{"error":"not implemented","service":"workspace"}' >"${h}.stub"
-  printf '%s' '{"error":"invalid_token"}' >"${h}.auth"
-  printf '%s' 'no healthy upstream' >"${h}.envoy"
-  t "answer_src: a stub names its service" pass test "$(answer_src "${h}.stub")" == workspace
-  t "answer_src: an implemented handler gives its error code" pass test "$(answer_src "${h}.auth")" == error=invalid_token
-  t "answer_src: Envoy's text body gives nothing" pass test -z "$(answer_src "${h}.envoy")"
-  t "answer_src: an empty body gives nothing" pass test -z "$(answer_src "${h}.empty")"
+  # AC 46, 52: the answer each routed case must get, and who wrote an answer (the X-Nexus-Service header).
+  t "route_want: a JWT-protected path wants 401 from its service" pass test "$(route_want GET /channels workspace)" == 401/workspace
+  t "route_want: the search path wants 401 from search" pass test "$(route_want GET '/search?q=hello' search)" == 401/search
+  t "route_want: video's /rooms wants 401 from video-calls" pass test "$(route_want POST /rooms video-calls)" == 401/video-calls
+  t "route_want: POST /login wants auth's 400" pass test "$(route_want POST /login auth)" == 400/auth
+  t "route_want: POST /setup wants auth's 400" pass test "$(route_want POST /setup auth)" == 400/auth
+  t "route_want: GET /setup is not POST /setup" pass test "$(route_want GET /setup auth)" == 401/auth
+  t "route_want: no case wants 501 any more" fail grep -q 501 <<<"$(for c in "${ROUTE_CASES[@]}" "${VIDEO_CASES[@]}"; do read -r m p s <<<"${c}"; route_want "${m}" "${p}" "${s}"; done)"
+  t "route_code: the code alone" pass test "$(route_code POST /login auth)/$(route_code GET /ws realtime-gateway)" == 400/401
+  printf 'HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nX-Nexus-Service: workspace\r\n\r\n' >"${h}.ws"
+  printf 'HTTP/1.1 100 Continue\r\nx-nexus-service: wrong\r\n\r\nHTTP/1.1 400 Bad Request\r\nx-nexus-service:   auth  \r\n\r\n' >"${h}.two"
+  printf 'HTTP/2 404\r\ncontent-length: 0\r\n\r\n' >"${h}.envoy"
+  printf 'HTTP/2 401\r\nx-nexus-service-version: 1\r\nx-not-nexus-service: workspace\r\n\r\n' >"${h}.near"
+  printf '%s' '{"error":"not implemented","service":"workspace"}' >"${h}.stubbody"
+  t "answer_src: the X-Nexus-Service header, any case" pass test "$(answer_src "${h}.ws")" == workspace
+  t "answer_src: the last response's header, trimmed" pass test "$(answer_src "${h}.two")" == auth
+  t "answer_src: Envoy's 404 has no service" pass test -z "$(answer_src "${h}.envoy")"
+  t "answer_src: headers that only contain the name do not count" pass test -z "$(answer_src "${h}.near")"
+  t "answer_src: a stub's JSON body is not a header" pass test -z "$(answer_src "${h}.stubbody")"
+  t "answer_src: an empty file gives nothing" pass test -z "$(answer_src "${h}.empty")"
+  t "answer_src: a missing file gives nothing" pass test -z "$(answer_src "${h}.missing")"
 
   # scraped_after: the Ready pods it waits for (not Terminating, not Pending, not unready).
   local pj='{"items":[{"metadata":{"name":"a"},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}},
@@ -1660,6 +1710,7 @@ self_test() {
   m08_self_test
   m08b_self_test
   m09_self_test
+  m10_self_test
 
   echo "self-test: ${n} tests, ${fails} failed"
   [[ "${fails}" -eq 0 ]]
@@ -1678,8 +1729,11 @@ main() {
     elif [[ "${g}" == finalizer:* ]]; then   # finalizer:<step,...>: only those of f1 to f6 (fin_select_steps)
       fin_select_steps "${g#finalizer:}" || exit 2
       g=finalizer
+    elif [[ "${g}" == search:* ]]; then   # search:<step,...>: only those of s1 to s6 (m10_select_steps)
+      m10_select_steps "${g#search:}" || exit 2
+      g=search
     fi
-    [[ " ${ALL_GROUPS[*]} " == *" ${g} "* ]] || { echo "unknown group ${g}; groups: ${ALL_GROUPS[*]}, or bootstrap:<step,...>, hardening:<step,...>, finalizer:<step,...>" >&2; exit 2; }
+    [[ " ${ALL_GROUPS[*]} " == *" ${g} "* ]] || { echo "unknown group ${g}; groups: ${ALL_GROUPS[*]}, or bootstrap:<step,...>, hardening:<step,...>, finalizer:<step,...>, search:<step,...>" >&2; exit 2; }
     groups+=("${g}")
   done
   [[ ${#groups[@]} -gt 0 ]] || groups=("${ALL_GROUPS[@]}")
@@ -1687,8 +1741,8 @@ main() {
     command -v "${tool}" >/dev/null || { echo "missing tool: ${tool}" >&2; exit 2; }
   done
   python3 -I -c 'import yaml' 2>/dev/null || { echo "python3 needs PyYAML (for the golden comparison)" >&2; exit 2; }
-  if [[ " ${groups[*]} " == *" bootstrap "* || " ${groups[*]} " == *" hardening "* || " ${groups[*]} " == *" finalizer "* ]]; then
-    for tool in helm od; do command -v "${tool}" >/dev/null || { echo "missing tool: ${tool} (bootstrap, hardening and finalizer groups)" >&2; exit 2; }; done
+  if [[ " ${groups[*]} " == *" bootstrap "* || " ${groups[*]} " == *" hardening "* || " ${groups[*]} " == *" finalizer "* || " ${groups[*]} " == *" search "* ]]; then
+    for tool in helm od; do command -v "${tool}" >/dev/null || { echo "missing tool: ${tool} (bootstrap, hardening, finalizer and search groups)" >&2; exit 2; }; done
   fi
   if [[ " ${groups[*]} " == *" webhooks "* ]]; then
     command -v openssl >/dev/null || { echo "missing tool: openssl (webhooks group, certificate serials)" >&2; exit 2; }
@@ -1724,6 +1778,9 @@ source "${E2E}/m08b-groups.sh"
 # The milestone 9 group (finalizer, f0 to f9) and its self-tests. It uses the helpers of the four files above.
 # shellcheck source=hack/e2e/m09-groups.sh
 source "${E2E}/m09-groups.sh"
+# The milestone 10 group (search, s0 to s9) and its self-tests. It uses the helpers of the five files above.
+# shellcheck source=hack/e2e/m10-groups.sh
+source "${E2E}/m10-groups.sh"
 
 # Sourcing the file (for a dry run of its helpers) defines the functions without running anything.
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

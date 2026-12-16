@@ -15,3 +15,8 @@ e2e and the tenant operator (main resource and status). Its admin is a made-up e
 teardown-realtime-gateway.jsonl: the realtime-gateway Helm operator's log lines (stack traces left out) for one
 teardown of a tenant namespace, from a kind run: two 204-character "is being terminated" refusals and the status
 conflict after them. They test that the AC 13 collector's excerpt keeps the reason at the end of a long error.
+
+Milestone 10 (hack/e2e/m10-groups.sh): tenants-search.json, a Tenant list with made-up names and no admin, one
+Tenant per case the search blueprint's eligibility must tell apart (default free and subscription, opted out,
+opted in, its postgres dependency disabled, no features at all, being deleted). resourcequota.json, a tenant
+ResourceQuota's status with used below hard, in the units the API server reports (cores, millicores, Gi, Mi).

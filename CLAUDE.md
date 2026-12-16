@@ -35,7 +35,7 @@ Work through the milestones in `docs/architecture.md`, in order. For each one:
 - `make lint`: golangci-lint
 - `make platform-up`: kind cluster plus the full platform install
 - `hack/platform-check.sh`: platform readiness check
-- `make demo`: platform plus Nexus plus a sample Tenant
+- `make demo`: `hack/demo.sh` on a running cluster with Nexus installed: a Tenant, the admin's sign-in and a message, the optional search blueprint, then the deletion (`make record-demo` regenerates `docs/demo/`)
 
 ## Definition of done
 

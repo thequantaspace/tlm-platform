@@ -13,7 +13,7 @@
 # start records every object in the namespace that carries a finalizer, and follows the CNPG instance manager's
 # log in each Postgres pod of the namespace: CNPG removes cnpg.io/deleteDatabase from there, and those pods and
 # their logs go with the namespace. finish samples those objects every second until the namespace is gone,
-# reads the eight Helm operators' and the CNPG operator's logs since start, stops the followers, and appends the
+# reads the Helm operators' (nine with search) and the CNPG operator's logs since start, stops the followers, and appends the
 # timeline, the log excerpts and one PASS or FAIL line per object to the evidence file. It exits non-zero on any
 # FAIL. Evidence lines carry only times, levels, messages, kinds and names; Helm values never reach these logs.
 #

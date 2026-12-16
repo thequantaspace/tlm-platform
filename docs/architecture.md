@@ -9,7 +9,7 @@ When a customer company signs up, an admin applies one `Tenant` custom resource.
 1. Creates a dedicated namespace for the tenant.
 2. Creates the auth service CR first and waits until its status reports Ready.
 3. Creates the remaining service CRs in dependency order. The ServiceBlueprint catalog, the plan and the tenant's features decide which ones apply and with what Helm values.
-4. Exposes the tenant at `<subdomain>.<root-domain>`, for example `anthropic.slack.com`, through HTTPRoutes on the shared Gateway, one per service that serves HTTP paths.
+4. Exposes the tenant at `<subdomain>.<root-domain>`, for example `acme.example.com`, through HTTPRoutes on the shared Gateway, one per service that serves HTTP paths.
 5. Creates the workspace admin and sends a welcome invite with a single-use link where the admin sets their own password.
 6. Reports progress and the tenant URL in `status`.
 7. Cleans up everything when the Tenant is deleted, using a finalizer.
@@ -19,11 +19,11 @@ When a customer company signs up, an admin applies one `Tenant` custom resource.
 The system has two layers of operators. The tenant operator is a Go operator built with Kubebuilder, in the style of TLM. It never creates Deployments itself.
 
 - **Tenant operator**: reconciles each `Tenant` CR into one CR per service, with the tenant-specific Helm values filled in, such as replicas, autoscaling, feature flags and the tenant URL. It watches those CRs and rolls their status up into the Tenant's status.
-- **Service operators (6)**: each service is packaged as a Helm chart with defaults in `values.yaml`. Each one has its own Helm-based operator, scaffolded with `operator-sdk init --plugins helm`, and its own CRD, such as `AuthService`. The CR's `spec` is merged over the chart defaults. The operator installs or upgrades the release, keeps it in the desired state, and reports the release status on the CR.
+- **Service operators (one per service kind)**: each service is packaged as a Helm chart with defaults in `values.yaml`. Each one has its own Helm-based operator, scaffolded with `operator-sdk init --plugins helm`, and its own CRD, such as `AuthService`. The CR's `spec` is merged over the chart defaults. The operator installs or upgrades the release, keeps it in the desired state, and reports the release status on the CR.
 
 The flow is Tenant CR, then the tenant operator, then the service CRs, then the Helm operators, then the Helm releases. Status flows back the other way.
 
-Service CRDs use the API group `nexus.quantaspace.com/v1alpha1`. The kinds are `AuthService`, `WorkspaceService`, `MessagingService`, `RealtimeGateway`, `NotificationService` and `VideoService`. Charts live under `/charts/<name>`, and the Helm operators live under `/operators/helm/<name>`.
+Service CRDs use the API group `nexus.quantaspace.com/v1alpha1`. The service kinds are `AuthService`, `WorkspaceService`, `MessagingService`, `RealtimeGateway`, `NotificationService` and `VideoService`, plus the optional `SearchService` (milestone 10), and the data stores add `PostgresInstance` and `RedisInstance`. Charts live under `/charts/<name>`, and the Helm operators live under `/operators/helm/<name>`.
 
 ```mermaid
 flowchart TB
@@ -89,7 +89,7 @@ The shared PKI is installed once per cluster, before any tenant is created. It l
 
 ## Extensibility: ServiceBlueprint
 
-The tenant operator has no hardcoded knowledge of individual services. Services are registered through a cluster-scoped catalog CRD, `ServiceBlueprint` (`tlm.quantaspace.com/v1alpha1`), and the operator reconciles every Tenant against that catalog. Adding a service needs a container image, a Helm operator for its kind, and one ServiceBlueprint. It needs no change to the tenant operator or to the Tenant CRD.
+The tenant operator has no hardcoded knowledge of individual services. Services are registered through a cluster-scoped catalog CRD, `ServiceBlueprint` (`tlm.quantaspace.com/v1alpha1`), and the operator reconciles every Tenant against that catalog. Adding a service needs a container image, a Helm operator for its kind, a ClusterRole that grants the tenant operator that kind, and one ServiceBlueprint. It needs no change to the tenant operator or to the Tenant CRD: milestone 10 added Nexus's `search` service this way (`docs/bring-your-own-app.md`, Worked example 2).
 
 A blueprint declares:
 
@@ -106,6 +106,8 @@ A blueprint declares:
 
 A blueprint that uses `onboarding` or `platformEgress` puts the label `tlm.quantaspace.com/service: <blueprint>` on its pods, so the NetworkPolicies can select them. TLM reserves some names: a blueprint can't be named `default` or `otel-collector` or start with `tlm-`, and a generated Secret can't start with `tlm-` or end in `-tls` (ADR 0001 decision 50). `docs/bring-your-own-app.md` walks an app team through all of this.
 
+This is the real blueprint of Nexus's seventh service, `search`, which milestone 10 added with no TLM change (`nexus/blueprints/extra/search.yaml`, ADR 0001 decisions 68, 69 and 79):
+
 ```yaml
 apiVersion: tlm.quantaspace.com/v1alpha1
 kind: ServiceBlueprint
@@ -115,19 +117,27 @@ spec:
   target:
     apiVersion: nexus.quantaspace.com/v1alpha1
     kind: SearchService
-  dependsOn: [auth, messaging]
+  dependsOn: [auth, messaging]   # the auth-jwt key, and the messages it searches; search keeps no data
   eligibility:
-    plans: [subscription]
-    tenantSelector:
-      matchLabels:
-        beta: "true"
+    plans: [free, subscription]
   defaultEnablement: optOut
   valueMapping:
+    tenantName: tenant.name
     replicaCount: plan.replicas
     autoscaling: plan.autoscaling
+    podDisruptionBudget: plan.pdb
+    podAntiAffinity: plan.pdb
   readiness:
     condition: Deployed
+  ingress:
+    - {path: /search, pathType: Exact, servicePort: 8443}
 ```
+
+To limit a service to a group of tenants, a blueprint adds `eligibility.tenantSelector`, for example `matchLabels: {beta: "true"}`.
+
+We prove that a route reaches the right service with a response header, not a status code. Every Nexus response on 8443 carries `X-Nexus-Service: <service>`, including its 401s and its router's 404, and Envoy's own answers don't. So a 401 with `x-nexus-service: search` came from search, and a 404 without the header never left the Gateway (ADR 0001 decision 78). An app that wants the same proof adds one header in its own code; TLM needs nothing for it.
+
+The app installs its operator, and so its CRD, before it registers the blueprint. A blueprint whose kind isn't served yet reports `<Blueprint>ServiceReady=False` with reason `TargetKindNotServed`, and every Tenant it applies to goes Degraded. The tenant operator re-reads API discovery on each pass and starts the new kind's watch with no restart, but nothing triggers a pass when the CRD arrives: we don't watch CRDs, and the failing pass waits on the workqueue backoff, which doubles from 5 ms up to 1000 s. If the blueprint came first, change it once the CRD is installed, for example by adding a label (ADR 0001 decision 71).
 
 ### Per-tenant control
 
@@ -245,7 +255,7 @@ The stack lives under `deploy/platform/observability`.
 
 The platform is installed once per cluster, in this order, before the first Tenant is created:
 
-1. **Cluster**: a kind cluster with a CNI that enforces NetworkPolicy (Calico), plus Envoy Gateway, one shared `GatewayClass` and one shared `Gateway` that every tenant's HTTPRoutes attach to. The Gateway listens on HTTP (80) and HTTPS (443), and the HTTPS listener serves a wildcard certificate from `platform-ca`, or from the optional Cloudflare DNS-01 issuer on a real domain. On kind, CoreDNS answers the host's `localdomain` search domain itself with NXDOMAIN, so a relative service name never waits on an upstream lookup (ADR 0001 decision 58).
+1. **Cluster**: a kind cluster with a CNI that enforces NetworkPolicy (Calico), plus Envoy Gateway, one shared `GatewayClass` and one shared `Gateway` that every tenant's HTTPRoutes attach to. The Gateway listens on HTTP (80) and HTTPS (443), and the HTTPS listener serves a wildcard certificate from `platform-ca`, or from the optional Cloudflare DNS-01 issuer on a real domain. On kind, CoreDNS answers the host's `localdomain` search domain itself with NXDOMAIN, so a relative service name never waits on an upstream lookup (ADR 0001 decision 58). The kind node's kubelet allows 250 pods instead of the default 110, because the full e2e run keeps about 130 pods on the one node (`deploy/kind/cluster.yaml`, ADR 0001 decision 75).
 2. **Shared PKI**: cert-manager, the root CA and the `platform-ca` ClusterIssuer.
 3. **Observability and mail**: kube-prometheus-stack, the OpenTelemetry Collector and Tempo, then one shared Mailpit in `platform-mail`, the SMTP server that catches every tenant's email in the demo. Its web UI has no route and is reached only through `kubectl port-forward` (ADR 0001 decision 44).
 4. **CRDs**: Tenant, ExtendedNamespace, ServiceBlueprint and the service kinds.
@@ -262,8 +272,8 @@ On a real domain, we create a Secret in `platform-pki` that holds a Cloudflare A
 Every tenant gets its own Postgres and Redis, running inside its own namespace from day one. Both are registered as ServiceBlueprints, so TLM provisions them like any other service, before the services that depend on them.
 
 - **Postgres**: a `postgres` blueprint creates a Postgres `Cluster` in the tenant namespace. Free tenants get one instance, and subscription tenants get three, with automatic failover. Auth, workspace and messaging each get their own database and credentials Secret.
-- **Redis**: a `redis` blueprint deploys Redis through a Helm operator in the tenant namespace. It backs realtime fan-out between gateway replicas, message pub/sub, video room state and notification's welcome-email claims, which stop two replicas from sending the same invite (ADR 0001 decision 56).
-- **Storage interfaces**: every service talks to storage only through interfaces, such as `UserStore`, `MessageStore` and `PubSub`. Business logic never imports a concrete client.
+- **Redis**: a `redis` blueprint deploys Redis through a Helm operator in the tenant namespace. It backs realtime fan-out between gateway replicas (messaging hands each new message to the gateway, which publishes it on one channel that every replica subscribes to), video room state and notification's welcome-email claims, which stop two replicas from sending the same invite (ADR 0001 decisions 56 and 81). Messaging itself doesn't use Redis.
+- **Storage interfaces**: every service talks to storage only through interfaces, such as `UserStore`, `WorkspaceStore`, `MessageStore`, `PubSub` and `RoomStore`. Business logic never imports a concrete client.
 - **Swappable backends**: Postgres and Redis are the production implementations. An in-memory implementation of each interface exists for unit tests. The backend is chosen at startup through config, for example `STORE_BACKEND=postgres|memory`, so a swap needs no change to business logic.
 - **Contract tests**: one shared test suite runs against every implementation of an interface, so every backend behaves the same way.
 
@@ -275,6 +285,7 @@ Credentials for both data stores live only in Kubernetes Secrets in the tenant's
 - **Redis**: the Redis Helm operator generates a random password at install and stores it in the Secret `redis-auth`, along with the host and port.
 - **Consumption**: each service's Helm chart mounts only the Secrets it needs, as environment variables or volumes. The kubelet mounts them, so service accounts need no Secret permissions, and the extended namespace operator gives each one an empty Role (ADR 0001 decision 20).
 - **Readiness**: a data store blueprint reports Ready only once its Secret exists, so dependent services never start without credentials.
+- **App keys**: an app's own keys come from a blueprint's `generatedSecrets`. Nexus's auth blueprint declares `auth-jwt`, auth signs HS256 tokens with it, and every other Nexus service mounts it to verify them, so each tenant has its own signing key and a token from one tenant fails on every other. TLM never overwrites the Secret, so the key doesn't rotate (ADR 0001 decision 77).
 
 ### Default blueprints
 
@@ -334,8 +345,9 @@ The CloudNativePG operator is installed once per cluster as part of platform rea
 | Realtime gateway | Nexus: realtime gateway | Rust | optOut, depends on auth, messaging and redis |
 | Notification service | Nexus: notification service | Python | optOut, depends on auth and redis |
 | Video service | Nexus: video service | Rust | optIn as video-calls, depends on auth and redis |
+| Search service | Nexus: search service | Go | Not in the default catalog; registered on demand from `blueprints/extra/`. optOut on free and subscription, depends on auth and messaging; keeps no data and queries messaging (ADR 0001 decisions 68, 69 and 79) |
 
-The six services make up Nexus, the reference chat app that TLM deploys. Adopters can replace Nexus with their own services.
+The six default services make up Nexus, the reference chat app that TLM deploys, and search is its optional seventh. Since milestone 10 they answer real requests: a user signs in at auth and gets a JWT, creates channels in workspace, posts messages, receives them live on the realtime gateway's websocket, finds them through search, and creates video rooms. One Tenant is one workspace, and its channels are public inside it (ADR 0001 decisions 76 to 81). Adopters can replace Nexus with their own services.
 
 ## Plans
 
@@ -384,8 +396,10 @@ tlm-platform/
 │   ├── architecture.md
 │   ├── proposals/
 │   ├── adr/
-│   └── bring-your-own-app.md   # how an app plugs in: blueprints, generated Secrets, onboarding hooks
-└── hack/                       # platform-up, platform-check, demo scripts
+│   ├── bring-your-own-app.md   # how an app plugs in: blueprints, generated Secrets, onboarding hooks
+│   ├── demo/                   # tlm-demo.cast and tlm-demo.gif, from make record-demo
+│   └── tlm-platform/           # the project write-up
+└── hack/                       # platform-up, platform-check, the e2e, demo.sh, record-demo.sh, coverage-floor.sh
 
 nexus/
 ├── README.md
@@ -396,10 +410,12 @@ nexus/
 │   ├── messaging/
 │   ├── realtime-gateway/
 │   ├── notification/
-│   └── video/
-├── charts/                     # one Helm chart per service, plus redis
-├── operators/                  # one Operator SDK Helm operator per service kind, plus redis
-├── blueprints/                 # default ServiceBlueprint objects
+│   ├── video/
+│   └── search/                 # the optional seventh service (milestone 10)
+├── charts/                     # one Helm chart per service, plus redis and postgres
+├── operators/                  # one Operator SDK Helm operator per service kind, plus redis and postgres
+├── blueprints/                 # the eight default ServiceBlueprint objects
+│   └── extra/                  # optional blueprints, registered on demand: search.yaml
 └── docs/                       # one design doc per service
 ```
 
@@ -407,7 +423,7 @@ The ServiceBlueprint CRD is defined in `tlm-platform`, and the blueprint objects
 
 ## Milestones
 
-Milestones 1 to 9 are done. `docs/progress.md` tracks the status and the verification of each one.
+Milestones 1 to 10 are done. `docs/progress.md` tracks the status and the verification of each one.
 
 1. Scaffold the repo, plus the Tenant, ExtendedNamespace and ServiceBlueprint APIs.
 2. Install the shared PKI: cert-manager, the root CA and the `platform-ca` ClusterIssuer.
@@ -418,4 +434,4 @@ Milestones 1 to 9 are done. `docs/progress.md` tracks the status and the verific
 7. Add the validating and defaulting webhooks.
 8. Add the admin bootstrap and the welcome email (done: onboarding through blueprint hooks; see Onboarding).
 9. Add finalizer cleanup (done: the Tenant finalizer `tlm.quantaspace.com/cleanup`; see Deletion).
-10. Write envtest tests and a kind e2e demo that registers a seventh service through a blueprint. Then the README, a demo GIF and the sandeepu.dev project write-up.
+10. Write envtest tests and a kind e2e demo that registers a seventh service through a blueprint. Then the README, a demo GIF and the project write-up (done: the optional Nexus `search` service onboarded with no TLM change, the Nexus services made real with a per-tenant JWT, envtest specs with coverage floors, `make demo` and its GIF, and `docs/tlm-platform/index.md`; see `docs/progress.md`).

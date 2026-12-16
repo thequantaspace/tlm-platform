@@ -1,0 +1,19 @@
+# Statement coverage floors, in percent, per package (path relative to the module root).
+# hack/coverage-floor.sh checks cover.out against them; zz_generated.deepcopy.go and main.go are left out.
+# We raise a floor when a package's coverage rises for good, and never lower one to make a run pass.
+operators/tenant/internal/controller              90.0
+operators/tenant/internal/onboarding              90.0
+# The extended-namespace controller's count moves by a statement or two between runs of the same
+# code: two error branches run only when a write races the API server, and envtest decides the race.
+#   extendednamespace_controller.go:80-81   the ApplyFailed status write meets a conflict
+#   extendednamespace_controller.go:157-158 applying the Namespace fails while it terminates
+# Seen at 94.9% (318/335) and 94.3% (316/335) for the same code, so its floor sits at 93.5, below that range.
+operators/extended-namespace/internal/controller  93.5
+operators/tenant/internal/admission               95.0
+operators/tenant/internal/webhook                 95.0
+operators/tenant/internal/blueprint               98.0
+operators/tenant/internal/config                  98.0
+operators/tenant/internal/readiness               98.0
+operators/tenant/internal/ingress                 99.0
+operators/tenant/internal/rollup                  99.0
+api/v1alpha1                                      90.0
