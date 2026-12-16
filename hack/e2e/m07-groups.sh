@@ -590,8 +590,8 @@ op_scraped_after() {
 }
 value_of() { awk -v k="$1" '$1 == k { print $2; f = 1 } END { if (!f) print 0 }' <<<"$2"; }
 
-login_count() {
-  promq "sum(http_requests_total{namespace=\"tenant-$1\",tenant=\"$1\",route=\"/login\",code=\"501\"}) or vector(0)" |
+login_count() { # <tenant>: its auth's /login counter at route_want's code (400 for our body-less POST)
+  promq "sum(http_requests_total{namespace=\"tenant-$1\",tenant=\"$1\",route=\"/login\",code=\"$(route_code POST /login auth)\"}) or vector(0)" |
     jq -r '.data.result[0].value[1] // "0"'
 }
 
@@ -1488,17 +1488,17 @@ cf_pair() {
   route_samples_ok "${base}.samples" "${host}" "tenant-${CA_T}" "${CONFLICT_MAX_ROUTE_SECONDS}"
   check "AC 39" "only tenant-${CA_T} carried ${host}, or any other route with it was gone within ${CONFLICT_MAX_ROUTE_SECONDS}s" $?
   grep -F "${host}" "${base}.watch" | head -30 | tee -a "${EV}" >/dev/null
-  wait_until 60 "the first 501 on ${host}/login" gw_correct "${CONFLICT_SUB}" POST /login auth
+  wait_until 60 "the first $(route_want POST /login auth) on ${host}/login" gw_correct "${CONFLICT_SUB}" POST /login auth
   wait_until 120 "a scrape of tenant-${CA_T}" scraped_after "tenant-${CA_T}" "$(date -u +%s)"
   a1="$(login_count "${CA_T}")"; b1="$(login_count "${CB_T}")"
   for _ in 1 2 3; do gw "${CONFLICT_SUB}" POST /login; done
-  [[ "${GW_CODE}" == 501 && "${GW_SVC}" == auth ]]
-  check "AC 39" "POST https://${host}/login gives 501 from auth" $?
+  [[ "${GW_CODE}/${GW_SVC}" == "$(route_want POST /login auth)" ]]
+  check "AC 39" "POST https://${host}/login gives $(route_code POST /login auth) from auth (X-Nexus-Service)" $? "got ${GW_CODE}/${GW_SVC:--}"
   t_req="$(date -u +%s)"
   wait_until 120 "a scrape of tenant-${CA_T}" scraped_after "tenant-${CA_T}" "${t_req}"
   wait_until 120 "a scrape of tenant-${CB_T}" scraped_after "tenant-${CB_T}" "${t_req}"
   a2="$(login_count "${CA_T}")"; b2="$(login_count "${CB_T}")"
-  note "  /login 501 counters: ${CA_T} ${a1} -> ${a2}, ${CB_T} ${b1} -> ${b2}"
+  note "  /login $(route_code POST /login auth) counters: ${CA_T} ${a1} -> ${a2}, ${CB_T} ${b1} -> ${b2}"
   counter_rose "${a1}" "${a2}" 3 && [[ "${b1}" == "${b2}" ]]
   check "AC 39" "the requests were counted by tenant-${CA_T}'s auth only" $?
 
@@ -1558,14 +1558,14 @@ cf_pair() {
   [[ -n "${OUT}" ]] && ! grep -v "\[\"${host}\"\]" <<<"${OUT}" | grep -q .
   check "AC 42" "tenant-${CB_T}'s HTTPRoutes carry ${host}" $?
   cmd "k wait --for=delete namespace/tenant-${CA_T} --timeout=300s"
-  wait_until 90 "the first 501 on ${host}/login from ${CB_T}" gw_correct "${CONFLICT_SUB}" POST /login auth
+  wait_until 90 "the first $(route_want POST /login auth) on ${host}/login from ${CB_T}" gw_correct "${CONFLICT_SUB}" POST /login auth
   wait_until 120 "a scrape of tenant-${CB_T}" scraped_after "tenant-${CB_T}" "$(date -u +%s)"
   b1="$(login_count "${CB_T}")"
   for _ in 1 2 3; do gw "${CONFLICT_SUB}" POST /login; done
   t_req="$(date -u +%s)"
   wait_until 120 "a scrape of tenant-${CB_T}" scraped_after "tenant-${CB_T}" "${t_req}"
   b2="$(login_count "${CB_T}")"
-  note "  /login 501 counter ${CB_T}: ${b1} -> ${b2}"
+  note "  /login $(route_code POST /login auth) counter ${CB_T}: ${b1} -> ${b2}"
   counter_rose "${b1}" "${b2}" 3
   check "AC 42" "curl on ${host}/login is now answered from tenant-${CB_T}" $?
   delete_e2e_tenants

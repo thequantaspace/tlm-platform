@@ -1,0 +1,13 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {"metadata": {"name": "free-default"}, "spec": {"plan": "free", "subdomain": "free-default"}},
+    {"metadata": {"name": "sub-default"}, "spec": {"plan": "subscription", "subdomain": "sub-default"}},
+    {"metadata": {"name": "opted-out"}, "spec": {"plan": "free", "subdomain": "opted-out", "features": {"search": {"enabled": false}}}},
+    {"metadata": {"name": "opted-in"}, "spec": {"plan": "free", "subdomain": "opted-in", "features": {"search": {"enabled": true}}}},
+    {"metadata": {"name": "no-postgres"}, "spec": {"plan": "free", "subdomain": "no-postgres", "features": {"postgres": {"enabled": false}}}},
+    {"metadata": {"name": "no-features"}, "spec": {"subdomain": "no-features"}},
+    {"metadata": {"name": "deleting", "deletionTimestamp": "2026-12-16T10:00:00Z"}, "spec": {"plan": "free", "subdomain": "deleting"}}
+  ]
+}

@@ -204,6 +204,18 @@ collector-redaction-test: ## Check, in a local Collector container, that trace s
 tenant-e2e: ## Run the milestone 6 tenant e2e on kind (E2E_GROUPS="traffic mtls", E2E_QUIET_SECONDS=300).
 	hack/tenant-e2e.sh $(E2E_GROUPS)
 
+.PHONY: cover-check
+cover-check: ## Check per-package statement coverage in cover.out against hack/coverage-floors.txt (run make test first).
+	hack/coverage-floor.sh cover.out hack/coverage-floors.txt
+
+.PHONY: demo
+demo: ## Run the demo on a cluster with Nexus installed: a Tenant, the admin's sign-in and a message, then the search service onboarded and removed.
+	hack/demo.sh
+
+.PHONY: record-demo
+record-demo: ## Record the demo into docs/demo/tlm-demo.cast and tlm-demo.gif, then check their hygiene and size.
+	hack/record-demo.sh
+
 .PHONY: platform-down
 platform-down: ## Delete the kind cluster.
 	kind delete cluster --name $(CLUSTER_NAME)

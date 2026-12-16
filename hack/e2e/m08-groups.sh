@@ -568,8 +568,12 @@ dashboards_ok() {
 
 # evidence_files: the evidence files the summary scans, in the evidence directory, without the summary itself.
 # Only the files this script writes (40 to 89): the gate's own step files (9x, and 98, the copy of our own
-# output) come from other tools, and the gate scans them itself.
-evidence_files() { ls [4-8][0-9]-*.txt 53-operator.log 65-httproute.* 2>/dev/null | grep -v '^69-'; }
+# output) come from other tools, and the gate scans them itself. So do the M10 files other tools write into the same
+# range (EXTERNAL_EVIDENCE): the demo runs and cast checks, which show the demo admin at example.com on purpose and
+# have their own scan (AC 26), and the services' own unit, contract, vector, lockfile and catalog runs (AC 43 skips
+# them too, app_e2e_evidence).
+EXTERNAL_EVIDENCE='^(5[0-3]-(demo-run|cast-hygiene|gif-meta)|70-nexus-|71-store-contract|72-contract-test|73-jwt-vectors|77-deps|78-default-catalog)'
+evidence_files() { ls [4-8][0-9]-*.txt 53-operator.log 65-httproute.* 2>/dev/null | grep -v '^69-' | grep -vE "${EXTERNAL_EVIDENCE}"; }
 
 # ---------------------------------------------------------------------------------------------------
 # Cluster helpers
@@ -2629,6 +2633,11 @@ m08_self_test() {
     98-tenant-e2e.txt 53-operator.log 65-httproute.watch 28-nexus-make-test-lint.txt)
   t "evidence_files: 40 to 89, the operator log and the HTTPRoute watch; not 69, 9x or 2x" pass \
     test "$(cd "${d}/ef" && evidence_files | sort | tr '\n' ' ')" == "42-gateway-traffic.txt 53-operator.log 65-httproute.watch 74-setup-link.txt 89-x.txt "
+  mkdir -p "${d}/ef10" && (cd "${d}/ef10" && touch 50-demo-run1.txt 50-test-blueprints.txt 51-demo-run2.r0-failed.txt 52-cast-hygiene.txt \
+    53-gif-meta.txt 53-operator.log 70-nexus-unit-pe.txt 71-store-contract.txt 72-contract-test.txt 73-jwt-vectors-sse.txt 74-app-flow.txt \
+    77-deps.txt 78-default-catalog-unchanged.txt 79-app-hygiene.txt)
+  t "evidence_files: not the M10 demo, cast and service runs other tools write" pass \
+    test "$(cd "${d}/ef10" && evidence_files | sort | tr '\n' ' ')" == "50-test-blueprints.txt 53-operator.log 74-app-flow.txt 79-app-hygiene.txt "
 
   m08_mutation_check
   M8_VALUES="${saved_values}" M8_RUN_ID="${saved_run}"

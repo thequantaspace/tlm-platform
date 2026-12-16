@@ -756,14 +756,14 @@ fin_handover() {
   check "AC 20" "${FIN_CLAIM}'s routes carry the host only once namespace tenant-${FIN_PAPA} is gone (no route sample before its last present sample)" $?
   tl_all_between "${tl}" "tenant/${FIN_CLAIM}" "${dt}" "${gone:-9}" '(^| )ing=SubdomainConflict '
   check "AC 20" "while ${FIN_PAPA} was deleting (${dt} to ${gone:-never}), every sample of ${FIN_CLAIM} shows IngressReady SubdomainConflict" $?
-  wait_until 90 "the first 501 on ${host}/login" gw_correct "${FIN_PAPA}" POST /login auth
+  wait_until 90 "the first $(route_want POST /login auth) on ${host}/login" gw_correct "${FIN_PAPA}" POST /login auth
   wait_until 120 "a scrape of tenant-${FIN_CLAIM}" scraped_after "tenant-${FIN_CLAIM}" "$(date -u +%s)"
   b1="$(login_count "${FIN_CLAIM}")"
   for _ in 1 2 3; do gw "${FIN_PAPA}" POST /login; done
   t_req="$(date -u +%s)"
   wait_until 120 "a scrape of tenant-${FIN_CLAIM}" scraped_after "tenant-${FIN_CLAIM}" "${t_req}"
   b2="$(login_count "${FIN_CLAIM}")"
-  note "  /login 501 counter of ${FIN_CLAIM}: ${b1} -> ${b2}"
+  note "  /login $(route_code POST /login auth) counter of ${FIN_CLAIM}: ${b1} -> ${b2}"
   counter_rose "${b1}" "${b2}" 3
   check "AC 20" "the gateway answers ${host}/login from tenant-${FIN_CLAIM}" $?
   fin_print_events "${FIN_PAPA}" "${uid}" >/dev/null

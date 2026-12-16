@@ -1,0 +1,13 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "metadata": {"name": "tenant-quota", "namespace": "tenant-example"},
+      "status": {
+        "hard": {"limits.cpu": "6", "limits.memory": "8Gi", "pods": "30"},
+        "used": {"limits.cpu": "3550m", "limits.memory": "3040Mi", "pods": "20"}
+      }
+    }
+  ]
+}

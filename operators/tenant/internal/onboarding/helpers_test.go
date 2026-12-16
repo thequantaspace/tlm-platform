@@ -63,6 +63,8 @@ type tc struct {
 	withoutInvite  bool
 	withoutStatus  bool
 	conflictingBP  bool
+	// withoutOnboarding: no blueprint declares any onboarding hook, as for an app with no admin.
+	withoutOnboarding bool
 }
 
 type caseOpt func(*tc)
@@ -71,6 +73,7 @@ var (
 	noInviteHook = func(c *tc) { c.withoutInvite = true }
 	noStatusHook = func(c *tc) { c.withoutStatus = true }
 	hookConflict = func(c *tc) { c.conflictingBP = true }
+	noOnboarding = func(c *tc) { c.withoutOnboarding = true }
 )
 
 func newCase(opts ...caseOpt) *tc {
@@ -90,6 +93,10 @@ func newCase(opts ...caseOpt) *tc {
 	}}
 	if !c.withoutStatus {
 		widget.AdminStatus = &tlmv1alpha1.Hook{Path: "/hook/status", ServicePort: hookPort}
+	}
+	if c.withoutOnboarding {
+		widget = nil
+		c.withoutInvite = true
 	}
 	c.createBlueprint(c.widget, widget)
 	if !c.withoutInvite {
