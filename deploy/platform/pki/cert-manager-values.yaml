@@ -15,3 +15,10 @@ cainjector:
   resources:
     requests: {cpu: 10m, memory: 64Mi}
     limits: {memory: 256Mi}
+# With the Cloudflare ACME issuer, hack/platform-up.sh also passes (helm --set-json, only then):
+#   extraArgs: ["--dns01-recursive-nameservers-only",
+#               "--dns01-recursive-nameservers=1.1.1.1:53,8.8.8.8:53"]
+# so cert-manager checks the DNS-01 TXT record against public resolvers and not the node's resolver
+# chain, which can cache a negative answer. We keep it out of this file so the default install,
+# which never solves DNS-01, stays unchanged. If UDP 53 is blocked from the pods, use
+# https://1.1.1.1/dns-query for the second argument instead.

@@ -1,12 +1,19 @@
 # Optional public issuer for a real root domain (ADR 0001 decisions 23 and 37).
 #
-# This is a template. hack/platform-up.sh applies it only when both TLM_ACME_EMAIL and
-# TLM_CLOUDFLARE_TOKEN_SECRET are set, and it replaces the three ${...} placeholders first:
+# This is a template. hack/platform-up.sh applies it only when an ACME email (TLM_ACME_EMAIL or
+# TLM_ACME_EMAIL_GCP_SECRET) and a token Secret (TLM_CLOUDFLARE_TOKEN_SECRET) are set, and it
+# replaces the three ${...} placeholders first:
 #   TLM_ACME_SERVER               ACME directory URL (default: Let's Encrypt production)
 #   TLM_ACME_EMAIL                the ACME account contact
 #   TLM_CLOUDFLARE_TOKEN_SECRET   the name of a Secret in platform-pki that holds a Cloudflare
 #                                 token with Zone DNS edit rights, under the key named below. The
-#                                 cluster operator creates it out of band; we only reference it.
+#                                 cluster operator creates it out of band, or platform-up creates
+#                                 it from GCP Secret Manager (TLM_CLOUDFLARE_TOKEN_GCP_SECRET) when
+#                                 it is missing; we only reference it.
+# TLM_ACME_EMAIL may come from GCP Secret Manager too (TLM_ACME_EMAIL_GCP_SECRET). platform-up then
+# fills the placeholder from a shell variable at apply time, never prints it, and --render-only
+# shows <redacted>. Changing TLM_ACME_SERVER (for example staging to production) between runs makes
+# platform-up delete the Secret tlm-gateway-wildcard-tls, so the wildcard is reissued.
 # The file holds no token, domain or address. cert-manager creates the ACME account key Secret
 # tlm-acme-account-key itself. DNS-01 is the only challenge that issues a wildcard and works for a
 # cluster the ACME server can't reach.

@@ -18,8 +18,11 @@
 # and add one run_check line in main(), or run_ready_check for a state that may flap briefly.
 # Env: CHECK_WAIT_SECONDS (default 120): how long run_ready_check retries a Ready or Available
 # check before it fails; 0 checks once.
-# Env: CLUSTER_NAME, and the platform-up TLS settings TLM_ROOT_DOMAIN, TLM_ACME_EMAIL and
-# TLM_CLOUDFLARE_TOKEN_SECRET, so the checks expect the same host and issuer platform-up used.
+# Env: CLUSTER_NAME, and the platform-up TLS settings TLM_ROOT_DOMAIN and TLM_ACME_SERVER, so the
+# checks expect the same host and issuer platform-up used. The Cloudflare issuer is expected when
+# TLM_ACME_ENABLED=1 (platform-up sets it), or when TLM_CLOUDFLARE_TOKEN_SECRET (or its GCP
+# variable) is set together with TLM_ACME_EMAIL or TLM_ACME_EMAIL_GCP_SECRET. We never need the
+# email itself.
 set -uo pipefail
 
 CLUSTER_NAME="${CLUSTER_NAME:-tlm}"
@@ -41,8 +44,12 @@ CHECK_HOST="check.${ROOT_DOMAIN}"
 CHECK_URL="http://${CHECK_HOST}/"
 CHECK_HTTPS_URL="https://${CHECK_HOST}/"
 WILDCARD_ISSUER="platform-ca"
-if [[ -n "${TLM_ACME_EMAIL:-}" && -n "${TLM_CLOUDFLARE_TOKEN_SECRET:-}" ]]; then
+ACME_STAGING=0
+if [[ "${TLM_ACME_ENABLED:-}" == 1 ]] ||
+  [[ "${TLM_ACME_ENABLED:-}" != 0 && -n "${TLM_ACME_EMAIL:-}${TLM_ACME_EMAIL_GCP_SECRET:-}" && -n "${TLM_CLOUDFLARE_TOKEN_SECRET:-}${TLM_CLOUDFLARE_TOKEN_GCP_SECRET:-}" ]]; then
   WILDCARD_ISSUER="tlm-acme-cloudflare"
+  # A Let's Encrypt staging certificate chains to a root that no trust store holds.
+  [[ "${TLM_ACME_SERVER:-}" != *staging* ]] || ACME_STAGING=1
 fi
 OPERATOR_NAMESPACE="tlm-system"
 # The tenant operator's webhook objects (milestone 7 brief, sections 1.2, 2.1 and 2.2).
@@ -173,7 +180,9 @@ check_gateway_https_404() {
 fetch_https_status() {
   local ca="$1"
   if [[ "${WILDCARD_ISSUER}" != platform-ca ]]; then
-    curl -sS -o /dev/null -w '%{http_code}' --max-time 10 \
+    local trust=()
+    [[ "${ACME_STAGING}" -eq 0 ]] || trust=(--insecure)
+    curl -sS ${trust[@]+"${trust[@]}"} -o /dev/null -w '%{http_code}' --max-time 10 \
       --resolve "${CHECK_HOST}:443:127.0.0.1" "${CHECK_HTTPS_URL}" 2>&1
     return
   fi
@@ -184,6 +193,24 @@ fetch_https_status() {
   [[ -s "${ca}" ]] || { echo "ca.crt is empty"; return 1; }
   curl -sS -o /dev/null -w '%{http_code}' --max-time 10 --cacert "${ca}" \
     --resolve "${CHECK_HOST}:443:127.0.0.1" "${CHECK_HTTPS_URL}" 2>&1
+}
+
+# The certificate Envoy serves, not just the Certificate object: its SAN is *.<root domain>, and the
+# issuer is Let's Encrypt (production) or its "(STAGING)" CA (staging, which no trust store holds,
+# so the HTTPS check above skips verification and this one asserts the issuer instead).
+check_served_acme_certificate() {
+  local cert issuer san
+  cert="$(openssl s_client -connect 127.0.0.1:443 -servername "${CHECK_HOST}" </dev/null 2>/dev/null |
+    openssl x509 -noout -issuer -ext subjectAltName 2>&1)" || { echo "${cert}"; return 1; }
+  issuer="$(grep '^issuer=' <<<"${cert}")"
+  san="$(grep 'DNS:' <<<"${cert}")"
+  [[ "${san}" == *"DNS:*.${ROOT_DOMAIN}"* ]] || { echo "SAN '${san}', want DNS:*.${ROOT_DOMAIN}"; return 1; }
+  if [[ "${ACME_STAGING}" -eq 1 ]]; then
+    [[ "${issuer}" == *"(STAGING)"* ]] || { echo "${issuer}, want an issuer CN containing (STAGING)"; return 1; }
+  else
+    [[ "${issuer}" == *"Let's Encrypt"* && "${issuer}" != *STAGING* ]] ||
+      { echo "${issuer}, want a Let's Encrypt production issuer"; return 1; }
+  fi
 }
 
 # The wildcard names *.<root domain> and comes from the expected issuer (decisions 23 and 37).
@@ -488,6 +515,9 @@ main() {
   run_ready_check "ClusterIssuer platform-ca ready" check_condition clusterissuer/platform-ca Ready
   run_ready_check "Certificate tlm-gateway-wildcard ready" check_condition certificate/tlm-gateway-wildcard Ready "${GATEWAY_NAMESPACE}"
   run_check "Certificate tlm-gateway-wildcard is *.${ROOT_DOMAIN} from ${WILDCARD_ISSUER}" check_wildcard_certificate
+  if [[ "${WILDCARD_ISSUER}" != platform-ca ]]; then
+    run_ready_check "Envoy serves a $([[ "${ACME_STAGING}" -eq 1 ]] && echo "Let's Encrypt staging" || echo "Let's Encrypt production") certificate for *.${ROOT_DOMAIN}" check_served_acme_certificate
+  fi
   run_ready_check "Certificate tlm-gateway-client ready" check_condition certificate/tlm-gateway-client Ready "${GATEWAY_NAMESPACE}"
   run_check "Certificate tlm-gateway-client is client auth from platform-ca" check_gateway_client_certificate
   run_check "EnvoyProxy tlm-proxy presents tlm-gateway-client-tls, TLS 1.3 minimum" check_envoyproxy_backend_tls
