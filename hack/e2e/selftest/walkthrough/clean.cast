@@ -1,0 +1,2 @@
+{"version":3,"term":{"cols":110,"rows":30},"title":"TLM walkthrough","command":"hack/walkthrough.sh"}
+[0.1, "o", "$ kubectl get tenants nexus-free nexus-premium\r\nnexus-free   free   https://nexus-free.127.0.0.1.nip.io\r\nadmin@nexus-free.example.com\r\n"]

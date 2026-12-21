@@ -102,7 +102,7 @@ JQ_SR_ELIGIBLE='.items[]|select(.metadata.deletionTimestamp==null)|select((.spec
 ac3_path_ok() {
   case "$1" in
     operators/*_test.go | operators/*/testdata/*) return 0 ;;
-    hack/e2e/* | hack/tenant-e2e.sh | hack/demo.sh | hack/record-demo.sh | hack/coverage-floor*) return 0 ;;
+    hack/e2e/* | hack/tenant-e2e.sh | hack/walkthrough.sh | hack/record-walkthrough.sh | hack/coverage-floor*) return 0 ;;
     Makefile | README.md | docs/*) return 0 ;;
     # Approved amendments: CLAUDE.md follows the docs, and the local kind node allows 250 pods (ADR decision 75).
     CLAUDE.md | deploy/kind/cluster.yaml) return 0 ;;
@@ -424,7 +424,7 @@ sr_before() {
   note "${paths:-  (none)}"
   while IFS= read -r p; do [[ -z "${p}" ]] || ac3_path_ok "${p}" || bad+="${p} "; done <<<"${paths}"
   [[ -n "${paths}" && -z "${bad}" ]]
-  check "AC 3" "every changed path is a test, testdata, e2e, demo, coverage script, Makefile, README or doc path; nothing under api/, config/, deploy/ (except the kind node config) or non-test operators/" $? "${bad}"
+  check "AC 3" "every changed path is a test, testdata, e2e, walkthrough, coverage script, Makefile, README or doc path; nothing under api/, config/, deploy/ (except the kind node config) or non-test operators/" $? "${bad}"
 
   note "## AC 13: /search before registration"
   expect_envoy_404 "AC 13" "${SR_ROMEO}" GET "${SR_PATH}"
@@ -1355,8 +1355,8 @@ m10_self_test() {
   t "ac3_path_ok: the e2e group" pass ac3_path_ok hack/e2e/m10-groups.sh
   t "ac3_path_ok: a self-test fixture" pass ac3_path_ok hack/e2e/selftest/tenants-search.json
   t "ac3_path_ok: the coverage floors" pass ac3_path_ok hack/coverage-floors.txt
-  t "ac3_path_ok: the demo scripts" pass test "$(ac3_path_ok hack/demo.sh && ac3_path_ok hack/record-demo.sh && echo y)" == y
-  t "ac3_path_ok: the write-up and the GIF" pass test "$(ac3_path_ok docs/tlm-platform/index.md && ac3_path_ok docs/demo/tlm-demo.gif && echo y)" == y
+  t "ac3_path_ok: the walkthrough scripts" pass test "$(ac3_path_ok hack/walkthrough.sh && ac3_path_ok hack/record-walkthrough.sh && echo y)" == y
+  t "ac3_path_ok: the write-up and the GIF" pass test "$(ac3_path_ok docs/tlm-platform/index.md && ac3_path_ok docs/walkthrough/tlm-walkthrough.gif && echo y)" == y
   t "ac3_path_ok: Makefile and README" pass test "$(ac3_path_ok Makefile && ac3_path_ok README.md && echo y)" == y
   t "ac3_path_ok: controller product code" fail ac3_path_ok operators/tenant/internal/controller/tenant_controller.go
   t "ac3_path_ok: a file named like testdata" fail ac3_path_ok operators/tenant/internal/controller/testdata_helper.go
@@ -1579,40 +1579,105 @@ m10_self_test() {
   APP_HDR_MISSING="" APP_NONCE=""
   M8_VALUES="${saved_values}"
 
-  # hack/demo.sh's timing limits (A.4, QA5: target 210s, fail over 270s), read by sourcing it: sourcing runs nothing.
-  local demo="${ROOT}/hack/demo.sh" rec="${ROOT}/hack/record-demo.sh"
-  st_demo() { bash -c 'source "$1" && demo_timing_verdict "$2"' _ "${demo}" "$1"; }
-  t "demo.sh: sourcing it runs nothing" pass test -z "$(bash -c 'source "$1"' _ "${demo}" 2>&1)"
-  t "demo.sh: the target is 210s and the limit 270s" pass test "$(bash -c 'source "$1"; echo "${TARGET}/${LIMIT}"' _ "${demo}")" == 210/270
-  t "demo_timing_verdict: 209s passes" pass st_demo 209
-  t "demo_timing_verdict: 210s passes without a note" pass test -z "$(st_demo 210 2>&1)"
-  t "demo_timing_verdict: 211s passes" pass st_demo 211
-  t "demo_timing_verdict: 211s notes the target" pass grep -q 'over the 210s target' <<<"$(st_demo 211 2>&1)"
-  t "demo_timing_verdict: 270s passes" pass st_demo 270
-  t "demo_timing_verdict: 271s fails" fail st_demo 271
-  t "demo_timing_verdict: 271s names the limit" pass grep -q 'over the 270s limit' <<<"$(st_demo 271 2>&1)"
-  unset -f st_demo
+  # hack/walkthrough.sh's timing limits (A.4, QA5: target 210s, fail over 270s), read by sourcing it: sourcing runs nothing.
+  local walk="${ROOT}/hack/walkthrough.sh" rec="${ROOT}/hack/record-walkthrough.sh"
+  st_walk() { bash -c 'source "$1" && walkthrough_timing_verdict "$2"' _ "${walk}" "$1"; }
+  t "walkthrough.sh: sourcing it runs nothing" pass test -z "$(bash -c 'source "$1"' _ "${walk}" 2>&1)"
+  t "walkthrough.sh: the target is 210s and the limit 270s" pass test "$(bash -c 'source "$1"; echo "${TARGET}/${LIMIT}"' _ "${walk}")" == 210/270
+  t "walkthrough_timing_verdict: 209s passes" pass st_walk 209
+  t "walkthrough_timing_verdict: 210s passes without a note" pass test -z "$(st_walk 210 2>&1)"
+  t "walkthrough_timing_verdict: 211s passes" pass st_walk 211
+  t "walkthrough_timing_verdict: 211s notes the target" pass grep -q 'over the 210s target' <<<"$(st_walk 211 2>&1)"
+  t "walkthrough_timing_verdict: 270s passes" pass st_walk 270
+  t "walkthrough_timing_verdict: 271s fails" fail st_walk 271
+  t "walkthrough_timing_verdict: 271s names the limit" pass grep -q 'over the 270s limit' <<<"$(st_walk 271 2>&1)"
+  unset -f st_walk
 
-  # hack/record-demo.sh --scan on made-up casts (asciicast v3: a header, then [interval, "o", text] events).
+  # hack/record-walkthrough.sh --scan on made-up casts (asciicast v3: a header, then [interval, "o", text] events).
   st_cast() { # <file> <text>: a one-event cast
-    { echo '{"version":3,"term":{"cols":110,"rows":30},"title":"TLM demo"}'; jq -cn --arg x "$2" '[0.1,"o",$x]'; } >"$1"
+    { echo '{"version":3,"term":{"cols":110,"rows":30},"title":"TLM walkthrough"}'; jq -cn --arg x "$2" '[0.1,"o",$x]'; } >"$1"
   }
-  st_cast "${d}/clean.cast" $'$ curl -s --json @setup.json https://demo.127.0.0.1.nip.io/setup\r\n  {"state":"active"}\r\n$ JWT=$(curl -s --json @login.json https://demo.127.0.0.1.nip.io/login | jq -r .token)\r\n  HTTP 200 (the JWT stays in $JWT)\r\n$ curl -s -H "Authorization: Bearer $JWT" https://demo.127.0.0.1.nip.io/channels\r\n  email: admin@example.com\r\n'
-  t "record-demo --scan: the demo's sign-in lines are clean" pass "${rec}" --scan "${d}/clean.cast" "${d}/clean.rep"
-  t "record-demo --scan: the report ends TOTAL PASS" pass grep -qx 'TOTAL PASS' "${d}/clean.rep"
-  t "record-demo --scan: it checks for eyJ" pass grep -q '^PASS eyJ' "${d}/clean.rep"
+  st_cast "${d}/clean.cast" $'$ curl -s --json @setup.json https://nexus-premium.127.0.0.1.nip.io/setup\r\n  {"state":"active"}\r\n$ JWT=$(curl -s --json @login.json https://nexus-premium.127.0.0.1.nip.io/login | jq -r .token)\r\n  HTTP 200 (the JWT stays in $JWT)\r\n$ curl -s -H "Authorization: Bearer $JWT" https://nexus-premium.127.0.0.1.nip.io/channels\r\n  email: admin@example.com\r\n'
+  t "record-walkthrough --scan: the walkthrough's sign-in lines are clean" pass "${rec}" --scan "${d}/clean.cast" "${d}/clean.rep"
+  t "record-walkthrough --scan: the report ends TOTAL PASS" pass grep -qx 'TOTAL PASS' "${d}/clean.rep"
+  t "record-walkthrough --scan: it checks for eyJ" pass grep -q '^PASS eyJ' "${d}/clean.rep"
   st_cast "${d}/jwt.cast" "  token: $(printf '%s' '{"alg":"HS256"}' | b64url).e30.sig"
-  t "record-demo --scan: a JWT (eyJ)" fail "${rec}" --scan "${d}/jwt.cast" "${d}/jwt.rep"
-  t "record-demo --scan: the eyJ verdict fails" pass grep -q '^FAIL eyJ (a JWT): 1' "${d}/jwt.rep"
-  st_cast "${d}/bearer.cast" $'$ curl -H "Authorization: Bearer \e[1mey\e[0mabc" https://demo.127.0.0.1.nip.io/channels'
-  t "record-demo --scan: Bearer ey, escapes stripped" fail "${rec}" --scan "${d}/bearer.cast" "${d}/bearer.rep"
-  t "record-demo --scan: the Bearer verdict fails" pass grep -q '^FAIL Bearer ey (a bearer JWT): 1' "${d}/bearer.rep"
-  st_cast "${d}/link.cast" 'open https://demo.127.0.0.1.nip.io/setup?k=v'
-  t "record-demo --scan: a setup link" fail "${rec}" --scan "${d}/link.cast" "${d}/link.rep"
-  t "record-demo --scan: the /setup? verdict fails" pass grep -q '^FAIL /setup? (a setup link): 1' "${d}/link.rep"
-  t "record-demo --scan: the report never holds the value" fail grep -q 'k=v' "${d}/link.rep"
+  t "record-walkthrough --scan: a JWT (eyJ)" fail "${rec}" --scan "${d}/jwt.cast" "${d}/jwt.rep"
+  t "record-walkthrough --scan: the eyJ verdict fails" pass grep -q '^FAIL eyJ (a JWT): 1' "${d}/jwt.rep"
+  st_cast "${d}/bearer.cast" $'$ curl -H "Authorization: Bearer \e[1mey\e[0mabc" https://nexus-premium.127.0.0.1.nip.io/channels'
+  t "record-walkthrough --scan: Bearer ey, escapes stripped" fail "${rec}" --scan "${d}/bearer.cast" "${d}/bearer.rep"
+  t "record-walkthrough --scan: the Bearer verdict fails" pass grep -q '^FAIL Bearer ey (a bearer JWT): 1' "${d}/bearer.rep"
+  st_cast "${d}/link.cast" 'open https://nexus-premium.127.0.0.1.nip.io/setup?k=v'
+  t "record-walkthrough --scan: a setup link" fail "${rec}" --scan "${d}/link.cast" "${d}/link.rep"
+  t "record-walkthrough --scan: the /setup? verdict fails" pass grep -q '^FAIL /setup? (a setup link): 1' "${d}/link.rep"
+  t "record-walkthrough --scan: the report never holds the value" fail grep -q 'k=v' "${d}/link.rep"
   st_cast "${d}/pw.cast" 'the admin password is here'
-  t "record-demo --scan: the word password" fail "${rec}" --scan "${d}/pw.cast" "${d}/pw.rep"
-  t "record-demo --scan: no cast" fail "${rec}" --scan "${d}/none.cast"
+  t "record-walkthrough --scan: the word password" fail "${rec}" --scan "${d}/pw.cast" "${d}/pw.rep"
+  t "record-walkthrough --scan: no cast" fail "${rec}" --scan "${d}/none.cast"
   unset -f st_cast
+
+  # The committed fixtures: the banned word, the ACME email and the real domain (hack/e2e/selftest/walkthrough).
+  local w="${fx}/walkthrough"
+  t "walkthrough fixtures: no file name holds the banned word" fail bash -c 'ls "$1" | grep -qi demo' _ "${w}"
+  t "scan fixture clean.cast passes" pass "${rec}" --scan "${w}/clean.cast" "${d}/fx-clean.rep"
+  t "scan fixture clean.cast: the report ends TOTAL PASS" pass grep -qx 'TOTAL PASS' "${d}/fx-clean.rep"
+  t "scan fixture banned-word.cast fails" fail "${rec}" --scan "${w}/banned-word.cast" "${d}/fx-word.rep"
+  t "scan fixture stray-error.cast fails" fail "${rec}" --scan "${w}/stray-error.cast" "${d}/fx-stray.rep"
+  t "scan fixture stray-error.cast: the report names stray error output" pass grep -q 'stray error output' "${d}/fx-stray.rep"
+  t "scan fixture acme-email.cast fails with no email set too (an address outside example.com)" fail env -u TLM_ACME_EMAIL "${rec}" --scan "${w}/acme-email.cast" "${d}/fx-mail0.rep"
+  t "scan fixture acme-email.cast fails with the email set" fail env TLM_ACME_EMAIL=nobody@example.invalid "${rec}" --scan "${w}/acme-email.cast" "${d}/fx-mail.rep"
+  t "scan fixture acme-email.cast: the report is written" pass test -s "${d}/fx-mail.rep"
+  t "scan fixture acme-email.cast: the report never holds the local part" fail grep -qi nobody "${d}/fx-mail.rep"
+  t "scan fixture acme-email.cast: the report never holds the domain" fail grep -qi invalid "${d}/fx-mail.rep"
+  t "scan fixture real-domain.cast fails by default" fail env -u TLM_ROOT_DOMAIN "${rec}" --scan "${w}/real-domain.cast" "${d}/fx-real0.rep"
+  t "scan fixture real-domain.cast passes with TLM_ROOT_DOMAIN set" pass env TLM_ROOT_DOMAIN=tenants.example.test "${rec}" --scan "${w}/real-domain.cast" "${d}/fx-real1.rep"
+
+  # platform-up --render-only with the ACME variables prints neither the email nor the token, and names the issuer.
+  mkdir -p "${d}/bin"
+  printf '#!/usr/bin/env bash\nif [[ "$*" == *tlm-acme-email* ]]; then echo nobody@example.invalid; else echo FAKE-TOKEN-123; fi\n' >"${d}/bin/gcloud"
+  chmod +x "${d}/bin/gcloud"
+  rp_render() { PATH="${d}/bin:${PATH}" env TLM_ROOT_DOMAIN=tenants.example.test TLM_ACME_EMAIL_GCP_SECRET=projects/test-project/secrets/tlm-acme-email \
+    TLM_CLOUDFLARE_TOKEN_GCP_SECRET=projects/test-project/secrets/tlm-cloudflare-api-token "${ROOT}/hack/platform-up.sh" --render-only; }
+  rp_render >"${d}/render.out" 2>&1
+  t "platform-up --render-only with the GCP variables: exits 0" pass rp_render
+  t "platform-up --render-only: the output names tlm-acme-cloudflare" pass grep -q 'tlm-acme-cloudflare' "${d}/render.out"
+  t "platform-up --render-only: no email in the output" fail grep -qiE 'nobody|invalid' "${d}/render.out"
+  t "platform-up --render-only: no token in the output" fail grep -q 'FAKE-TOKEN-123' "${d}/render.out"
+  t "platform-up --render-only: the email shows as <redacted>" pass grep -q '<redacted>' "${d}/render.out"
+  unset -f rp_render
+
+  # ensure_token_secret with stub gcloud and kubectl: a failed pipe leaves no Secret, and an empty Secret is replaced.
+  # The stub kubectl keeps the Secret in $SD/secret; its create writes the file even when stdin is empty, as the real one does.
+  mkdir -p "${d}/tsbin" "${d}/tsstate"
+  cat >"${d}/tsbin/kubectl" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  *"get namespace"*) exit 0 ;;
+  *"get secret"*"-o name"*) [[ -f "${SD}/secret" ]] ;;
+  *"get secret"*go-template*) [[ -f "${SD}/secret" ]] && wc -c <"${SD}/secret" | tr -d ' ' ;;
+  *"create secret"*) cat >"${SD}/secret" ;;
+  *"delete secret"*) rm -f "${SD}/secret" ;;
+esac
+STUB
+  printf '#!/usr/bin/env bash\nif [[ "${GCLOUD_FAIL:-0}" == 1 ]]; then exit 1; fi\nprintf FAKE-TOKEN-123\n' >"${d}/tsbin/gcloud"
+  chmod +x "${d}/tsbin/kubectl" "${d}/tsbin/gcloud"
+  ts_run() { # <GCLOUD_FAIL>: runs ensure_token_secret from a sourced platform-up in a clean shell
+    PATH="${d}/tsbin:${PATH}" SD="${d}/tsstate" GCLOUD_FAIL="$1" TLM_CLOUDFLARE_TOKEN_SECRET=cloudflare-api-token \
+      TLM_CLOUDFLARE_TOKEN_GCP_SECRET=projects/test-project/secrets/tlm-cloudflare-api-token \
+      bash -c 'source "$1/hack/platform-up.sh" && ensure_token_secret' _ "${ROOT}" >"${d}/ts.out" 2>&1
+  }
+  rm -f "${d}/tsstate/secret"
+  t "ensure_token_secret: a failing gcloud makes it exit non-zero" fail ts_run 1
+  t "ensure_token_secret: a failing gcloud leaves no Secret" fail test -e "${d}/tsstate/secret"
+  : >"${d}/tsstate/secret"
+  t "ensure_token_secret: an empty existing Secret is recreated" pass ts_run 0
+  t "ensure_token_secret: the recreated Secret is not empty" pass test -s "${d}/tsstate/secret"
+  printf 'KEEP' >"${d}/tsstate/secret"
+  t "ensure_token_secret: a non-empty existing Secret is kept without calling gcloud" pass ts_run 1
+  t "ensure_token_secret: the kept Secret is unchanged" pass grep -qx KEEP "${d}/tsstate/secret"
+  : >"${d}/tsstate/secret"
+  t "ensure_token_secret: an empty Secret and a failing gcloud exits non-zero" fail ts_run 1
+  t "ensure_token_secret: that failure leaves no Secret" fail test -e "${d}/tsstate/secret"
+  t "ensure_token_secret: the output never holds the token" fail grep -q FAKE-TOKEN-123 "${d}/ts.out"
+  unset -f ts_run
 }
