@@ -4,9 +4,9 @@ TLM is a Kubernetes platform that provisions isolated tenants and deploys apps i
 
 TLM is app-agnostic. [Nexus](https://github.com/thequantaspace/nexus), a Slack-like team chat app, is the reference app it deploys. An app plugs in by registering one ServiceBlueprint per service, so we add a service to every tenant without changing TLM.
 
-![The TLM demo: a tenant created and followed to Ready, its admin signed in and posting a message, a search service onboarded with one ServiceBlueprint, the tenant deleted](docs/demo/tlm-demo.gif)
+![The TLM walkthrough: the tenants nexus-free and nexus-premium created and followed to Ready, the premium admin signed in, posting a message, the premium token refused by nexus-free, the search blueprint registered and the message found through search, both tenants deleted](docs/walkthrough/tlm-walkthrough.gif)
 
-The demo above is `hack/demo.sh`, recorded with `hack/record-demo.sh` ([cast](docs/demo/tlm-demo.cast)).
+The walkthrough above is `hack/walkthrough.sh`, recorded with `hack/record-walkthrough.sh` ([cast](docs/walkthrough/tlm-walkthrough.cast)). We recorded it on a real domain with a public Let's Encrypt certificate ([Run on a real domain](#run-on-a-real-domain)).
 
 ## Prerequisites
 
@@ -56,13 +56,35 @@ We keep this repository and [Nexus](https://github.com/thequantaspace/nexus) sid
    curl --cacert platform-ca.crt -H "Authorization: Bearer $JWT" https://acme.127.0.0.1.nip.io/channels
    ```
 
-5. Run the demo. It creates a tenant, signs its admin in and posts a message, onboards the search service with one new ServiceBlueprint, deletes the tenant and removes the blueprint again, so it leaves the cluster as it found it. It takes about two minutes on a ready cluster (126 s and 117 s in the milestone 10 gate).
+5. Run the walkthrough. It creates two tenants, `nexus-free` on the free plan and `nexus-premium` on the subscription plan. On `nexus-premium` it signs the admin in and posts a message, and then shows that the premium token gets 401 on `nexus-free`. It registers the search blueprint and finds the message through search. At the end it deletes both tenants and the blueprint, so it leaves the cluster as it found it. It took 118 s and 130 s on a ready cluster in the milestone 11 gate.
 
    ```sh
-   hack/demo.sh
+   make walkthrough
    ```
 
 `make platform-down` deletes the cluster.
+
+## Run on a real domain
+
+By default, tenants are served under `127.0.0.1.nip.io` with a wildcard certificate from the platform CA. On a domain that you control in Cloudflare, `make platform-up` can get a public Let's Encrypt wildcard for `*.<your-domain>` through the DNS-01 challenge instead. The kind cluster needs only outbound HTTPS for that. ADR 0001 decision 85 has the design.
+
+1. In Cloudflare, create a custom API token with the permissions **Zone / DNS / Edit** and **Zone / Zone / Read**, for one specific zone: `<your-domain>`.
+2. Run `gcloud auth login`. Store the token in GCP Secret Manager, in a project that `gcloud` can read, with no trailing newline. Use the console, so the token stays out of your shell history. Store the ACME account email there as a second secret, also with no trailing newline.
+3. For each tenant, add an A record `<subdomain>.<your-domain>` that points to `127.0.0.1`, DNS only. The records let a browser on the same machine reach the tenants. Don't add a wildcard record.
+4. Install the platform with the Let's Encrypt staging server first. Staging has no tight rate limit. Browsers don't trust its certificate, so `platform-check` checks it by issuer name and SAN.
+
+   ```sh
+   TLM_ROOT_DOMAIN=<your-domain> \
+   TLM_CLOUDFLARE_TOKEN_GCP_SECRET=projects/<project>/secrets/<token-secret> \
+   TLM_ACME_EMAIL_GCP_SECRET=projects/<project>/secrets/<email-secret> \
+   TLM_ACME_SERVER=https://acme-staging-v02.api.letsencrypt.org/directory \
+   make platform-up
+   ```
+
+   `platform-up` pipes the token from GCP Secret Manager into the Secret `cloudflare-api-token` in `platform-pki` and never prints it. An existing Secret is left as it is. If you created the Secret yourself, set `TLM_ACME_EMAIL` and `TLM_CLOUDFLARE_TOKEN_SECRET` instead of the two GCP variables.
+5. Run the same command without `TLM_ACME_SERVER`. `platform-up` switches to the production server, deletes the staging wildcard Secret, and cert-manager reissues it. Production allows 5 duplicate certificates a week.
+
+Then call a tenant with no `--cacert`, for example `curl -i https://<subdomain>.<your-domain>/channels`. The full e2e, `hack/tenant-e2e.sh`, trusts the platform CA, so run it only on the default setup.
 
 ## Bring your own app
 
@@ -79,7 +101,7 @@ TLM deploys any app that ships a Helm chart, a Helm-based operator and one Servi
 
 ## Status
 
-Milestones 1 to 10 are done: the APIs, the shared PKI, the ExtendedNamespace operator, the Nexus stub services and their Helm operators, the tenant reconciler, the webhooks, the admin bootstrap, finalizer cleanup, and the envtest suite with a kind e2e that onboards a seventh service through one blueprint. [Progress](docs/progress.md) records each one.
+Milestones 1 to 11 are done: the APIs, the shared PKI, the ExtendedNamespace operator, the Nexus stub services and their Helm operators, the tenant reconciler, the webhooks, the admin bootstrap, finalizer cleanup, the envtest suite with a kind e2e that onboards a seventh service through one blueprint, and a real domain with a public Let's Encrypt certificate. [Progress](docs/progress.md) records each one.
 
 ## License
 

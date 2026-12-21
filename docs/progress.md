@@ -1,6 +1,6 @@
 # TLM Platform Progress
 
-This file tracks the status of the ten milestones in `docs/architecture.md`.
+This file tracks the status of the ten milestones in `docs/architecture.md`, and of milestone 11, which runs TLM on a real domain.
 
 Status legend: Not started / In progress / In review / Verified / Blocked.
 
@@ -17,6 +17,7 @@ Status legend: Not started / In progress / In review / Verified / Blocked.
 | 8b | Harden milestone 8: welcome dedupe across replicas, a persisted invite time, and local `localdomain` answers in CoreDNS | Verified | Senior Software Engineer, Senior Platform Engineer, Senior DevOps Engineer | Notification claims each welcome key in the tenant's Redis (decision 56), Tenant status persists `invitationSentAt` for the `adminStatus` poll (decision 57), CoreDNS answers `localdomain` with NXDOMAIN on kind (decision 58), and notification now depends on redis (decision 59). Every criterion is verified, the contract-fixture re-sync (H1.9) included, after the nexus commit `ef51656`. Merged: tlm PR #10 (merge `53e33e5`) and nexus PR #8 (merge `a183436`) (see Milestone 8b). |
 | 9 | Add finalizer cleanup | Verified | Senior Software Engineer, Senior Platform Engineer, Senior DevOps Engineer | The Tenant finalizer `tlm.quantaspace.com/cleanup` (decision 60): a foreground ExtendedNamespace delete, `phase: Deleting` with `Deleting` and `DeletionBlocked` (decision 62), no forced deletion (decision 61), the host held until the holder is gone (decision 63), three RBAC verbs (decision 65) and the deletion metrics (decision 67). Every acceptance criterion has evidence from the fresh gate cluster (see Milestone 9). Pushed on `milestone/09-finalizer-cleanup` in both repos; tlm PR #11 and nexus PR #9 are open and not merged (checked with `gh pr view` during milestone 10). |
 | 10 | Write envtest tests and a kind e2e demo that registers a seventh service through a blueprint; then the README, a demo GIF and the project write-up | Verified | Senior Software Engineer, Senior Platform Engineer, Senior DevOps Engineer, Product Manager | Nexus's optional seventh service, `search`, onboarded through `blueprints/extra/search.yaml` with no TLM product change (decisions 68 to 70); envtest specs T1 to T6 and per-package coverage floors with `make cover-check` (decisions 71 and 72); the e2e group `search`; `make demo` and a regenerable GIF (decision 73); the README and the write-up `docs/tlm-platform/index.md` (decision 74); the kind node's 250-pod limit (decision 75). Addendum A makes the Nexus services real: JSON answers in the per-tenant stores, an HS256 JWT on every protected route, the `X-Nexus-Service` header as the routing proof, search querying messaging, and a demo that signs in and posts (decisions 76 to 84). The fresh-cluster gate passed on 2026-12-16: `TOTAL 1397 PASS, 0 FAIL` in the full e2e, both demo runs within the target, and Every criterion Verified (see Milestone 10). |
+| 11 | Serve TLM on a real domain with a public Let's Encrypt wildcard, and rename the demo to the walkthrough with real tenant names | Verified | Senior Software Engineer, Senior Platform Engineer, Senior DevOps Engineer, Product Manager | `nexus-free` and `nexus-premium` at `<tenant>.thequantaspace.com` behind a Let's Encrypt wildcard issued by Cloudflare DNS-01 on kind; the Cloudflare token piped from GCP Secret Manager with no External Secrets Operator; staging, then production; pinned recursive nameservers; `hack/walkthrough.sh` and `docs/walkthrough/` replace the demo (decision 85). The repository default stays `127.0.0.1.nip.io`. The fresh-cluster gate passed on 2026-12-21, and every criterion is Verified (see Milestone 11). |
 
 ## Milestone 8: admin bootstrap and the welcome email
 
@@ -503,9 +504,90 @@ Evidence file names are short: `30` means `30-envtest-specs.txt`; `iter/` and `r
 - **AC 19's terminating-namespace budget can be exceeded.** One `search` group run during integration, before the gate, logged 13 "namespace is being terminated" errors against the collector's budget of 10, so the collector gave `10 PASS, 2 FAIL` object verdicts and AC 19's regression line failed. Every one of those errors came before the finalizer cleared, while the namespace controller was still sweeping, and the gate's run passed (`12 PASS, 0 FAIL`). We left the budget at 10. The run's log keeps the verdicts (`iter/search-group-integration-r5-ac19-flake.log`); its per-object lines were in that run's `44-search-deletion.txt`, which the gate rewrote, so the count of 13 comes from the orchestrator's reading of it.
 - **The extended-namespace coverage floor has 3 statements of margin.** Two of its branches run only when a write races the API server, so its count varies between runs of the same code (decision 72).
 
+## Milestone 11: real domain and real names
+
+Evidence lives in `.verification/m11-real-domain/`, which git ignores. The approved plan, with the owner's steps and the gate, is `00-plan.md` there. tlm-platform uses the branch `milestone/11-real-domain`, cut from `main` at `360cf81`, with one PR. Nexus needs no change, so it gets no branch unless the gate shows a need.
+
+### Plan
+
+TLM should read as a production operator platform, not a prototype. The Tenants `nexus-free` (plan free) and `nexus-premium` (plan subscription) are served at `nexus-free.thequantaspace.com` and `nexus-premium.thequantaspace.com`, behind a public Let's Encrypt wildcard for `*.thequantaspace.com`. cert-manager issues it with DNS-01 through Cloudflare, on the local kind cluster. We re-record the walkthrough with no "demo" anywhere in it. Verification is a set of targeted checks on one fresh cluster, without the 99-minute full e2e. ADR 0001 decision 85 records the design.
+
+- **Domain policy.** The owner chose option (a): the repository default stays `127.0.0.1.nip.io`, and every script still runs with no ACME variables. The owner's domain appears only in the recorded cast and GIF, the write-up and the docs that describe the recording. Scripts take it from `TLM_ROOT_DOMAIN` at run time. The ACME email appears nowhere.
+- **The token path.** `platform-up` pipes the Cloudflare token from GCP Secret Manager into the Secret in `platform-pki` when `TLM_CLOUDFLARE_TOKEN_GCP_SECRET` is set and the Secret is missing. It reads the ACME email from `TLM_ACME_EMAIL_GCP_SECRET` into a variable that it never prints. We skip the External Secrets Operator, because it needs a download and a controller for one Secret.
+- **Staging, then production.** Iterations use Let's Encrypt staging. Production issues at most twice this week, because the rate limit allows 5 duplicate certificates a week.
+- **Recursive nameservers.** With the ACME issuer enabled, cert-manager checks DNS-01 propagation against `1.1.1.1:53` and `8.8.8.8:53` only, so the kind DNS chain can't cache a negative answer for the TXT record. The default install doesn't change.
+- **The walkthrough.** `hack/demo.sh`, `hack/record-demo.sh`, `docs/demo/` and the Make targets `demo` and `record-demo` are renamed to `hack/walkthrough.sh`, `hack/record-walkthrough.sh`, `docs/walkthrough/` and `walkthrough` and `record-walkthrough`. It creates both Tenants, signs in and uses the app on `nexus-premium`, shows that premium's JWT gets 401 on `nexus-free`, and deletes both.
+
+The work split, with exclusive file ownership:
+- `hack/platform-up.sh` (the GCP pipe, the email redaction and the reissue on a server change), `hack/platform-check.sh` (the staging and production checks), `deploy/platform/pki/cert-manager-values.yaml` and the comments in `deploy/platform/pki/acme/cloudflare-clusterissuer.yaml` (Senior DevOps Engineer).
+- `hack/walkthrough.sh`, `hack/record-walkthrough.sh`, the recording and the `Makefile` targets (Senior Software Engineer).
+- `hack/e2e/m10-groups.sh` (the renamed path tests and cast fixtures, and new scan self-tests) and the gate runner (Senior Platform Engineer).
+- ADR 0001 decision 85 and its amendment notes, this file, `README.md`, `CLAUDE.md`, the write-up and `docs/architecture.md` (Product Manager).
+
+The owner creates the Cloudflare token, runs `gcloud auth login`, stores the token and the ACME email in GCP Secret Manager with no trailing newline, adds the two A records, and approves recreating the kind cluster, the two production issuances and committing the new recording.
+
+### What we did
+
+- **The issuer and the token (Senior DevOps Engineer).** `platform-up` pipes the Cloudflare token from `gcloud secrets versions access` into the Secret `cloudflare-api-token` in `platform-pki`, with xtrace off, when `TLM_CLOUDFLARE_TOKEN_GCP_SECRET` is set and the Secret is missing or empty. A failed pipe leaves no Secret behind. The ACME email comes from `TLM_ACME_EMAIL_GCP_SECRET` into a variable we never print, and `--render-only` prints it as `<redacted>`. With the ACME issuer enabled, cert-manager gets `--dns01-recursive-nameservers-only --dns01-recursive-nameservers=1.1.1.1:53,8.8.8.8:53`. When `TLM_ACME_SERVER` changes between runs, `platform-up` deletes `tlm-gateway-wildcard-tls` and waits until cert-manager reissues it. `platform-check` checks a staging certificate by issuer name and SAN, and a production one with the system trust store only.
+- **The walkthrough (Senior Software Engineer).** `hack/walkthrough.sh` and `hack/record-walkthrough.sh` replace the demo scripts, `docs/walkthrough/tlm-walkthrough.{cast,gif}` replace `docs/demo/`, and the Make targets are `walkthrough` and `record-walkthrough`, with no old aliases. The script applies one YAML with both Tenants, follows both to Ready, shows the plans, the URLs and workspace at 1/1 and 2/2, signs in and uses the app on `nexus-premium`, sends premium's JWT to `nexus-free` for a 401, adds and removes search, and deletes both Tenants. With a production certificate no printed or run command uses `--cacert`. The scan also fails on the word "demo", on the ACME email and on any host outside `127.0.0.1.nip.io`, `*.${TLM_ROOT_DOMAIN}` and `example.com`.
+- **Tests (Senior Platform Engineer).** The renamed path tests and cast fixtures in `hack/e2e/m10-groups.sh`, and new self-tests: a cast with the banned word fails, a cast with a planted ACME email fails and the report never holds the address, a real-domain host fails by default and passes with `TLM_ROOT_DOMAIN` set, and `--render-only` with the GCP variables names `tlm-acme-cloudflare` and shows the email as `<redacted>`. Two mutations of the token Secret code each make the self-test fail, and the restored file is identical (`06-mutation-check.txt`).
+- **Docs (Product Manager).** ADR 0001 decision 85 and the amendment notes on decisions 23, 37, 73, 74 and 83, this section, the README's "Run on a real domain", `CLAUDE.md`, `docs/architecture.md` and the write-up.
+
+Found and fixed during the gate:
+- **A `grep` error leaked into the first recording.** The websocket step polled for its header file before curl had written it, and `grep` printed `No such file or directory`. The two timed runs (`21a`, `21b`) show the same line and still exit 0. We added a "stray error output" check to the cast scan in `hack/record-walkthrough.sh`, and the first cast failed it with 2 hits (`54-flawed-cast-scan.txt`); two self-tests with the fixture `hack/e2e/selftest/walkthrough/stray-error.cast` keep the check in place. A one-line fix, `grep -s` on that poll in `hack/walkthrough.sh`, removed it, and the final recording passes the check with 0 hits (`52-cast-hygiene.txt`).
+- **The gate runner's step 4 failed once** with `issuance_times: command not found`, because the runner did not export that function. The certificate checks before it had passed. We exported it and reran the step (`gate-run.log`, `11-cert-staging.txt`).
+
+### How we verified it
+
+We iterated on one staging cluster, then ran the gate on a fresh cluster on 2026-12-21, from 20:15Z to 20:41Z, with `.verification/m11-real-domain/run-gate.sh`. The runner never prints either secret value. The grep in step 10 takes both from `gcloud` through a pipe.
+
+| Step | What | Result | Evidence |
+|------|------|--------|----------|
+| 1 | `make test NEXUS_DIR=../nexus`, `make lint`, `hack/tenant-e2e.sh --self-test` | Every package `ok`; lint `0 issues`; `self-test: 807 tests, 0 failed` | `01-unit-lint.txt`, `02-selftest.txt` |
+| 2 | `platform-up --render-only` with no ACME variables, against `main` | 343 lines each, `diff: empty` | `03-default-render.txt` |
+| 3 | `kind delete cluster`, then `platform-up` with staging and the GCP variables | `creating Secret platform-pki/cloudflare-api-token from GCP Secret Manager`, the ClusterIssuer Ready, `Envoy serves a Let's Encrypt staging certificate`, `platform-check: all checks passed` | `10-up-staging.txt` |
+| 4 | The wildcard, the issuer and the Secret's keys | Ready, issuer `CN=(STAGING) Dastardly Durum YR1`, SAN `*.thequantaspace.com`, keys `["api-token"]`; 81 s from CertificateRequest to Ready | `11-cert-staging.txt` |
+| 5 | `platform-up` with production, same cluster | `ACME server changed; deleting tlm-gateway-wildcard-tls`, a new CertificateRequest `tlm-gateway-wildcard-2`, Ready 80 s later, `Envoy serves a Let's Encrypt production certificate`, `platform-check: all checks passed` | `12-up-prod.txt` |
+| 6 | `openssl s_client` for `nexus-premium.thequantaspace.com`, then `curl` with no `--cacert` | Chain `YR1`, `Root YR`, `ISRG Root X1`; SAN `*.thequantaspace.com`; `Verify return code: 0 (ok)`; the check host gives 404 | `13-tls-prod.txt` |
+| 7 | Nexus images, operators and blueprints, then both Tenants | `check-operators: all 29 checks passed`; both Ready, plans `free` and `subscription`, workspace `1/1` and `2/2`; both hosts `HTTP/2 401` with `x-nexus-service: workspace`. `kind load` failed for three images and the script loaded a flattened copy, the known legacy-builder limitation from milestone 10 | `20-tenants.txt` |
+| 8 | `hack/walkthrough.sh` twice | exit 0, 118 s and 130 s; both before the `grep -s` fix above | `21-walkthrough-runs.txt`, `21a-walkthrough-run1.txt`, `21b-walkthrough-run2.txt` |
+| 9 | `make record-walkthrough`, after the fix | `TOTAL PASS`; the walkthrough took 143 s in the recording; GIF 1,231,189 bytes, 40 frames, 53.3 s | `50-record-run.txt`, `52-cast-hygiene.txt`, `53-gif-meta.txt` |
+| 10 | Both secret values against the evidence, `git diff main`, the untracked files and the cast | `hits=0` | `60-secret-grep.txt` |
+| 11 | The old names outside the history files | `hits=0` | `61-docs-grep.txt` |
+| 60, 61 | Relative links in the READMEs and docs; the write-up's allowlist, name and style scan, after the gate's figures went in | See the files | `60-doc-links.txt`, `61-writeup-hygiene.txt` |
+
+The two A records resolve to `127.0.0.1` (we checked with `dig`).
+
+### Acceptance criteria
+
+The gate passed on 2026-12-21. Evidence file names are short: `10` means `10-up-staging.txt`.
+
+| AC | Criterion | Status | Evidence |
+|----|-----------|--------|----------|
+| 1 | With no ACME variables, `platform-up --render-only` output is byte-identical to main's (nip.io and platform-ca) | Verified: 343 lines each, empty diff | 03 |
+| 2 | On a fresh cluster with `TLM_ROOT_DOMAIN=thequantaspace.com` and the GCP variables, platform-up creates the token Secret from GCP with no human step, and `ClusterIssuer tlm-acme-cloudflare` is Ready | Verified: the cluster was deleted and recreated, the Secret was created from GCP, the issuer condition met, keys `["api-token"]` | 10, 11 |
+| 3 | With the staging server, `tlm-gateway-wildcard` is Ready, with SAN `*.thequantaspace.com` and an issuer CN containing `(STAGING)`, and platform-check passes | Verified | 10, 11 |
+| 4 | Rerun with the production server: the certificate is reissued and Ready, and platform-check passes with system trust only | Verified: `tlm-gateway-wildcard-2`, Ready in 80 s | 12 |
+| 5 | `curl https://nexus-free.thequantaspace.com/channels` with no `--cacert` gives 401 and `x-nexus-service: workspace`, and so does `nexus-premium` | Verified | 20 |
+| 6 | `openssl s_client -servername nexus-premium.thequantaspace.com` shows the Let's Encrypt chain (an ISRG root), the SAN and `Verify return code: 0` | Verified: root `ISRG Root X1` | 13 |
+| 7 | Both Tenants are Ready, with plans free and subscription, and workspace replicas 1 and 2 | Verified | 20 |
+| 8 | Two clean runs of `hack/walkthrough.sh`, each under 270 s | Verified: exit 0 in 118 s and 130 s. Both printed the `grep` error fixed above; the fixed script ran once more in the recording, in 143 s | 21, 21a, 21b, 50 |
+| 9 | The `record-walkthrough` scan says `TOTAL PASS`, with zero "demo", zero ACME email, zero JWT, setup link or token, and only allowed hosts; the GIF is at most 5 MB and 120 s | Verified: 1,231,189 bytes, 53.3 s | 52, 53 |
+| 10 | The token value and the email are in no evidence file, log or committed file, by a grep that takes the values from GCP in a pipe and never prints them | Verified: `hits=0` | 60 |
+| 11 | `hack/tenant-e2e.sh --self-test` passes, and so do the m10 self-tests; `make test` and `make lint` pass | Verified: 807 tests, 0 failed, rerun after the final script edits; lint `0 issues` | 01, 02 |
+| 12 | Docs and ADR match: grep for `hack/demo.sh`, `tlm-demo`, `make demo` and `docs/demo` finds no hits outside progress history and ADR history | Verified: `hits=0`; a rerun that adds `docs/demo` and `hack/record-demo.sh` hits only this file and ADR 0001 | 61 |
+
+### Known limitations
+
+- **The full e2e doesn't run under the ACME issuer.** `hack/tenant-e2e.sh` trusts `platform-ca` with `--cacert`, so it needs the default issuer (decision 85).
+- **Staging certificates aren't trusted by browsers.** They don't chain to a public root, so `platform-check` checks them by issuer name and SAN.
+- **Production certificates are rate limited.** Let's Encrypt allows 5 duplicate certificates a week, so every iteration uses staging first.
+- **The wildcard name is public.** Every production issuance of `*.thequantaspace.com` is recorded in Certificate Transparency logs.
+- **The DNS over HTTPS fallback hasn't run.** UDP port 53 to `1.1.1.1` and `8.8.8.8` worked in the gate, so we didn't need it. On a network that blocks it, cert-manager needs `https://1.1.1.1/dns-query` instead (decision 85).
+
 ## Open questions
 
-Design gaps found before milestone 1 are settled in docs/adr/0001-design-clarifications.md (decisions 1–84).
+Design gaps found before milestone 1 are settled in docs/adr/0001-design-clarifications.md (decisions 1–85).
 
 Parked: cross-tenant discoverability, which replaces cross-tenant communication (ADR 0001 decision 36) and needs its own design.
 
@@ -515,6 +597,9 @@ From milestone 10:
 1. Merge order: milestone 9 (tlm PR #11, nexus PR #9, both open) merges before milestone 10.
 2. The fresh-cluster gate passed on 2026-12-16, and every milestone 10 criterion is Verified. The README's step 4 ran as written on the gate cluster after the gate (62), because the gate runs the README's commands through the e2e and the demo rather than verbatim.
 3. The orchestrator took four Addendum A defaults without asking the owner, and each can be reversed: one workspace per Tenant (QA2), removing `POST /notify` (QA3), messaging to realtime over mutual TLS (QA6) and a 1-hour JWT with no refresh (QA8). Decisions 80, 81 and 77 record them.
+
+From milestone 11:
+1. The PR waits for the owner's review of the new GIF before it merges, because it changes what viewers see.
 
 ## Known limitations
 

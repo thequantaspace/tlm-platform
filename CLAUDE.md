@@ -35,7 +35,8 @@ Work through the milestones in `docs/architecture.md`, in order. For each one:
 - `make lint`: golangci-lint
 - `make platform-up`: kind cluster plus the full platform install
 - `hack/platform-check.sh`: platform readiness check
-- `make demo`: `hack/demo.sh` on a running cluster with Nexus installed: a Tenant, the admin's sign-in and a message, the optional search blueprint, then the deletion (`make record-demo` regenerates `docs/demo/`)
+- `make walkthrough`: `hack/walkthrough.sh` on a running cluster with Nexus installed: the Tenants `nexus-free` and `nexus-premium`, the premium admin's sign-in, a message and search, premium's token refused by `nexus-free`, then both deletions (`make record-walkthrough` regenerates `docs/walkthrough/`)
+- `TLM_ROOT_DOMAIN=<domain> TLM_CLOUDFLARE_TOKEN_GCP_SECRET=projects/<project>/secrets/<name> TLM_ACME_EMAIL_GCP_SECRET=projects/<project>/secrets/<name> make platform-up`: the platform on a real domain with a Let's Encrypt wildcard; set `TLM_ACME_SERVER` to the staging directory first (README, "Run on a real domain")
 
 ## Definition of done
 

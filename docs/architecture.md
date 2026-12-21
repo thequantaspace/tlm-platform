@@ -82,7 +82,7 @@ All traffic between services is encrypted with mutual TLS. A shared PKI, built o
 - **Per-tenant certificates**: the extended namespace operator creates a cert-manager `Certificate` for each service in `tenant-<name>`, issued by `platform-ca`. cert-manager stores them as Secrets and rotates them before they expire.
 - **Trust**: every service mounts its own certificate Secret and verifies peers against the `ca.crt` in it, which is the root CA certificate. The root CA isn't rotated; see ADR 0001 decisions 16 and 17.
 - **Gateway to services**: the shared Envoy proxy presents a client certificate from `platform-ca` to tenant services, and each routed tenant Service has a `BackendTLSPolicy`, so Envoy verifies the backend's certificate against the root CA and the Service's DNS name. The policy reads the root CA from the `ca.crt` in the service's own `<blueprint>-tls` Secret, so no CA ConfigMap is needed. Services keep requiring client certificates on 8443. See ADR 0001 decision 35.
-- **Public certificate (optional)**: on a real domain, the shared Gateway's wildcard certificate comes from an optional ACME `ClusterIssuer` that uses Cloudflare's DNS-01 solver. The person operating the cluster creates the Cloudflare API token Secret, and the repository holds no token, domain or email. `platform-ca` still issues every internal certificate. See ADR 0001 decisions 23 and 37.
+- **Public certificate (optional)**: on a real domain, the shared Gateway's wildcard certificate comes from an optional ACME `ClusterIssuer` that uses Cloudflare's DNS-01 solver. `platform-up` can create the Cloudflare API token Secret from GCP Secret Manager, or the person operating the cluster creates it. The repository holds no token or email, and its default domain stays `127.0.0.1.nip.io`. `platform-ca` still issues every internal certificate. See ADR 0001 decisions 23, 37 and 85.
 - **No network path to the PKI**: cert-manager works through the Kubernetes API, and no service connects to it. Tenant namespaces get no `ExternalName` Service for the PKI and no egress rule to `platform-pki`, so nothing in a tenant can reach the namespace that holds the root CA key. See ADR 0001 decision 18.
 
 The shared PKI is installed once per cluster, before any tenant is created. It lives under `deploy/platform/pki`.
@@ -234,7 +234,7 @@ Removing TLM while Tenants exist hangs on our finalizer, because no operator is 
 ### What deletion leaves behind
 
 - **PersistentVolumes** behind the tenant's PVCs go by the StorageClass reclaim policy, not by us. On kind, `standard` uses `Delete`, so they go shortly after the namespace. We don't wait for them: a `Retain` class keeps data by design and would otherwise hold a Tenant forever.
-- **Mailpit messages**: the admin's welcome email, with their name and address, stays in the shared Mailpit in `platform-mail` until Mailpit evicts it (it keeps up to 500 messages). The setup link in it is dead by then. Mailpit is the demo mail catcher, so we accept this as a known limitation.
+- **Mailpit messages**: the admin's welcome email, with their name and address, stays in the shared Mailpit in `platform-mail` until Mailpit evicts it (it keeps up to 500 messages). The setup link in it is dead by then. Mailpit is the local mail catcher, so we accept this as a known limitation.
 - **Tenant events** live in `default`, because the Tenant is cluster-scoped, and expire with the API server's event TTL, 1 h by default.
 - **Prometheus series and Tempo traces** labelled `tenant=<name>` expire with their retention.
 
@@ -257,7 +257,7 @@ The platform is installed once per cluster, in this order, before the first Tena
 
 1. **Cluster**: a kind cluster with a CNI that enforces NetworkPolicy (Calico), plus Envoy Gateway, one shared `GatewayClass` and one shared `Gateway` that every tenant's HTTPRoutes attach to. The Gateway listens on HTTP (80) and HTTPS (443), and the HTTPS listener serves a wildcard certificate from `platform-ca`, or from the optional Cloudflare DNS-01 issuer on a real domain. On kind, CoreDNS answers the host's `localdomain` search domain itself with NXDOMAIN, so a relative service name never waits on an upstream lookup (ADR 0001 decision 58). The kind node's kubelet allows 250 pods instead of the default 110, because the full e2e run keeps about 130 pods on the one node (`deploy/kind/cluster.yaml`, ADR 0001 decision 75).
 2. **Shared PKI**: cert-manager, the root CA and the `platform-ca` ClusterIssuer.
-3. **Observability and mail**: kube-prometheus-stack, the OpenTelemetry Collector and Tempo, then one shared Mailpit in `platform-mail`, the SMTP server that catches every tenant's email in the demo. Its web UI has no route and is reached only through `kubectl port-forward` (ADR 0001 decision 44).
+3. **Observability and mail**: kube-prometheus-stack, the OpenTelemetry Collector and Tempo, then one shared Mailpit in `platform-mail`, the SMTP server that catches every tenant's email on the local platform. Its web UI has no route and is reached only through `kubectl port-forward` (ADR 0001 decision 44).
 4. **CRDs**: Tenant, ExtendedNamespace, ServiceBlueprint and the service kinds.
 5. **Operators**: the CloudNativePG operator, the extended namespace operator, the Helm operators, then the tenant operator with its webhooks.
 6. **Catalog**: the default ServiceBlueprints.
@@ -265,7 +265,7 @@ The platform is installed once per cluster, in this order, before the first Tena
 
 `make platform-up` runs all seven steps. We apply the shared Gateway after the shared PKI, because its HTTPS listener needs a certificate from `platform-ca`.
 
-On a real domain, we create a Secret in `platform-pki` that holds a Cloudflare API token with Zone DNS edit rights under the key `api-token`, then run `TLM_ROOT_DOMAIN=<domain> TLM_ACME_EMAIL=<contact> TLM_CLOUDFLARE_TOKEN_SECRET=<secret name> make platform-up`. `platform-up` then applies the ClusterIssuer `tlm-acme-cloudflare` from `deploy/platform/pki/acme/` and issues the Gateway's `*.<domain>` wildcard from it, while `platform-ca` keeps issuing every internal certificate. `hack/platform-up.sh --render-only` shows the manifests before anything is applied. See ADR 0001 decision 37.
+On a real domain, we keep the Cloudflare API token (Zone DNS edit and Zone read on one zone) and the ACME email in GCP Secret Manager, then run `TLM_ROOT_DOMAIN=<domain> TLM_CLOUDFLARE_TOKEN_GCP_SECRET=projects/<project>/secrets/<name> TLM_ACME_EMAIL_GCP_SECRET=projects/<project>/secrets/<name> make platform-up`. `platform-up` pipes the token into the Secret `cloudflare-api-token` in `platform-pki`, under the key `api-token`, when that Secret is missing, and never prints it or the email. It then applies the ClusterIssuer `tlm-acme-cloudflare` from `deploy/platform/pki/acme/` and issues the Gateway's `*.<domain>` wildcard from it, while `platform-ca` keeps issuing every internal certificate. With the issuer enabled, cert-manager checks DNS-01 propagation against `1.1.1.1:53` and `8.8.8.8:53` only. We issue from the Let's Encrypt staging server first, by setting `TLM_ACME_SERVER`, and `platform-up` reissues the wildcard when the server changes. A person who creates the token Secret by hand sets `TLM_ACME_EMAIL` and `TLM_CLOUDFLARE_TOKEN_SECRET` instead. Setting both `TLM_ACME_EMAIL` and `TLM_ACME_EMAIL_GCP_SECRET` is an error. `hack/platform-up.sh --render-only` shows the manifests before anything is applied, with the email redacted. The full e2e trusts `platform-ca`, so it runs only on the default setup. See ADR 0001 decisions 37 and 85.
 
 ## Data stores
 
@@ -368,8 +368,8 @@ Adopters add features by registering new blueprints. See Extensibility: ServiceB
 
 - Go, Kubebuilder (controller-runtime), API group `tlm.quantaspace.com`, version `v1alpha1`, kind `Tenant`, cluster-scoped.
 - Microservices: small HTTP services in any language (Go, Python or Rust), each with `/healthz` and `/readyz`, each built into its own container image from the nexus repo. TLM depends only on the images, never on the language.
-- Ingress: Envoy Gateway and the Gateway API locally, with one shared Gateway, an HTTPRoute per routed blueprint in each tenant, and wildcard DNS such as `*.127.0.0.1.nip.io` for the demo. A deployment on a real domain points a wildcard DNS record at the cluster and gets the Gateway's certificate from a public ACME CA through Cloudflare's DNS-01 challenge (ADR 0001 decisions 23 and 37).
-- Email: one shared Mailpit in `platform-mail` for the demo and tests. It delivers nothing onward, so no real mail leaves the cluster. A real deployment points the same SMTP settings at a real mail provider (ADR 0001 decision 44).
+- Ingress: Envoy Gateway and the Gateway API locally, with one shared Gateway, an HTTPRoute per routed blueprint in each tenant, and wildcard DNS such as `*.127.0.0.1.nip.io` on a local cluster. A deployment on a real domain adds one A record per tenant that points at the cluster, not a wildcard record, and gets the Gateway's certificate from a public ACME CA through Cloudflare's DNS-01 challenge (ADR 0001 decisions 23, 37 and 85).
+- Email: one shared Mailpit in `platform-mail` for the walkthrough and the tests. It delivers nothing onward, so no real mail leaves the cluster. A real deployment points the same SMTP settings at a real mail provider (ADR 0001 decision 44).
 - Tests: envtest for controller tests, plus an e2e script on kind.
 
 ## Repo layout
@@ -390,16 +390,16 @@ tlm-platform/
 │   ├── platform/
 │   │   ├── pki/                # cert-manager, root CA, platform-ca ClusterIssuer
 │   │   ├── observability/      # kube-prometheus-stack, OTel Collector, Tempo
-│   │   └── mail/               # Mailpit for demo invites
+│   │   └── mail/               # Mailpit for local invites
 │   └── samples/                # example Tenant CRs (free, subscription)
 ├── docs/
 │   ├── architecture.md
 │   ├── proposals/
 │   ├── adr/
 │   ├── bring-your-own-app.md   # how an app plugs in: blueprints, generated Secrets, onboarding hooks
-│   ├── demo/                   # tlm-demo.cast and tlm-demo.gif, from make record-demo
-│   └── tlm-platform/           # the project write-up
-└── hack/                       # platform-up, platform-check, the e2e, demo.sh, record-demo.sh, coverage-floor.sh
+│   ├── tlm-platform/           # the project write-up
+│   └── walkthrough/            # tlm-walkthrough.cast and tlm-walkthrough.gif, from make record-walkthrough
+└── hack/                       # platform-up, platform-check, the e2e, walkthrough.sh, record-walkthrough.sh, coverage-floor.sh
 
 nexus/
 ├── README.md
@@ -423,7 +423,7 @@ The ServiceBlueprint CRD is defined in `tlm-platform`, and the blueprint objects
 
 ## Milestones
 
-Milestones 1 to 10 are done. `docs/progress.md` tracks the status and the verification of each one.
+Milestones 1 to 11 are done. `docs/progress.md` tracks the status and the verification of each one.
 
 1. Scaffold the repo, plus the Tenant, ExtendedNamespace and ServiceBlueprint APIs.
 2. Install the shared PKI: cert-manager, the root CA and the `platform-ca` ClusterIssuer.
@@ -434,4 +434,5 @@ Milestones 1 to 10 are done. `docs/progress.md` tracks the status and the verifi
 7. Add the validating and defaulting webhooks.
 8. Add the admin bootstrap and the welcome email (done: onboarding through blueprint hooks; see Onboarding).
 9. Add finalizer cleanup (done: the Tenant finalizer `tlm.quantaspace.com/cleanup`; see Deletion).
-10. Write envtest tests and a kind e2e demo that registers a seventh service through a blueprint. Then the README, a demo GIF and the project write-up (done: the optional Nexus `search` service onboarded with no TLM change, the Nexus services made real with a per-tenant JWT, envtest specs with coverage floors, `make demo` and its GIF, and `docs/tlm-platform/index.md`; see `docs/progress.md`).
+10. Write envtest tests and a kind e2e demo that registers a seventh service through a blueprint. Then the README, a demo GIF and the project write-up (done: the optional Nexus `search` service onboarded with no TLM change, the Nexus services made real with a per-tenant JWT, envtest specs with coverage floors, a recorded walkthrough and its GIF, and `docs/tlm-platform/index.md`; see `docs/progress.md`).
+11. Serve TLM on a real domain with a public Let's Encrypt wildcard, and record the walkthrough with real tenant names (done: the tenants `nexus-free` and `nexus-premium` served on the owner's domain behind a Let's Encrypt wildcard from Cloudflare DNS-01, the Cloudflare token piped from GCP Secret Manager, the repository default still `127.0.0.1.nip.io`, and the walkthrough re-recorded; ADR 0001 decision 85; see `docs/progress.md`).
