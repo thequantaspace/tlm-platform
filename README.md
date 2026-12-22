@@ -86,7 +86,7 @@ By default, tenants are served under `127.0.0.1.nip.io` with a wildcard certific
    `platform-up` pipes the token from GCP Secret Manager into the Secret `cloudflare-api-token` in `platform-pki` and never prints it. An existing Secret is left as it is. If you created the Secret yourself, set `TLM_ACME_EMAIL` and `TLM_CLOUDFLARE_TOKEN_SECRET` instead of the two GCP variables.
 5. Run the same command without `TLM_ACME_SERVER`. `platform-up` switches to the production server, deletes the staging wildcard Secret, and cert-manager reissues it. Production allows 5 duplicate certificates a week.
 
-Then call a tenant with no `--cacert`, for example `curl -i https://<subdomain>.<your-domain>/channels`. The full e2e, `hack/tenant-e2e.sh`, trusts the platform CA, so run it only on the default setup.
+Then call a tenant with no `--cacert`, for example `curl -i https://<subdomain>.<your-domain>/channels`. `make platform-check` needs no variables: it reads the domain and the issuer from the cluster. The full e2e, `hack/tenant-e2e.sh`, trusts the platform CA, so run it only on the default setup.
 
 ## Bring your own app
 
