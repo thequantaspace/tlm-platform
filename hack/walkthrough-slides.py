@@ -243,23 +243,28 @@ COVER = """<section class="slide cover">
   <div class="kicker">Tenant Lifecycle Management</div>
   <h1>How a tenant is onboarded<br>with <span>TLM</span></h1>
   <p class="lede">TLM turns one Tenant resource into an isolated tenant in any Kubernetes cluster: its own namespace,
-  certificates, data stores, app services and subdomain, all removed again when the Tenant is deleted.</p>
+  certificates, data stores, app services and subdomain. When the Tenant is deleted, every resource TLM created
+  for it is removed again.</p>
   <p class="lede">We follow two customers of Nexus, a multi-channel conversational chat application, through every
   phase. The screenshots are from a local kind cluster.</p>
   <ol class="journey">""" + "".join(f"<li><b>{i}</b>{p}</li>" for i, p in enumerate(COVER_PHASES, 1)) + """</ol>
 </section>"""
 
 CLOSING = """<section class="slide cover closing">
-  <div class="kicker">The lifecycle at a glance</div>
-  <h1>One resource in, one isolated tenant out</h1>
-  <div class="stats">
-    <div><b>8</b><span>ServiceBlueprints describe the whole app</span></div>
-    <div><b>72 s</b><span>from two Tenant resources to two Ready tenants</span></div>
-    <div><b>3 s</b><span>to roll a new service out to a running tenant</span></div>
-    <div><b>39 s</b><span>to remove both tenants and everything TLM created for them</span></div>
+  <div class="kicker">Why run an app as tenants on TLM</div>
+  <h1>One resource per customer, one platform for every tenant</h1>
+  <p class="counts"><b>1</b> Tenant resource per customer <i></i> <b>2</b> TLM operators <i></i>
+  <b>8</b> ServiceBlueprints describe Nexus</p>
+  <div class="pillars">
+    <div><h3>Isolation and integrity</h3><p>Every tenant gets its own namespace, default-deny network policies,
+    a certificate per service, its own JWT key, and its own Postgres and Redis.</p></div>
+    <div><h3>Scale by declaration</h3><p>A customer is one Tenant. Its plan sets replicas, autoscaling and
+    disruption budgets, and the webhook rejects a Tenant that doesn't fit the catalog.</p></div>
+    <div><h3>Separation of responsibility</h3><p>The app team owns its blueprints, charts and Helm operators.
+    The platform owns namespaces, certificates, routes and observability. TLM never names the app.</p></div>
+    <div><h3>The whole lifecycle</h3><p>TLM invites the first admin, rolls a new service out to every tenant it
+    applies to without a restart, and removes every resource it created when the Tenant goes.</p></div>
   </div>
-  <p class="lede">The app brings its blueprints, charts and Helm operators. TLM brings the namespace, certificates,
-  routes, onboarding and cleanup, and never names the app.</p>
 </section>"""
 
 # CNCF brand palette: Blue #0086FF, Black #000000, Turquoise #93EAFF, Pink #D62293, Stone #E5E5E5, White.
@@ -313,11 +318,15 @@ footer { height: 40px; display: flex; justify-content: space-between; align-item
 .journey li { flex: 1; border-top: 3px solid #0086FF; padding-top: 10px; font-size: 15px; color: #fff; }
 .journey li:nth-child(n+8) { border-top-color: #D62293; }
 .journey li b { display: block; font-size: 22px; color: #93EAFF; margin-bottom: 2px; }
-.stats { display: flex; gap: 18px; margin: 30px 0 34px; }
-.stats div { flex: 1; border-left: 4px solid #0086FF; padding: 6px 0 6px 16px; }
-.stats div:nth-child(2) { border-left-color: #93EAFF; } .stats div:nth-child(4) { border-left-color: #D62293; }
-.stats b { display: block; font-size: 44px; color: #fff; }
-.stats span { font-size: 16px; color: #cfcfcf; line-height: 1.4; }
+.counts { font-size: 19px; color: #d8d8d8; margin: 0 0 30px; }
+.counts b { color: #93EAFF; font-size: 26px; margin-right: 4px; }
+.counts i { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: #D62293; margin: 0 14px 4px; }
+.pillars { display: flex; gap: 16px; }
+.pillars div { flex: 1; background: #111; border-top: 4px solid #0086FF; border-radius: 6px; padding: 18px 18px 20px; }
+.pillars div:nth-child(2) { border-top-color: #93EAFF; } .pillars div:nth-child(3) { border-top-color: #D62293; }
+.pillars div:nth-child(4) { border-top-color: #E5E5E5; }
+.pillars h3 { margin: 0 0 10px; font-size: 20px; color: #fff; }
+.pillars p { margin: 0; font-size: 15.5px; line-height: 1.5; color: #cfcfcf; }
 """
 
 
