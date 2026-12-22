@@ -217,7 +217,7 @@ record-walkthrough: ## Record the walkthrough into docs/walkthrough/tlm-walkthro
 	hack/record-walkthrough.sh
 
 .PHONY: walkthrough-slides
-walkthrough-slides: ## Build docs/walkthrough/tlm-walkthrough-slides.pdf, one slide per walkthrough step, from the recorded cast.
+walkthrough-slides: ## Build docs/walkthrough/tlm-walkthrough-slides.pdf, the tenant onboarding story, from the recorded cast.
 	python3 -I hack/walkthrough-slides.py
 
 .PHONY: platform-down

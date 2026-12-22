@@ -8,7 +8,7 @@ TLM is app-agnostic. [Nexus](https://github.com/thequantaspace/nexus), a multi-c
 
 The walkthrough above is `hack/walkthrough.sh`, recorded with `hack/record-walkthrough.sh` ([cast](docs/walkthrough/tlm-walkthrough.cast)). We recorded it on a real domain with a public Let's Encrypt certificate ([Run on a real domain](#run-on-a-real-domain)).
 
-For a slower read, [the walkthrough slides](docs/walkthrough/tlm-walkthrough-slides.pdf) take the same recording one step per slide. Each slide shows the step's terminal output and says what we run, what we expect and what happened. `make walkthrough-slides` rebuilds them from the cast.
+For a slower read, [How a tenant is onboarded with TLM](docs/walkthrough/tlm-walkthrough-slides.pdf) tells the same recording as a story: the ten phases a tenant goes through, from registering the app's services to retiring one, each with its terminal output and what TLM does in that phase. `make walkthrough-slides` rebuilds the slides from the cast.
 
 ## Prerequisites
 
