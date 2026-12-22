@@ -2,28 +2,31 @@
 # Copyright 2026 The TLM Authors
 # SPDX-License-Identifier: Apache-2.0
 #
-# Milestone 8b group of hack/tenant-e2e.sh: "hardening" (H1 to H3 of .verification/m08b-hardening/00-brief.md).
-# tenant-e2e.sh sources this file after m08-groups.sh and uses its helpers (m8_redact, m8note, mail_count,
+# The "hardening" group of hack/tenant-e2e.sh (hardening 1 to 3): the bootstrap under failure. h1 sends one
+# welcome key to each notification replica and takes Redis down (dedupe, 503 store_unavailable, no lost email);
+# h2 resends an invitation and restarts the operator right after (invitationSentAt keeps the poll interval), then
+# activates the admin; h3 checks that CoreDNS answers localdomain itself and that every welcome send is fast.
+# tenant-e2e.sh sources this file after bootstrap.sh and uses its helpers (bs_redact, bs_note, mail_count,
 # read_welcome, setup_get, setup_post, prom_increase, tempo_count, ...), so nothing here runs on its own.
 #
 #   hardening              every step: h0 (setup), h1, h2, h3, h9 (teardown)
 #   hardening:<step,...>   only those of h1, h2, h3; h0 and h9 always run (hd_select_steps)
 #
-# The group runs after bootstrap and uses its own Tenant (HD_TENANT), labelled HD_LABEL and not M8_LABEL, so the
-# bootstrap's clean slate, status watch and timeline never see it and it never touches the M8 Tenants. h0 deletes
+# The group runs after bootstrap and uses its own Tenant (HD_TENANT), labelled HD_LABEL and not BS_LABEL, so the
+# bootstrap's clean slate, status watch and timeline never see it and it never touches the bootstrap Tenants. h0 deletes
 # a leftover HD_TENANT from an earlier run; h9 deletes it the way bs_teardown deletes the case Tenants.
 #
-# Hygiene, on top of m08-groups.sh's (every value we must not show is registered in M8_VALUES and every evidence
-# line goes through m8_redact):
+# Hygiene, on top of bootstrap.sh's (every value we must not show is registered in BS_VALUES and every evidence
+# line goes through bs_redact):
 # - The internal mTLS client is the operator's own client certificate, mounted from its Secret into a probe pod in
 #   tlm-system that carries the operator's pod label and never turns Ready (debug_pod_json's operator form). The key
 #   never leaves the cluster: we never read that Secret, we only name it in the pod's volume.
 # - The welcome bodies we send name run-generated addresses at example.com and a made-up token, all registered.
-# - Every cluster change (the probe pod, Redis and its Helm operator scaled to 0) is undone by m08b_cleanup from the
+# - Every cluster change (the probe pod, Redis and its Helm operator scaled to 0) is undone by hd_cleanup from the
 #   EXIT trap.
 
 # ---------------------------------------------------------------------------------------------------
-# The contract we test against: every name the PE (notification, Redis, CoreDNS) and the SSE (Tenant status) own.
+# The contract we test against: the names notification, Redis, CoreDNS and the Tenant status use.
 # Each one can be overridden from the environment once their reports pin the details.
 
 HD_WELCOME_SENT="${E2E_H_WELCOME_SENT:-202 sent}"                 # first send of a key: <code> <status>
@@ -38,16 +41,16 @@ HD_NOTIF_PORT="${E2E_H_NOTIFICATION_PORT:-8443}"                  # notification
 HD_REDIS_STS="${E2E_H_REDIS_STS:-redis}"                          # the redis chart's StatefulSet in tenant-<t>
 HD_REDIS_SELECTOR="${E2E_H_REDIS_SELECTOR:-app.kubernetes.io/name=redis}"
 HD_REDIS_OPERATOR="${E2E_H_REDIS_OPERATOR:-nexus-redis-operator}" # in NEXUS_OPERATORS_NS; it would undo the scale
-HD_SENT_AT=invitationSentAt                                       # Tenant status field (metav1.Time), H2
+HD_SENT_AT=invitationSentAt                                       # Tenant status field (metav1.Time), h2
 HD_OP_CLIENT_VOLUME="${E2E_H_OP_CLIENT_VOLUME:-client-cert}"      # the operator Deployment's client-cert volume
-HD_NX_LIMIT_MS="${E2E_H_DNS_LIMIT_MS:-1000}"                      # H3: each lookup answers within this
-HD_SEND_LIMIT_S="${E2E_H_SEND_LIMIT_S:-2}"                        # H3: every welcome send within this
-HD_H2_MIN_AGE="${E2E_H2_MIN_AGE_SECONDS:-900}"   # H2: AdminProvisioned at least this old before the resend, so the
+HD_NX_LIMIT_MS="${E2E_H_DNS_LIMIT_MS:-1000}"                      # h3: each lookup answers within this
+HD_SEND_LIMIT_S="${E2E_H_SEND_LIMIT_S:-2}"                        # h3: every welcome send within this
+HD_H2_MIN_AGE="${E2E_H2_MIN_AGE_SECONDS:-900}"   # h2: AdminProvisioned at least this old before the resend, so the
                                                  # fallback (age/10, here >= 90s) can't pass the 60s check
 
 HD_TENANT=lima
-HD_LABEL=e2e.tlm.quantaspace.com/m08b
-M8_FIRST[${HD_TENANT}]=Thaddeus M8_LAST[${HD_TENANT}]=Moorcroft
+HD_LABEL=e2e.tlm.quantaspace.com/hardening
+BS_FIRST[${HD_TENANT}]=Thaddeus BS_LAST[${HD_TENANT}]=Moorcroft
 PII_NAMES="${PII_NAMES}|Thaddeus|Moorcroft"
 # subscription, for two notification replicas; redis stays on (notification dependsOn it), the rest goes.
 HD_FEATURES='{"messaging":{"enabled":false},"realtime-gateway":{"enabled":false},"workspace":{"enabled":false}}'
@@ -77,16 +80,16 @@ hd_select_steps() {
 }
 hd_step_on() { [[ -z "${HD_STEPS}" || "${HD_STEPS}" == *" $1 "* ]]; }
 
-# hd_tenant_doc <name>: the M8 Tenant document with HD_LABEL in place of M8_LABEL, on subscription.
+# hd_tenant_doc <name>: the bootstrap Tenant document with HD_LABEL in place of BS_LABEL, on subscription.
 hd_tenant_doc() {
-  m8_tenant_doc "$1" subscription "${HD_FEATURES}" | jq -c --arg m "${M8_LABEL}" --arg h "${HD_LABEL}" '.metadata.labels |= (del(.[$m]) + {($h):"true"})'
+  bs_tenant_doc "$1" subscription "${HD_FEATURES}" | jq -c --arg m "${BS_LABEL}" --arg h "${HD_LABEL}" '.metadata.labels |= (del(.[$m]) + {($h):"true"})'
 }
 
-hd_address() { printf '%s-dedupe-%s-%s@example.com' "${HD_TENANT}" "$1" "${M8_RUN_ID:-run}"; }   # <a|b>
+hd_address() { printf '%s-dedupe-%s-%s@example.com' "${HD_TENANT}" "$1" "${BS_RUN_ID:-run}"; }   # <a|b>
 
 # hd_welcome_body <email> <tenant URL> <made-up token>: the inviteAdmin body (nexus docs/notification.md).
 hd_welcome_body() {
-  jq -cn --arg e "$1" --arg u "$2" --arg tok "$3" --arg f "${M8_FIRST[${HD_TENANT}]}" --arg l "${M8_LAST[${HD_TENANT}]}" \
+  jq -cn --arg e "$1" --arg u "$2" --arg tok "$3" --arg f "${BS_FIRST[${HD_TENANT}]}" --arg l "${BS_LAST[${HD_TENANT}]}" \
     --arg x "$(date -u -d '+72 hours' +%FT%TZ)" '{email:$e,firstName:$f,lastName:$l,tenantURL:$u,setupURL:($u + "/setup?token=" + $tok),expiresAt:$x}'
 }
 
@@ -112,7 +115,7 @@ hist_bound() {
     END { if (!f) exit 1; print s }'
 }
 
-# poll_every <age seconds>: the operator's poll interval for that age, clamp(age/10, 30s, 10m) (onboarding A15).
+# poll_every <age seconds>: the operator's poll interval for that age, clamp(age/10, 30s, 10m).
 poll_every() { awk -v a="$1" 'BEGIN { p = a / 10; if (p < 30) p = 30; if (p > 600) p = 600; printf "%d\n", p }'; }
 
 # WELCOME_PY key cert key limit_s path sni host:port ...: one POST <path> per target (a pod IP) with the same
@@ -221,15 +224,15 @@ hd_post() {
   local key="$1" email="$2" body
   shift 2
   body="$(hd_welcome_body "${email}" "$(tenant_url "${HD_TENANT}")" "${HD_FAKE_TOKEN}")"
-  printf '$ %s\n' "hd_welcome_body <address> <tenant URL> <made-up token> | k -n ${OP_NS} exec -i ${HD_CLIENT_POD} -- python3 -c \"\$WELCOME_PY\" ${key} ${HD_CLIENT_DIR}/tls.crt ${HD_CLIENT_DIR}/tls.key 20 ${HOOK_INVITE_PATH} ${HD_NOTIF_SNI} $*" | m8_redact >>"${EV}"
+  printf '$ %s\n' "hd_welcome_body <address> <tenant URL> <made-up token> | k -n ${OP_NS} exec -i ${HD_CLIENT_POD} -- python3 -c \"\$WELCOME_PY\" ${key} ${HD_CLIENT_DIR}/tls.crt ${HD_CLIENT_DIR}/tls.key 20 ${HOOK_INVITE_PATH} ${HD_NOTIF_SNI} $*" | bs_redact >>"${EV}"
   printf '%s' "${body}" | k -n "${OP_NS}" exec -i "${HD_CLIENT_POD}" -- python3 -c "${WELCOME_PY}" "${key}" \
-    "${HD_CLIENT_DIR}/tls.crt" "${HD_CLIENT_DIR}/tls.key" 20 "${HOOK_INVITE_PATH}" "${HD_NOTIF_SNI}" "$@" 2>&1 | m8_redact | tee -a "${EV}"
+    "${HD_CLIENT_DIR}/tls.crt" "${HD_CLIENT_DIR}/tls.key" 20 "${HOOK_INVITE_PATH}" "${HD_NOTIF_SNI}" "$@" 2>&1 | bs_redact | tee -a "${EV}"
 }
 
 hd_sent_at() { tenant_json "$1" | jq -r --arg f "${HD_SENT_AT}" '.status[$f] // ""'; }
 
 # hd_new_mail <tenant>: the ID of a message to its admin we have not read yet, or nothing.
-hd_new_mail() { mail_ids "$(m8_email "$1")" | grep -vxF -f <(tr ' ' '\n' <<<"${HD_MAIL_IDS}" | grep .) | head -1; }
+hd_new_mail() { mail_ids "$(bs_admin_email "$1")" | grep -vxF -f <(tr ' ' '\n' <<<"${HD_MAIL_IDS}" | grep .) | head -1; }
 hd_read_new_mail() { # <tenant>: reads and checks the newest unread message (read_welcome)
   local id
   id="$(hd_new_mail "$1")"
@@ -276,28 +279,28 @@ group_hardening() {
 }
 
 hd_setup() {
-  ev_open 89-h0-hardening-setup.txt "Hardening preconditions: the M8b API, Mailpit, a dedicated Tenant ${HD_TENANT} invited (H1, H2, H3)"
+  ev_open 89-h0-hardening-setup.txt "Hardening preconditions: the invitationSentAt status field, Mailpit, a dedicated Tenant ${HD_TENANT} invited (h1, h2, h3)"
   local e
   if [[ "${BOOTSTRAP_RAN}" -eq 0 ]]; then   # bs_setup did this when the bootstrap group ran first
-    : >"${M8_VALUES}"
-    chmod 600 "${M8_VALUES}"
-    mkdir -p "${M8_LOGS}" && chmod 700 "${M8_LOGS}"
-    M8_RUN_ID="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
-    for e in $(k get tenants -o json 2>/dev/null | jq -r '.items[].spec.admin.email // empty'); do m8_remember email "${e}"; done
+    : >"${BS_VALUES}"
+    chmod 600 "${BS_VALUES}"
+    mkdir -p "${BS_LOGS}" && chmod 700 "${BS_LOGS}"
+    BS_RUN_ID="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+    for e in $(k get tenants -o json 2>/dev/null | jq -r '.items[].spec.admin.email // empty'); do bs_remember email "${e}"; done
     extract_ca || { check "setup" "root CA extracted" 1; return 1; }
   fi
   HD_T0="$(date -u +%s)" HD_MAIL_IDS=""
-  for e in "$(m8_email "${HD_TENANT}")" "$(hd_address a)" "$(hd_address b)"; do m8_remember email "${e}"; done
-  m8_remember name "${M8_FIRST[${HD_TENANT}]}"
-  m8_remember name "${M8_LAST[${HD_TENANT}]}"
-  HD_FAKE_TOKEN="$(m8_fake_token)"
-  m8_remember token "${HD_FAKE_TOKEN}"
-  note "run id ${M8_RUN_ID}; Tenant ${HD_TENANT} (label ${HD_LABEL}, not ${M8_LABEL}); the direct sends go to <tenant>-dedupe-<a|b>-<run id> at example.com"
+  for e in "$(bs_admin_email "${HD_TENANT}")" "$(hd_address a)" "$(hd_address b)"; do bs_remember email "${e}"; done
+  bs_remember name "${BS_FIRST[${HD_TENANT}]}"
+  bs_remember name "${BS_LAST[${HD_TENANT}]}"
+  HD_FAKE_TOKEN="$(bs_fake_token)"
+  bs_remember token "${HD_FAKE_TOKEN}"
+  note "run id ${BS_RUN_ID}; Tenant ${HD_TENANT} (label ${HD_LABEL}, not ${BS_LABEL}); the direct sends go to <tenant>-dedupe-<a|b>-<run id> at example.com"
 
   printf '$ %s\n' "k get crd tenants.tlm.quantaspace.com -o json | jq <status.${HD_SENT_AT} in the storage schema>" >>"${EV}"
   k get crd tenants.tlm.quantaspace.com -o json | jq -e --arg f "${HD_SENT_AT}" \
     '[.spec.versions[]|select(.storage)][0].schema.openAPIV3Schema.properties.status.properties[$f]|.type=="string" and .format=="date-time"' >/dev/null
-  check "AC H2" "the Tenant CRD has status.${HD_SENT_AT} (date-time)" $?
+  check "hardening 2" "the Tenant CRD has status.${HD_SENT_AT} (date-time)" $?
   mail_list | jq -e '.messages|type=="array"' >/dev/null 2>&1
   check "setup" "the Mailpit API answers through a port-forward" $? || return 1
 
@@ -307,34 +310,34 @@ hd_setup() {
     wait_until 300 "namespace tenant-${HD_TENANT} gone" bash -c "! kubectl --context ${CONTEXT} get namespace tenant-${HD_TENANT} >/dev/null 2>&1" \
     && wait_until 60 "Tenant ${HD_TENANT} gone" tenant_absent "${HD_TENANT}"
   fi
-  M8_DOC[${HD_TENANT}]="$(hd_tenant_doc "${HD_TENANT}")"
-  doc "${HD_TENANT}.json" "${M8_DOC[${HD_TENANT}]}"
+  BS_DOC[${HD_TENANT}]="$(hd_tenant_doc "${HD_TENANT}")"
+  doc "${HD_TENANT}.json" "${BS_DOC[${HD_TENANT}]}"
   expect_allowed "setup" "create Tenant ${HD_TENANT} (subscription, redis and notification on)" "k apply --server-side --field-manager=tlm-e2e -f \$M/${HD_TENANT}.json" || return 1
   wait_until "${READY_TIMEOUT}" "Tenant ${HD_TENANT} invited" tenant_is "${HD_TENANT}" '.status.invitationSent==true'
   check "setup" "${HD_TENANT}: invitationSent true" $? || return 1
-  m8_status "${HD_TENANT}"
+  bs_status "${HD_TENANT}"
   wait_until 60 "one message to the admin of ${HD_TENANT}" mail_count_is "${HD_TENANT}" 1
   record_mail_count "setup" "${HD_TENANT}" 1 "after the first invite"
   hd_read_new_mail "${HD_TENANT}"
-  m8check "setup" "${HD_TENANT}: the welcome email has the AC 30 content" $? "faults: ${WELCOME_FAULTS}"
+  bs_check "setup" "${HD_TENANT}: the welcome email has the bootstrap 30 content" $? "faults: ${WELCOME_FAULTS}"
   e="$(hd_sent_at "${HD_TENANT}")"
   note "  status.${HD_SENT_AT}: ${e:-unset}"
   [[ "$(epoch "${e}")" -ge $((HD_T0 - 5)) ]]
-  check "AC H2" "${HD_TENANT}: status.${HD_SENT_AT} is set by the first invite, after the Tenant was created" $? "${e:-unset}"
+  check "hardening 2" "${HD_TENANT}: status.${HD_SENT_AT} is set by the first invite, after the Tenant was created" $? "${e:-unset}"
   [[ "$(hd_notif_pods "${HD_TENANT}" | grep -c .)" -ge 2 ]]
   check "setup" "${HD_TENANT} runs at least two Ready ${HOOK_INVITE_BP} pods" $? "$(hd_notif_pods "${HD_TENANT}" | awk '{print $1}' | tr '\n' ' ')"
 }
 
-# H1: the same key to each notification pod directly; then Redis down.
+# h1: the same key to each notification pod directly; then Redis down.
 hd_dedupe() {
-  ev_open 89-h1-notification-dedupe.txt "Notification dedupe across replicas, and Redis down: 503 store_unavailable, no email, then one (H1)"
-  local t="${HD_TENANT}" ns="tenant-${HD_TENANT}" key_a="e2e-h1-${M8_RUN_ID}-a" key_b="e2e-h1-${M8_RUN_ID}-b" targets=() out n0 v s0 s1 msg rv
+  ev_open 89-h1-notification-dedupe.txt "Notification dedupe across replicas, and Redis down: 503 store_unavailable, no email, then one (h1)"
+  local t="${HD_TENANT}" ns="tenant-${HD_TENANT}" key_a="e2e-h1-${BS_RUN_ID}-a" key_b="e2e-h1-${BS_RUN_ID}-b" targets=() out n0 v s0 s1 msg rv
   local h1_t0
   h1_t0="$(date -u +%s)"
   hd_client_pod
-  check "AC H1" "the operator-labelled client pod ${OP_NS}/${HD_CLIENT_POD} runs with the operator's client certificate" $? || return 0
+  check "hardening 1" "the operator-labelled client pod ${OP_NS}/${HD_CLIENT_POD} runs with the operator's client certificate" $? || return 0
   mapfile -t targets < <(hd_notif_pods "${t}" | awk -v p="${HD_NOTIF_PORT}" '{print $2 ":" p}')
-  m8cmd "k -n ${ns} get pods -l app.kubernetes.io/name=${HOOK_INVITE_BP} -o wide"
+  bs_cmd "k -n ${ns} get pods -l app.kubernetes.io/name=${HOOK_INVITE_BP} -o wide"
   note "  targets (pod IPs, bypassing the Service): ${targets[*]}"
   printf '$ %s\n' "k -n ${OP_NS} exec ${HD_CLIENT_POD} -- python3 -c \"\$PROBE_PY\" <each pod IP> ${HD_NOTIF_PORT} tcp   # retried while Calico catches up" >>"${EV}"
   for v in "${targets[@]}"; do
@@ -345,82 +348,82 @@ hd_dedupe() {
   note "## the same Idempotency-Key to every pod at once"
   out="$(hd_post "${key_a}" "$(hd_address a)" "${targets[@]}")"
   welcome_results_are "${out}" 1 $((${#targets[@]} - 1)) 0
-  check "AC H1" "${#targets[@]} pods, one key at once: exactly one '${HD_WELCOME_SENT}', every other '${HD_WELCOME_DUP}'" $? "$(grep '^R ' <<<"${out}" | tr '\n' ';')"
+  check "hardening 1" "${#targets[@]} pods, one key at once: exactly one '${HD_WELCOME_SENT}', every other '${HD_WELCOME_DUP}'" $? "$(grep '^R ' <<<"${out}" | tr '\n' ';')"
   out="$(hd_post "${key_a}" "$(hd_address a)" "${targets[@]}")"
   welcome_results_are "${out}" 0 "${#targets[@]}" 0
-  check "AC H1" "the same key again on every pod: '${HD_WELCOME_DUP}' from each" $? "$(grep '^R ' <<<"${out}" | tr '\n' ';')"
+  check "hardening 1" "the same key again on every pod: '${HD_WELCOME_DUP}' from each" $? "$(grep '^R ' <<<"${out}" | tr '\n' ';')"
   sleep 10
   printf '$ %s\n' "curl -s 'http://127.0.0.1:<port-forward>/api/v1/search?limit=1000&query=to:\"<dedupe address a>\"' | jq .messages_count" >>"${EV}"
   v="$(mail_count "$(hd_address a)")"
   note "  ${v}"
   [[ "${v}" == 1 ]]
-  check "AC H1" "Mailpit holds exactly one message to the dedupe address" $? "got ${v}"
+  check "hardening 1" "Mailpit holds exactly one message to the dedupe address" $? "got ${v}"
   printf '$ %s\n' "k -n ${ns} exec ${HD_REDIS_STS}-0 -c redis -- ${HD_REDIS_CLI[*]} GET ${HD_REDIS_KEY_PREFIX}${key_a}" >>"${EV}"
   v="$(k -n "${ns}" exec "${HD_REDIS_STS}-0" -c redis -- "${HD_REDIS_CLI[@]}" GET "${HD_REDIS_KEY_PREFIX}${key_a}" 2>&1 | tail -1)"
   note "  ${v}"
   [[ "${v}" == sent ]]
-  check "AC H1" "Redis holds ${HD_REDIS_KEY_PREFIX}<key> = sent" $? "got ${v}"
+  check "hardening 1" "Redis holds ${HD_REDIS_KEY_PREFIX}<key> = sent" $? "got ${v}"
   scrape_now "${ns}"
   v="$(prom_increase "${h1_t0}" "nexus_notification_emails_total{tenant=\"${t}\",kind=\"welcome\",result=\"duplicate\"}")"
   counter_rose 0 "${v}" "${#targets[@]}"
-  check "AC H1" "nexus_notification_emails_total{result=\"duplicate\"} of ${t} rose by at least ${#targets[@]} (+${v})" $?
+  check "hardening 1" "nexus_notification_emails_total{result=\"duplicate\"} of ${t} rose by at least ${#targets[@]} (+${v})" $?
 
   note "## Redis down: ${HD_REDIS_OPERATOR} and sts/${HD_REDIS_STS} of ${ns} scaled to 0"
   hd_redis_down "${t}"
-  check "AC H1" "the redis pods of ${ns} are gone" $? || { hd_redis_up "${t}"; hd_client_pod_delete; return 0; }
+  check "hardening 1" "the redis pods of ${ns} are gone" $? || { hd_redis_up "${t}"; hd_client_pod_delete; return 0; }
   mapfile -t targets < <(hd_notif_pods "${t}" all | awk -v p="${HD_NOTIF_PORT}" '{print $2 ":" p}')
-  m8cmd "k -n ${ns} get pods -l app.kubernetes.io/name=${HOOK_INVITE_BP} -o wide"
+  bs_cmd "k -n ${ns} get pods -l app.kubernetes.io/name=${HOOK_INVITE_BP} -o wide"
   out="$(hd_post "${key_b}" "$(hd_address b)" "${targets[@]}")"
   welcome_results_are "${out}" 0 0 "${#targets[@]}"
-  check "AC H1" "a new key to every pod while Redis is down: '${HD_STORE_DOWN}' from each" $? "$(grep '^R ' <<<"${out}" | tr '\n' ';')"
+  check "hardening 1" "a new key to every pod while Redis is down: '${HD_STORE_DOWN}' from each" $? "$(grep '^R ' <<<"${out}" | tr '\n' ';')"
 
   note "## a resend while Redis is down: TLM's invite gets 503 and retries; invitationSent stays false"
-  n0="$(mail_count "$(m8_email "${t}")")"
+  n0="$(mail_count "$(bs_admin_email "${t}")")"
   s0="$(hd_sent_at "${t}")"
-  rv="h1-${M8_RUN_ID}"
+  rv="h1-${BS_RUN_ID}"
   cmd "k annotate tenant ${t} ${RESEND_ANNOTATION}=${rv} --overwrite"
   wait_until 180 "the AdminProvisioned message to name the store failure on ${t}" bash -c \
     "kubectl --context ${CONTEXT} get tenant ${t} -o json | jq -e --arg re '${HD_STORE_DOWN_MSG_RE}' --arg v '${rv}' '.status.inviteResendHandled==\$v and (.status.invitationSent // false)==false and ([.status.conditions[]?|select(.type==\"AdminProvisioned\" and (.message // \"\"|test(\$re)))]|length==1)' >/dev/null"
   msg="$(cond "${t}" AdminProvisioned message)"
-  m8_status "${t}"
-  m8check "AC H1" "inviteResendHandled ${rv}, invitationSent false, and the AdminProvisioned message matches /${HD_STORE_DOWN_MSG_RE}/" $? "reason $(cond "${t}" AdminProvisioned reason): ${msg}"
+  bs_status "${t}"
+  bs_check "hardening 1" "inviteResendHandled ${rv}, invitationSent false, and the AdminProvisioned message matches /${HD_STORE_DOWN_MSG_RE}/" $? "reason $(cond "${t}" AdminProvisioned reason): ${msg}"
   sleep 30
   tenant_is "${t}" '(.status.invitationSent // false)==false'
-  check "AC H1" "30s later ${t} is still not invited" $?
+  check "hardening 1" "30s later ${t} is still not invited" $?
   printf '$ %s\n' "curl -s 'http://127.0.0.1:<port-forward>/api/v1/search?limit=1000&query=to:\"<admin of ${t}>\"' | jq .messages_count; same for <dedupe address b>" >>"${EV}"
-  v="$(mail_count "$(m8_email "${t}")") $(mail_count "$(hd_address b)")"
+  v="$(mail_count "$(bs_admin_email "${t}")") $(mail_count "$(hd_address b)")"
   note "  ${v}"
   [[ "${v}" == "${n0} 0" ]]
-  check "AC H1" "no email while Redis is down: the admin still has ${n0}, the address of the 503 key 0" $? "got ${v}"
+  check "hardening 1" "no email while Redis is down: the admin still has ${n0}, the address of the 503 key 0" $? "got ${v}"
   scrape_now "${ns}"
   v="$(prom_increase "${h1_t0}" "$(http_sel "${t}" POST "${HOOK_INVITE_PATH}" "${HD_STORE_DOWN%% *}")")"
   counter_rose 0 "${v}" 1
-  check "AC H1" "http_requests_total{route=\"${HOOK_INVITE_PATH}\",code=\"${HD_STORE_DOWN%% *}\"} of ${t} rose (+${v}, every pod)" $?
+  check "hardening 1" "http_requests_total{route=\"${HOOK_INVITE_PATH}\",code=\"${HD_STORE_DOWN%% *}\"} of ${t} rose (+${v}, every pod)" $?
   v="$(prom_increase "${h1_t0}" "nexus_notification_emails_total{tenant=\"${t}\",kind=\"welcome\",result=\"${HD_STORE_DOWN#* }\"}")"
   counter_rose 0 "${v}" "${#targets[@]}"
-  check "AC H1" "nexus_notification_emails_total{result=\"${HD_STORE_DOWN#* }\"} of ${t} rose by at least ${#targets[@]} (+${v})" $?
+  check "hardening 1" "nexus_notification_emails_total{result=\"${HD_STORE_DOWN#* }\"} of ${t} rose by at least ${#targets[@]} (+${v})" $?
 
   note "## Redis back"
   hd_redis_up "${t}"
-  check "AC H1" "sts/${HD_REDIS_STS} and ${HD_REDIS_OPERATOR} are back at their replicas" $?
+  check "hardening 1" "sts/${HD_REDIS_STS} and ${HD_REDIS_OPERATOR} are back at their replicas" $?
   wait_until "${BOOTSTRAP_TIMEOUT}" "invitationSent on ${t}" tenant_is "${t}" '.status.invitationSent==true'
-  check "AC H1" "the retried invite succeeds: invitationSent true, reason $(cond "${t}" AdminProvisioned reason)" $?
+  check "hardening 1" "the retried invite succeeds: invitationSent true, reason $(cond "${t}" AdminProvisioned reason)" $?
   HD_BACK_T="$(date -u +%s)"
   wait_until 60 "message $((n0 + 1)) to the admin of ${t}" mail_count_is "${t}" $((n0 + 1))
   sleep 30
-  record_mail_count "AC H1" "${t}" $((n0 + 1)) "30s after the retried invite: exactly one more"
+  record_mail_count "hardening 1" "${t}" $((n0 + 1)) "30s after the retried invite: exactly one more"
   hd_read_new_mail "${t}"
-  m8check "AC H1" "the message after the Redis outage has the AC 30 content" $? "faults: ${WELCOME_FAULTS}"
+  bs_check "hardening 1" "the message after the Redis outage has the bootstrap 30 content" $? "faults: ${WELCOME_FAULTS}"
   s1="$(hd_sent_at "${t}")"
   note "  status.${HD_SENT_AT}: ${s0:-unset} -> ${s1:-unset}"
   [[ "$(epoch "${s1}")" -gt "$(epoch "${s0}")" ]]
-  check "AC H2" "status.${HD_SENT_AT} moves on the resend that succeeded after the outage" $?
+  check "hardening 2" "status.${HD_SENT_AT} moves on the resend that succeeded after the outage" $?
   hd_client_pod_delete   # it carries the operator's pod label: gone before anything selects operator pods again
 }
 
-# H2: a resend, the operator restarted right after it, then the activation through the setup page.
+# h2: a resend, the operator restarted right after it, then the activation through the setup page.
 hd_restart() {
-  ev_open 89-h2-invitation-sent-at.txt "The poll interval survives an operator restart: invitationSentAt, then adminActivated within ${ACTIVATION_SECONDS}s (H2)"
+  ev_open 89-h2-invitation-sent-at.txt "The poll interval survives an operator restart: invitationSentAt, then adminActivated within ${ACTIVATION_SECONDS}s (h2)"
   local t="${HD_TENANT}" s0 s1 s2 rv age wait_s pw="${TMP}/pw-${HD_TENANT}" t0 n0 prov
   prov="$(cond "${t}" AdminProvisioned lastTransitionTime)"
   age=$(($(date -u +%s) - $(epoch "${prov}")))
@@ -430,46 +433,46 @@ hd_restart() {
     sleep "${wait_s}"
   fi
   s0="$(hd_sent_at "${t}")"
-  n0="$(mail_count "$(m8_email "${t}")")"
-  rv="h2-${M8_RUN_ID}"
+  n0="$(mail_count "$(bs_admin_email "${t}")")"
+  rv="h2-${BS_RUN_ID}"
   cmd "k annotate tenant ${t} ${RESEND_ANNOTATION}=${rv} --overwrite"
   wait_until 180 "inviteResendHandled ${rv} and invitationSent on ${t}" tenant_is "${t}" ".status.inviteResendHandled==\"${rv}\" and .status.invitationSent==true"
-  check "AC H2" "the resend is handled: inviteResendHandled ${rv}, invitationSent true" $?
+  check "hardening 2" "the resend is handled: inviteResendHandled ${rv}, invitationSent true" $?
   s1="$(hd_sent_at "${t}")"
   note "  status.${HD_SENT_AT}: ${s0:-unset} -> ${s1:-unset}; AdminProvisioned lastTransitionTime ${prov}"
   [[ -n "${s0}" && "$(epoch "${s1}")" -gt "$(epoch "${s0}")" ]]
-  check "AC H2" "status.${HD_SENT_AT} moves on the resend" $?
+  check "hardening 2" "status.${HD_SENT_AT} moves on the resend" $?
 
   note "## restart the tenant operator right after the resend"
   save_operator_log
   cmd "k -n ${OP_NS} rollout restart deploy/${OP_DEPLOY}" && cmd "k -n ${OP_NS} rollout status deploy/${OP_DEPLOY} --timeout=180s"
-  check "AC H2" "kubectl rollout restart of ${OP_DEPLOY} completed" $?
+  check "hardening 2" "kubectl rollout restart of ${OP_DEPLOY} completed" $?
   s2="$(hd_sent_at "${t}")"
   [[ -n "${s2}" && "${s2}" == "${s1}" ]]
-  check "AC H2" "status.${HD_SENT_AT} survives the restart unchanged (${s2:-unset})" $?
+  check "hardening 2" "status.${HD_SENT_AT} survives the restart unchanged (${s2:-unset})" $?
   age=$(($(date -u +%s) - $(epoch "${prov}")))
   note "  poll interval now: $(poll_every $(($(date -u +%s) - $(epoch "${s2}"))))s from ${HD_SENT_AT}; the AdminProvisioned fallback alone would give $(poll_every "${age}")s"
 
   note "## activate the admin through the setup page (the new link)"
   wait_until 60 "message $((n0 + 1)) to the admin of ${t}" mail_count_is "${t}" $((n0 + 1))
   hd_read_new_mail "${t}"
-  m8check "AC H2" "the resent message has the AC 30 content" $? "faults: ${WELCOME_FAULTS}"
-  setup_get "${t}" "${M8_TOK[${t}]}"
-  [[ "${SG_CODE}" == 200 ]] && setup_headers_ok "${TMP}/sg.h" "${M8_TOK[${t}]}"
-  m8check "AC 27" "${t}: GET on the link: 200 with the AC 27 headers" $? "${SG_CODE}; ${HDR_FAULTS}"
-  m8_password "${pw}"
+  bs_check "hardening 2" "the resent message has the bootstrap 30 content" $? "faults: ${WELCOME_FAULTS}"
+  setup_get "${t}" "${BS_TOK[${t}]}"
+  [[ "${SG_CODE}" == 200 ]] && setup_headers_ok "${TMP}/sg.h" "${BS_TOK[${t}]}"
+  bs_check "bootstrap 27" "${t}: GET on the link: 200 with the bootstrap 27 headers" $? "${SG_CODE}; ${HDR_FAULTS}"
+  bs_password "${pw}"
   t0=${SECONDS}
-  setup_post "${t}" "${M8_TOK[${t}]}" "${pw}"
+  setup_post "${t}" "${BS_TOK[${t}]}" "${pw}"
   [[ "${SP_CODE} ${SP_BODY}" == '200 {"state":"active"}' ]]
-  m8check "AC H2" "POST ${SETUP_PATH} with the new token: 200 {\"state\":\"active\"}" $? "${SP_CODE} ${SP_BODY}"
+  bs_check "hardening 2" "POST ${SETUP_PATH} with the new token: 200 {\"state\":\"active\"}" $? "${SP_CODE} ${SP_BODY}"
   wait_until "${ACTIVATION_SECONDS}" "adminActivated on ${t}" tenant_is "${t}" '.status.adminActivated==true'
-  m8check "AC H2" "status.adminActivated true $((SECONDS - t0))s after the setup, the operator restarted just before (limit ${ACTIVATION_SECONDS}s)" $?
-  m8_status "${t}"
+  bs_check "hardening 2" "status.adminActivated true $((SECONDS - t0))s after the setup, the operator restarted just before (limit ${ACTIVATION_SECONDS}s)" $?
+  bs_status "${t}"
 }
 
-# H3: CoreDNS answers localdomain itself; every welcome send of the run stays under HD_SEND_LIMIT_S.
+# h3: CoreDNS answers localdomain itself; every welcome send of the run stays under HD_SEND_LIMIT_S.
 hd_dns_latency() {
-  ev_open 89-h3-dns-and-send-latency.txt "localdomain NXDOMAIN and relative names within ${HD_NX_LIMIT_MS}ms from a tenant pod; welcome sends under ${HD_SEND_LIMIT_S}s (H3)"
+  ev_open 89-h3-dns-and-send-latency.txt "localdomain NXDOMAIN and relative names within ${HD_NX_LIMIT_MS}ms from a tenant pod; welcome sends under ${HD_SEND_LIMIT_S}s (h3)"
   local t="${HD_TENANT}" ns="tenant-${HD_TENANT}" out names nx rel n les bound since c b slow=0 total=0 bad="" q start end v
   nx=("${PG_CLUSTER}-rw.${ns}.svc.cluster.local.localdomain." "e2e-h3-absent.localdomain.")
   rel=("${PG_CLUSTER}-rw" "${MAIL_HOST}")   # MAIL_HOST has 4 dots: under ndots 5 it walks the search list, localdomain included
@@ -478,11 +481,11 @@ hd_dns_latency() {
   out="$(cmd "k -n ${ns} exec deploy/${HOOK_INVITE_BP} -- python3 -c \"\$DNS_PY\" ${names[*]}")"
   for n in "${nx[@]}"; do
     dns_line_ok "${out}" "${n}" NXDOMAIN "${HD_NX_LIMIT_MS}"
-    check "AC H3" "${n}: NXDOMAIN within ${HD_NX_LIMIT_MS}ms" $? "$(grep -F " ${n} " <<<"${out}")"
+    check "hardening 3" "${n}: NXDOMAIN within ${HD_NX_LIMIT_MS}ms" $? "$(grep -F " ${n} " <<<"${out}")"
   done
   for n in "${rel[@]}"; do
     dns_line_ok "${out}" "${n}" RESOLVED "${HD_NX_LIMIT_MS}"
-    check "AC H3" "the relative name ${n} resolves within ${HD_NX_LIMIT_MS}ms" $? "$(grep -F " ${n} " <<<"${out}")"
+    check "hardening 3" "the relative name ${n} resolves within ${HD_NX_LIMIT_MS}ms" $? "$(grep -F " ${n} " <<<"${out}")"
   done
 
   note "## every welcome send in the run under ${HD_SEND_LIMIT_S}s: Tempo's smtp.send spans with result=sent"
@@ -492,23 +495,23 @@ hd_dns_latency() {
   v="$(tempo_count "${q}" "${start}" "${end}")"
   note "  ${v:-error}"
   counter_rose 0 "${v:-x}" 1
-  check "AC H3" "Tempo has smtp.send spans with result=sent in the run" $? "${v:-search failed}"
+  check "hardening 3" "Tempo has smtp.send spans with result=sent in the run" $? "${v:-search failed}"
   q="{ name = \"smtp.send\" && span.result = \"sent\" && duration > ${HD_SEND_LIMIT_S}s }"
   printf '$ %s\n' "tempo_count '${q}' <run start> <now>" >>"${EV}"
   v="$(tempo_count "${q}" "${start}" "${end}")"
   note "  ${v:-error}"
   [[ "${v}" == 0 ]]
-  check "AC H3" "no smtp.send span with result=sent took more than ${HD_SEND_LIMIT_S}s" $? "${v:-search failed}"
+  check "hardening 3" "no smtp.send span with result=sent took more than ${HD_SEND_LIMIT_S}s" $? "${v:-search failed}"
 
   note "## the same from Prometheus: POST ${HOOK_INVITE_PATH} durations, on Tenants without an injected failure"
   mapfile -t les < <(promq "count by (le) (http_request_duration_seconds_bucket{method=\"POST\",route=\"${HOOK_INVITE_PATH}\"})" 2>/dev/null | jq -r '.data.result[].metric.le')
   bound="$(hist_bound "${HD_SEND_LIMIT_S}" "${les[@]}")"
   note "  buckets: ${les[*]:-none}; we count requests above le=${bound:-none}, the largest bound at or under ${HD_SEND_LIMIT_S}s"
-  [[ -n "${bound}" ]] || { check "AC H3" "a bucket bound at or under ${HD_SEND_LIMIT_S}s" 1; return 0; }
+  [[ -n "${bound}" ]] || { check "hardening 3" "a bucket bound at or under ${HD_SEND_LIMIT_S}s" 1; return 0; }
   # hotel had Mailpit at 0 (its sends fail after the 5s socket timeout, by design); lima's window starts after Redis
   # came back (its 503s are no sends). The duration histogram has no code label, so we choose the windows instead.
   local cases=()
-  [[ "${BOOTSTRAP_RAN}" -eq 1 ]] && cases+=("${B_FREE} ${M8_T0}" "${B_SUB} ${M8_T0}" "${B_SMOKE} ${M8_T0}")
+  [[ "${BOOTSTRAP_RAN}" -eq 1 ]] && cases+=("${B_FREE} ${BS_T0}" "${B_SUB} ${BS_T0}" "${B_SMOKE} ${BS_T0}")
   since="${HD_BACK_T}"
   [[ "${since}" -gt 0 ]] || since="${HD_T0}"
   cases+=("${t} ${since}")
@@ -526,21 +529,21 @@ hd_dns_latency() {
     fi
   done
   [[ -z "${bad}" ]] && counter_rose 0 "${total}" 1 && awk -v s="${slow}" 'BEGIN { exit !(s + 0 == 0) }'
-  check "AC H3" "every POST ${HOOK_INVITE_PATH} on those Tenants finished within le=${bound} (${total} requests, ${slow} slower)" $? "${bad:+query failed for ${bad}}"
+  check "hardening 3" "every POST ${HOOK_INVITE_PATH} on those Tenants finished within le=${bound} (${total} requests, ${slow} slower)" $? "${bad:+query failed for ${bad}}"
 }
 
 hd_teardown() {
   ev_open 89-h9-hardening-teardown.txt "Teardown: ${HD_TENANT} deleted; its service logs hold no registered value"
   local f hits
   hd_redis_up "${HD_TENANT}"
-  m8_save_tenant_logs "${HD_TENANT}"
+  bs_save_tenant_logs "${HD_TENANT}"
   note "\$ leak_scan <${HD_TENANT}'s auth and notification logs>   # 'file:line kind'"
-  for f in "${M8_LOGS}/svc-${HD_TENANT}-"*.log; do
+  for f in "${BS_LOGS}/svc-${HD_TENANT}-"*.log; do
     [[ -e "${f}" ]] || continue
-    hits="$(leak_scan "${f}" | sed "s#^${M8_LOGS}/##")"
+    hits="$(leak_scan "${f}" | sed "s#^${BS_LOGS}/##")"
     note "  $(basename "${f}"): $(grep -c . <<<"${hits}") hit(s) $(awk '{print $2}' <<<"${hits}" | sort | uniq -c | tr -s ' \n' ' ')"
     [[ -z "${hits}" ]]
-    check "AC H1" "$(basename "${f}"): no admin email or name, token or password" $?
+    check "hardening 1" "$(basename "${f}"): no admin email or name, token or password" $?
   done
   cmd "k delete tenant ${HD_TENANT} --wait=false --ignore-not-found"
   wait_until 300 "namespace tenant-${HD_TENANT} gone" bash -c "! kubectl --context ${CONTEXT} get namespace tenant-${HD_TENANT} >/dev/null 2>&1" \
@@ -548,9 +551,9 @@ hd_teardown() {
   check "setup" "Tenant ${HD_TENANT} and its namespace are gone" $?
 }
 
-# m08b_cleanup: from tenant-e2e.sh's EXIT trap, before m08_cleanup deletes the probe pods. Redis and its operator
+# hd_cleanup: from tenant-e2e.sh's EXIT trap, before bs_cleanup deletes the probe pods. Redis and its operator
 # come back to their replicas.
-m08b_cleanup() {
+hd_cleanup() {
   if [[ "${HD_REDIS_DOWN}" -eq 1 ]]; then
     echo "==> restoring sts/${HD_REDIS_STS} in tenant-${HD_TENANT} and ${HD_REDIS_OPERATOR}" >&2
     k -n "tenant-${HD_TENANT}" scale sts/"${HD_REDIS_STS}" --replicas="${HD_REDIS_STS_REPLICAS}" >&2 || true
@@ -562,7 +565,7 @@ m08b_cleanup() {
 # ---------------------------------------------------------------------------------------------------
 # Self-tests (run inside tenant-e2e.sh's self_test: its t helper and counters; never name a local n or fails)
 
-m08b_self_test() {
+hd_self_test() {
   local saved_steps="${HD_STEPS}" o doc
   t "hd_select_steps: h1,h3" pass hd_select_steps h1,h3
   t "hd_select_steps: h1,h3 selects ' h1 h3 '" pass test "${HD_STEPS}" == " h1 h3 "
@@ -577,10 +580,10 @@ m08b_self_test() {
   t "hd_step_on: every step when none was selected" pass hd_step_on h3
   HD_STEPS="${saved_steps}"
 
-  doc="$(M8_RUN_ID=st hd_tenant_doc "${HD_TENANT}")"
-  t "hd_tenant_doc: our label, not the M8 one" pass jq -e --arg m "${M8_LABEL}" --arg h "${HD_LABEL}" '.metadata.labels[$h]=="true" and (.metadata.labels|has($m)|not)' <<<"${doc}"
+  doc="$(BS_RUN_ID=st hd_tenant_doc "${HD_TENANT}")"
+  t "hd_tenant_doc: our label, not the bootstrap one" pass jq -e --arg m "${BS_LABEL}" --arg h "${HD_LABEL}" '.metadata.labels[$h]=="true" and (.metadata.labels|has($m)|not)' <<<"${doc}"
   t "hd_tenant_doc: subscription, redis and notification left on" pass jq -e '.spec.plan=="subscription" and (.spec.features|has("redis")|not) and (.spec.features|has("notification")|not)' <<<"${doc}"
-  t "hd_tenant_doc: the admin is the fixture's" pass jq -e --arg f "${M8_FIRST[${HD_TENANT}]}" '.spec.admin.firstName==$f and (.spec.admin.email|endswith("@example.com"))' <<<"${doc}"
+  t "hd_tenant_doc: the admin is the fixture's" pass jq -e --arg f "${BS_FIRST[${HD_TENANT}]}" '.spec.admin.firstName==$f and (.spec.admin.email|endswith("@example.com"))' <<<"${doc}"
   o="$(hd_welcome_body a@example.com https://lima.example.test tok)"
   t "hd_welcome_body: the six contract fields" pass jq -e 'keys==["email","expiresAt","firstName","lastName","setupURL","tenantURL"] and .setupURL=="https://lima.example.test/setup?token=tok"' <<<"${o}"
 

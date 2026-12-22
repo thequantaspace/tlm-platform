@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Merge patch: the video Tenant variant with the feature disabled again. The VideoService, its route
-# rules and its BackendTLSPolicy must go (AC 56). The parameters stay, so re-enabling restores 80.
+# rules and its BackendTLSPolicy must go (catalog 56). The parameters stay, so re-enabling restores 80.
 spec:
   features:
     video-calls:

@@ -2,9 +2,13 @@
 # Copyright 2026 The TLM Authors
 # SPDX-License-Identifier: Apache-2.0
 #
-# Milestone 9 group of hack/tenant-e2e.sh: "finalizer" (section 7 of .verification/m09-finalizer-cleanup/00-brief.md,
-# AC 4 to 22). tenant-e2e.sh sources this file after m08b-groups.sh and uses the helpers of every file before it
-# (m8_tenant_doc, m8_redact, m8_remember, leak_scan, prom_increase, scrape_now, restart_operator, args_with_flag,
+# The "finalizer" group of hack/tenant-e2e.sh (finalizer 4 to 22): the deletion cleanup behind the operator's
+# finalizer. Every Tenant carries tlm.quantaspace.com/cleanup, also after an upgrade from a release without it. A
+# deleted Tenant reports Deleting, its children and namespace go in order, the Helm operators and CloudNativePG
+# clear their own finalizers without a retry loop, a stuck child turns into DeletionBlocked, an operator restart
+# mid-deletion resumes, a freed subdomain passes to another Tenant, and the deletion metrics and dashboard work.
+# tenant-e2e.sh sources this file after hardening.sh and uses the helpers of every file before it
+# (bs_tenant_doc, bs_redact, bs_remember, leak_scan, prom_increase, scrape_now, restart_operator, args_with_flag,
 # remove_webhook, start_route_watch, ...), so nothing here runs on its own.
 #
 #   finalizer              every step: f0 (setup), f1 to f7, f9 (teardown)
@@ -12,17 +16,17 @@
 #
 # Each selected step sets up what it needs, so it also runs alone: f2 and f6 delete november themselves when f1
 # did not, and f4 blocks oscar's deletion itself when f3 did not. f7 (--cascade=orphan) has its own Tenant, quebec. The group uses its own label (FIN_LABEL, not
-# M8_LABEL) and its own Tenants (november, oscar, papa, papa-claim, quebec), with run-generated admins at example.com.
+# BS_LABEL) and its own Tenants (november, oscar, papa, papa-claim, quebec), with run-generated admins at example.com.
 #
-# Hygiene, on top of m08-groups.sh's: every admin value is registered in M8_VALUES and every status line goes
-# through m8_redact. Raw Tenant watches (they hold spec.admin) stay in the private TMP. The timelines record
+# Hygiene, on top of bootstrap.sh's: every admin value is registered in BS_VALUES and every status line goes
+# through bs_redact. Raw Tenant watches (they hold spec.admin) stay in the private TMP. The timelines record
 # names, times, phases, reasons and finalizers, never a spec or a Secret's data: object lines are built by jq
 # from metadata only. Every cluster change (the --deletion-blocked-after flag, the Redis Helm operator scaled to
 # 0, the removed webhook configuration, our dummy finalizer, f7's orphaned ExtendedNamespace) and every background sampler is undone by
-# m09_cleanup from the EXIT trap.
+# fin_cleanup from the EXIT trap.
 
 # ---------------------------------------------------------------------------------------------------
-# The contract we test against (the SSE's names, brief section 3). Each can be overridden from the environment.
+# The contract we test against (the operator's names). Each can be overridden from the environment.
 
 TLM_FINALIZER="${E2E_TLM_FINALIZER:-tlm.quantaspace.com/cleanup}"
 ENS_REASON_TERMINATING="${E2E_ENS_REASON_TERMINATING:-Terminating}"   # the ExtendedNamespace's Ready reason while it waits
@@ -33,28 +37,28 @@ FIN_EV_BLOCKED="${E2E_FIN_EV_BLOCKED:-DeletionBlocked}"
 FIN_EV_DONE="${E2E_FIN_EV_DONE:-DeletionCompleted}"
 FIN_M_DURATION="${E2E_FIN_M_DURATION:-tlm_tenant_deletion_duration_seconds}"
 FIN_M_DELETING="${E2E_FIN_M_DELETING:-tlm_tenants_deleting}"
-FIN_BUCKETS="5 10 30 60 120 300 600 1800 3600"                      # the histogram's finite bounds (3.5)
+FIN_BUCKETS="5 10 30 60 120 300 600 1800 3600"                      # the histogram's finite bounds
 FIN_FLAG="${E2E_FIN_FLAG:---deletion-blocked-after}"
 FIN_BLOCKED_AFTER="${E2E_FIN_BLOCKED_AFTER:-60s}"                    # f3 patches the flag down to this
 FIN_BLOCKED_S=60                                                     # the same, in seconds
 FIN_HELM_FINALIZER=helm.sdk.operatorframework.io/uninstall-release   # every child CR carries it
 FIN_REDIS_OPERATOR="${E2E_FIN_REDIS_OPERATOR:-nexus-redis-operator}" # in NEXUS_OPERATORS_NS
-FIN_TD_SCRIPT="${E2E}/m09-collect-teardown-logs.sh"                  # the PE's AC 13 collector (start/finish/stop)
-FIN_TD_EVIDENCE=42-teardown-operators.txt                            # finish appends here; the PE's part 1 stays on top
+FIN_TD_SCRIPT="${E2E}/teardown-logs.sh"                  # the finalizer 13 collector (start/finish/stop)
+FIN_TD_EVIDENCE=42-teardown-operators.txt                            # finish appends here, after what the file holds
 FIN_DASHBOARD="${ROOT}/deploy/platform/observability/dashboards/tlm-deletion.json"
-FIN_UPGRADE="${E2E_FIN_UPGRADE:-1}"                  # 0 skips f0's upgrade part (AC 5)
-FIN_UPGRADE_TENANT="${E2E_FIN_UPGRADE_TENANT:-}"     # default: the first M8 Tenant, else T1
+FIN_UPGRADE="${E2E_FIN_UPGRADE:-1}"                  # 0 skips f0's upgrade part (finalizer 5)
+FIN_UPGRADE_TENANT="${E2E_FIN_UPGRADE_TENANT:-}"     # default: the first bootstrap Tenant, else T1
 FIN_UPGRADE_WAIT="${E2E_FIN_UPGRADE_SECONDS:-360}"   # one resync (5 minutes) plus slack
 
-FIN_LABEL=e2e.tlm.quantaspace.com/m09
-FIN_KEEP=e2e.tlm.quantaspace.com/m09-keep   # a dummy finalizer on november: AC 7, and it holds the Tenant for AC 10
+FIN_LABEL=e2e.tlm.quantaspace.com/finalizer
+FIN_KEEP=e2e.tlm.quantaspace.com/keep   # a dummy finalizer on november: finalizer 7, and it holds the Tenant for finalizer 10
 FIN_NOV=november FIN_OSC=oscar FIN_PAPA=papa FIN_CLAIM=papa-claim FIN_QUE=quebec
 FIN_TENANTS=("${FIN_NOV}" "${FIN_OSC}" "${FIN_PAPA}" "${FIN_CLAIM}" "${FIN_QUE}")
-M8_FIRST[${FIN_NOV}]=Ottoline M8_LAST[${FIN_NOV}]=Farquhar
-M8_FIRST[${FIN_OSC}]=Barnaby M8_LAST[${FIN_OSC}]=Quillon
-M8_FIRST[${FIN_PAPA}]=Cressida M8_LAST[${FIN_PAPA}]=Vandermeer
-M8_FIRST[${FIN_CLAIM}]=Leopold M8_LAST[${FIN_CLAIM}]=Ashgrove
-M8_FIRST[${FIN_QUE}]=Perpetua M8_LAST[${FIN_QUE}]=Holloway
+BS_FIRST[${FIN_NOV}]=Ottoline BS_LAST[${FIN_NOV}]=Farquhar
+BS_FIRST[${FIN_OSC}]=Barnaby BS_LAST[${FIN_OSC}]=Quillon
+BS_FIRST[${FIN_PAPA}]=Cressida BS_LAST[${FIN_PAPA}]=Vandermeer
+BS_FIRST[${FIN_CLAIM}]=Leopold BS_LAST[${FIN_CLAIM}]=Ashgrove
+BS_FIRST[${FIN_QUE}]=Perpetua BS_LAST[${FIN_QUE}]=Holloway
 PII_NAMES="${PII_NAMES}|Ottoline|Farquhar|Barnaby|Quillon|Cressida|Vandermeer|Leopold|Ashgrove|Perpetua|Holloway"
 
 FINALIZER_RAN=0
@@ -63,7 +67,7 @@ FIN_T0=0            # after f0's clean slate: the deletion histogram counts from
 FIN_DONE=0          # completed cleanups of our Tenants since FIN_T0 (f6 compares the histogram with it)
 FIN_NOV_DELETED=0 FIN_NOV_SERIES=0
 FIN_OSC_BLOCKING=0 FIN_OSC_UID=""
-FIN_FLAG_PATCHED=0 FIN_ARGS_BACKUP="${TMP}/m09-operator-args.json"
+FIN_FLAG_PATCHED=0 FIN_ARGS_BACKUP="${TMP}/fin-operator-args.json"
 FIN_REDIS_DOWN=0 FIN_REDIS_REPLICAS=""
 FIN_WATCH_PID="" FIN_TD_PID="" FIN_TD_DIRS=()
 FIN_ORPHAN_LEFT=0   # 1 while f7's orphaned ExtendedNamespace quebec (and its namespace) may still exist
@@ -86,10 +90,10 @@ fin_select_steps() {
 }
 fin_step_on() { [[ -z "${FIN_STEPS}" || "${FIN_STEPS}" == *" $1 "* ]]; }
 
-# fin_tenant_doc <name> <subdomain> <features JSON> [finalizers JSON]: the M8 Tenant document (free plan) with
-# FIN_LABEL in place of M8_LABEL, the given subdomain and, optionally, finalizers of our own.
+# fin_tenant_doc <name> <subdomain> <features JSON> [finalizers JSON]: the bootstrap Tenant document (free plan) with
+# FIN_LABEL in place of BS_LABEL, the given subdomain and, optionally, finalizers of our own.
 fin_tenant_doc() {
-  m8_tenant_doc "$1" free "$3" | jq -c --arg m "${M8_LABEL}" --arg h "${FIN_LABEL}" --arg s "$2" --argjson f "${4:-[]}" \
+  bs_tenant_doc "$1" free "$3" | jq -c --arg m "${BS_LABEL}" --arg h "${FIN_LABEL}" --arg s "$2" --argjson f "${4:-[]}" \
     '.metadata.labels |= (del(.[$m]) + {($h):"true"}) | .spec.subdomain=$s | if ($f|length) > 0 then .metadata.finalizers=$f else . end'
 }
 
@@ -141,6 +145,16 @@ tl_all_between() {
   awk -v o="$2" -v f="$3" -v u="$4" -v re="$5" '$2 == o && $1 >= f && $1 < u { n++; s = $0; sub(/^[^ ]+ [^ ]+ /, "", s); if (s !~ re) bad = 1 }
     END { exit !(n > 0 && !bad) }' "$1"
 }
+# claim_waited <file> <deletionTimestamp>: every sample of FIN_CLAIM from the holder's delete until the holder's
+# last present sample shows SubdomainConflict. The window ends there, not at the first sample that saw the holder
+# gone: the sampler reads the holder, then the claimant, each once a second, so in the second the holder goes the
+# claimant can already hold the host while the holder's sample still showed it (a gate run: papa present and
+# papa-claim RouteAccepted at 05:38:07, papa absent at 05:38:08). In that second the samples cannot order them.
+claim_waited() {
+  local seen
+  seen="$(tl_last_seen "$1" "tenant/${FIN_PAPA}")"
+  [[ -n "${seen}" ]] && tl_all_between "$1" "tenant/${FIN_CLAIM}" "$2" "${seen}" '(^| )ing=SubdomainConflict '
+}
 # tl_changes <file>: each line whose state differs from that object's previous state (objects keyed by name too).
 tl_changes() {
   awk '{ k = $2; s = $0; sub(/^[^ ]+ [^ ]+ /, "", s); if ($2 ~ /^objects\//) { k = $2 " " $3; sub(/^[^ ]+ /, "", s) } if (last[k] != s) { print; last[k] = s } }' "$1"
@@ -178,16 +192,16 @@ les_are_buckets() {
   [[ "$(printf '%s\n' "$@" | grep -vi inf | sort -g | awk '{ printf "%s%g", (NR > 1 ? " " : ""), $1 }')" == "${FIN_BUCKETS}" ]]
 }
 
-# td_verdicts <file> <marker>: "<pass> <fail>" counts of the [AC 13] verdict lines after the last marker line.
+# td_verdicts <file> <marker>: "<pass> <fail>" counts of the [teardown] verdict lines after the last marker line.
 td_verdicts() {
-  awk -v m="$2" 'index($0, m) == 1 { p = 0; f = 0; next } /^PASS \[AC 13\]/ { p++ } /^FAIL \[AC 13\]/ { f++ } END { print p + 0, f + 0 }' "$1" 2>/dev/null || echo "0 0"
+  awk -v m="$2" 'index($0, m) == 1 { p = 0; f = 0; next } /^PASS \[teardown\]/ { p++ } /^FAIL \[teardown\]/ { f++ } END { print p + 0, f + 0 }' "$1" 2>/dev/null || echo "0 0"
 }
-FIN_TD_MARKER="# ---- e2e group finalizer: m09-collect-teardown-logs.sh"
+FIN_TD_MARKER="# ---- e2e group finalizer: teardown-logs.sh"
 
 # ---------------------------------------------------------------------------------------------------
 # Cluster helpers
 
-# fin_ev_append <file> <title>: like ev_open, but appends, for the file the PE's collector also writes.
+# fin_ev_append <file> <title>: like ev_open, but appends, for the file the collector also writes.
 fin_ev_append() {
   CUR="$1"
   EV="${EVIDENCE_DIR}/$1"
@@ -198,9 +212,9 @@ fin_ev_append() {
 }
 fin_ev_open() { ev_open "$1" "$2"; FIN_EV_FILES+=("$1"); }
 
-fin_create() { # <AC> <name> <subdomain> <features JSON> [finalizers JSON]
-  M8_DOC[$2]="$(fin_tenant_doc "$2" "$3" "$4" "${5:-[]}")"
-  doc "$2.json" "${M8_DOC[$2]}"
+fin_create() { # <label> <name> <subdomain> <features JSON> [finalizers JSON]
+  BS_DOC[$2]="$(fin_tenant_doc "$2" "$3" "$4" "${5:-[]}")"
+  doc "$2.json" "${BS_DOC[$2]}"
   expect_allowed "$1" "create Tenant $2 (subdomain $3)" "k apply --server-side --field-manager=tlm-e2e -f \$M/$2.json"
 }
 
@@ -213,7 +227,7 @@ fin_print_events() { # <name> <uid>: records them, redacted; prints the JSON
   local e
   e="$(fin_events "$1" "$2")"
   printf '$ %s\n' "k get events -A -o json | jq --arg t $1 --arg u $2 \"\${JQ_FIN_EVENTS}\"" >>"${EV}"
-  jq -r '.[]|"  \(.type) \(.reason) x\(.count): \(.message)"' <<<"${e}" | m8_redact | tee -a "${EV}" >/dev/null
+  jq -r '.[]|"  \(.type) \(.reason) x\(.count): \(.message)"' <<<"${e}" | bs_redact | tee -a "${EV}" >/dev/null
   printf '%s\n' "${e}"
 }
 fin_has_event() { [[ "$(ev_count "$(fin_events "$1" "$2")" "$3")" -ge 1 ]]; }   # <name> <uid> <reason>
@@ -273,11 +287,11 @@ fin_tl_stop() { # <file>: ends that sampler after its current sample
 fin_tl_stop_all() { local f; for f in "${!FIN_TL_PIDS[@]}"; do fin_tl_stop "${f}"; done; }
 fin_tl_print() { # <file>: the state changes, redacted, into the evidence
   note "## timeline ($(basename "$1"), state changes only; ISO time, object, state)"
-  tl_changes "$1" | m8_redact | tee -a "${EV}" >/dev/null
+  tl_changes "$1" | bs_redact | tee -a "${EV}" >/dev/null
 }
 
-# The AC 13 collector (the PE's hack/e2e/m09-collect-teardown-logs.sh): start before the delete, finish after.
-fin_td_dir() { echo "${TMP}/m09-teardown-$1"; }
+# The finalizer 13 collector (hack/e2e/teardown-logs.sh): start before the delete, finish after.
+fin_td_dir() { echo "${TMP}/fin-teardown-$1"; }
 fin_td_start() { # <tenant>
   local w
   w="$(fin_td_dir "$1")"
@@ -285,7 +299,7 @@ fin_td_start() { # <tenant>
   mkdir -p "${w}"
   FIN_TD_DIRS+=("${w}")
   printf '%s for tenant-%s, %s\n' "${FIN_TD_MARKER}" "$1" "$(date -u +%FT%TZ)" >>"${EVIDENCE_DIR}/${FIN_TD_EVIDENCE}"
-  printf '$ %s\n' "hack/e2e/m09-collect-teardown-logs.sh start tenant-$1 \$TMP/m09-teardown-$1" >>"${EV}"
+  printf '$ %s\n' "hack/e2e/teardown-logs.sh start tenant-$1 \$TMP/fin-teardown-$1" >>"${EV}"
   [[ -x "${FIN_TD_SCRIPT}" ]] || { note "  ${FIN_TD_SCRIPT} is missing or not executable"; return 1; }
   KUBE_CONTEXT="${CONTEXT}" NEXUS_NAMESPACE="${NEXUS_OPERATORS_NS}" "${FIN_TD_SCRIPT}" start "tenant-$1" "${w}" >"${w}.start.log" 2>&1
   note "  $(tail -1 "${w}.start.log")"
@@ -293,7 +307,7 @@ fin_td_start() { # <tenant>
 fin_td_finish() { # <tenant> [bg]: finish appends its timeline, excerpts and verdicts to FIN_TD_EVIDENCE; rc in <dir>/rc
   local w
   w="$(fin_td_dir "$1")"
-  printf '$ %s\n' "hack/e2e/m09-collect-teardown-logs.sh finish tenant-$1 \$TMP/m09-teardown-$1 ${FIN_TD_EVIDENCE} > \$TMP/m09-teardown-$1/collect.log 2>&1${2:+ &}" >>"${EV}"
+  printf '$ %s\n' "hack/e2e/teardown-logs.sh finish tenant-$1 \$TMP/fin-teardown-$1 ${FIN_TD_EVIDENCE} > \$TMP/fin-teardown-$1/collect.log 2>&1${2:+ &}" >>"${EV}"
   if [[ "${2:-}" == bg ]]; then
     ( KUBE_CONTEXT="${CONTEXT}" NEXUS_NAMESPACE="${NEXUS_OPERATORS_NS}" "${FIN_TD_SCRIPT}" finish "tenant-$1" "${w}" "${EVIDENCE_DIR}/${FIN_TD_EVIDENCE}" >"${w}/collect.log" 2>&1
       echo $? >"${w}/rc" ) &
@@ -403,26 +417,26 @@ group_finalizer() {
   return 0
 }
 
-# f0: the finalizer on every Tenant, on a fresh one before anything else, and on an upgraded one (AC 4, 5, 7).
+# f0: the finalizer on every Tenant, on a fresh one before anything else, and on an upgraded one (finalizer 4, 5, 7).
 fin_setup() {
-  fin_ev_open 40-finalizer-presence.txt "The finalizer ${TLM_FINALIZER}: on every Tenant once, on a new Tenant before its ExtendedNamespace, added on upgrade (AC 4, 5, 7)"
+  fin_ev_open 40-finalizer-presence.txt "The finalizer ${TLM_FINALIZER}: on every Tenant once, on a new Tenant before its ExtendedNamespace, added on upgrade (finalizer 4, 5, 7)"
   local t j bad mf ens_ct
   mkdir -p "${M}"
-  if [[ -z "${M8_RUN_ID}" ]]; then   # bs_setup or hd_setup did this when the bootstrap or hardening group ran first
-    : >"${M8_VALUES}"
-    chmod 600 "${M8_VALUES}"
-    mkdir -p "${M8_LOGS}" && chmod 700 "${M8_LOGS}"
-    M8_RUN_ID="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
-    for t in $(k get tenants -o json 2>/dev/null | jq -r '.items[].spec.admin.email // empty'); do m8_remember email "${t}"; done
+  if [[ -z "${BS_RUN_ID}" ]]; then   # bs_setup or hd_setup did this when the bootstrap or hardening group ran first
+    : >"${BS_VALUES}"
+    chmod 600 "${BS_VALUES}"
+    mkdir -p "${BS_LOGS}" && chmod 700 "${BS_LOGS}"
+    BS_RUN_ID="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+    for t in $(k get tenants -o json 2>/dev/null | jq -r '.items[].spec.admin.email // empty'); do bs_remember email "${t}"; done
   fi
   [[ -n "${MINIMAL_FEATURES}" && "${MINIMAL_FEATURES}" != '{}' ]] || MINIMAL_FEATURES="$(minimal_features)"
   extract_ca || { check "setup" "root CA extracted" 1; return 1; }
   for t in "${FIN_TENANTS[@]}"; do
-    m8_remember email "$(m8_email "${t}")"
-    m8_remember name "${M8_FIRST[${t}]}"
-    m8_remember name "${M8_LAST[${t}]}"
+    bs_remember email "$(bs_admin_email "${t}")"
+    bs_remember name "${BS_FIRST[${t}]}"
+    bs_remember name "${BS_LAST[${t}]}"
   done
-  note "run id ${M8_RUN_ID}; Tenants ${FIN_TENANTS[*]} (label ${FIN_LABEL}); admins <tenant>-admin-<run id> at example.com"
+  note "run id ${BS_RUN_ID}; Tenants ${FIN_TENANTS[*]} (label ${FIN_LABEL}); admins <tenant>-admin-<run id> at example.com"
 
   note "## a clean slate: our Tenants of an earlier run"
   fin_delete_ours && fin_orphan_cleanup
@@ -435,23 +449,23 @@ fin_setup() {
   scrape_now operator
   FIN_T0="$(date -u +%s)" FIN_DONE=0
 
-  note "## AC 4, 5: every existing Tenant carries ${TLM_FINALIZER} exactly once"
+  note "## finalizer 4, 5: every existing Tenant carries ${TLM_FINALIZER} exactly once"
   printf '$ %s\n' "k get tenants -o json | jq -r --arg f ${TLM_FINALIZER} \"\${JQ_FIN_NOT_ONCE}\"   # Tenants without it exactly once" >>"${EV}"
   bad="$(k get tenants -o json | jq -r --arg f "${TLM_FINALIZER}" "${JQ_FIN_NOT_ONCE}" | tr '\n' ' ')"
   if [[ -n "${bad}" ]]; then
-    note "  not yet: ${bad}(an upgrade from M8: each must gain it within one resync)"
+    note "  not yet: ${bad}(an upgrade from a release without the finalizer: each must gain it within one resync)"
     wait_until "${FIN_UPGRADE_WAIT}" "every Tenant to carry the finalizer once" fin_all_once
   fi
   cmd "k get tenants -o json | jq -r '.items[]|\"\\(.metadata.name) \\(.metadata.finalizers // [])\"'"
   fin_all_once
-  check "AC 4" "every Tenant not being deleted carries ${TLM_FINALIZER} exactly once" $? "${bad:+were missing it: ${bad}}"
+  check "finalizer 4" "every Tenant not being deleted carries ${TLM_FINALIZER} exactly once" $? "${bad:+were missing it: ${bad}}"
 
-  note "## AC 4, 7: a fresh ${FIN_NOV}, with the dummy finalizer ${FIN_KEEP}; the raw watch stays in the private TMP"
+  note "## finalizer 4, 7: a fresh ${FIN_NOV}, with the dummy finalizer ${FIN_KEEP}; the raw watch stays in the private TMP"
   bg_kubectl "${TMP}/fin-nov-watch.json" get tenants --field-selector "metadata.name=${FIN_NOV}" -w --output-watch-events -o json
   FIN_WATCH_PID="${BG_PID}"
   printf '$ %s\n' "kubectl get tenants --field-selector metadata.name=${FIN_NOV} -w --output-watch-events -o json > \$TMP/fin-nov-watch.json &" >>"${EV}"
   sleep 2
-  fin_create "AC 4" "${FIN_NOV}" "${FIN_NOV}" '{}' "[\"${FIN_KEEP}\"]" || { stop_bg "${FIN_WATCH_PID}"; FIN_WATCH_PID=""; return 1; }
+  fin_create "finalizer 4" "${FIN_NOV}" "${FIN_NOV}" '{}' "[\"${FIN_KEEP}\"]" || { stop_bg "${FIN_WATCH_PID}"; FIN_WATCH_PID=""; return 1; }
   wait_until "${READY_TIMEOUT}" "Tenant ${FIN_NOV} Ready" tenant_ready "${FIN_NOV}"
   check "setup" "${FIN_NOV} (default free catalog) reaches TenantReady=True" $? || { stop_bg "${FIN_WATCH_PID}"; FIN_WATCH_PID=""; return 1; }
   stop_bg "${FIN_WATCH_PID}"
@@ -459,17 +473,17 @@ fin_setup() {
   printf '$ %s\n' "jq -s '[.[]|.object|select(.status != null)][0].metadata.finalizers' \$TMP/fin-nov-watch.json" >>"${EV}"
   jq -s -c '[.[]|.object|select(.status != null)][0]|{resourceVersion:.metadata.resourceVersion,finalizers:.metadata.finalizers}' "${TMP}/fin-nov-watch.json" 2>&1 | tee -a "${EV}" >/dev/null
   watch_first_status_fin "${TMP}/fin-nov-watch.json" "${TLM_FINALIZER}"
-  check "AC 4" "the first stored version of ${FIN_NOV} with a status already carries ${TLM_FINALIZER}" $?
+  check "finalizer 4" "the first stored version of ${FIN_NOV} with a status already carries ${TLM_FINALIZER}" $?
   printf '$ %s\n' "k get tenant ${FIN_NOV} --show-managed-fields -o json | jq '<the tlm-tenant-operator entry that owns f:metadata.f:finalizers>'" >>"${EV}"
   j="$(fin_get_mf tenant "${FIN_NOV}")"
   mf="$(mf_fin_time "${j}")"
   ens_ct="$(k get extendednamespace "${FIN_NOV}" -o jsonpath='{.metadata.creationTimestamp}')"
   note "  Tenant created $(jq -r .metadata.creationTimestamp <<<"${j}"); tlm-tenant-operator wrote metadata.finalizers at ${mf:-never}; ExtendedNamespace created ${ens_ct:-never}"
   [[ -n "${mf}" && -n "${ens_ct}" && ! "${mf}" > "${ens_ct}" ]]
-  check "AC 4" "the operator stored the finalizer no later than the ExtendedNamespace's creation (managedFields time, 1s resolution; the envtest proves the strict order)" $?
+  check "finalizer 4" "the operator stored the finalizer no later than the ExtendedNamespace's creation (managedFields time, 1s resolution; the envtest proves the strict order)" $?
   cmd "k get tenant ${FIN_NOV} -o jsonpath='{.metadata.finalizers}{\"\\n\"}'"
   [[ "$(fin_count "${j}" "${TLM_FINALIZER}") $(fin_count "${j}" "${FIN_KEEP}")" == "1 1" ]]
-  check "AC 7" "adding ${TLM_FINALIZER} kept the dummy ${FIN_KEEP} (each exactly once)" $?
+  check "finalizer 7" "adding ${TLM_FINALIZER} kept the dummy ${FIN_KEEP} (each exactly once)" $?
   wait_until "${BOOTSTRAP_TIMEOUT}" "invitationSent on ${FIN_NOV}" tenant_is "${FIN_NOV}" '.status.invitationSent==true'
   jwt_remember "${FIN_NOV}"
   scrape_now operator
@@ -480,35 +494,35 @@ fin_setup() {
   return 0
 }
 
-# f0's upgrade part (AC 5): a settled Tenant without our finalizer gains it within one resync, and nothing else is
-# written. We simulate the M8 state by removing only our finalizer: that UPDATE changes no generation or label, so
+# f0's upgrade part (finalizer 5): a settled Tenant without our finalizer gains it within one resync, and nothing else is
+# written. We simulate a Tenant from a release without the finalizer by removing only our finalizer: that UPDATE changes no generation or label, so
 # the predicate drops it and only the resync brings the Tenant back.
 fin_upgrade() {
   local t="${FIN_UPGRADE_TENANT}" p before after t0
-  [[ "${FIN_UPGRADE}" == 0 ]] && { note "## AC 5 upgrade part skipped (E2E_FIN_UPGRADE=0)"; return 0; }
-  [[ -n "${t}" ]] || t="$(k get tenants -l "${M8_LABEL}=true" -o json 2>/dev/null | jq -r '[.items[]|select(.metadata.deletionTimestamp==null)][0].metadata.name // empty')"
+  [[ "${FIN_UPGRADE}" == 0 ]] && { note "## finalizer 5 upgrade part skipped (E2E_FIN_UPGRADE=0)"; return 0; }
+  [[ -n "${t}" ]] || t="$(k get tenants -l "${BS_LABEL}=true" -o json 2>/dev/null | jq -r '[.items[]|select(.metadata.deletionTimestamp==null)][0].metadata.name // empty')"
   [[ -n "${t}" ]] || t="${T1}"
-  note "## AC 5: upgrade from M8 on ${t}: remove only ${TLM_FINALIZER}, then wait up to ${FIN_UPGRADE_WAIT}s"
-  wait_until "${READY_TIMEOUT}" "Tenant ${t} Ready" tenant_ready "${t}" || { check "AC 5" "${t} is Ready before the upgrade check" 1; return 0; }
+  note "## finalizer 5: upgrade from a release without the finalizer on ${t}: remove only ${TLM_FINALIZER}, then wait up to ${FIN_UPGRADE_WAIT}s"
+  wait_until "${READY_TIMEOUT}" "Tenant ${t} Ready" tenant_ready "${t}" || { check "finalizer 5" "${t} is Ready before the upgrade check" 1; return 0; }
   before="$(snapshot "${t}" | grep -v '^tenant/')"
   p="$(finalizer_remove_patch "$(tenant_json "${t}")" "${TLM_FINALIZER}")"
   [[ -n "${p}" ]] && cmd "k patch tenant ${t} --type=json -p '${p}'" && ! fin_has_once "${t}"
-  check "AC 5" "${t} no longer carries ${TLM_FINALIZER} (the M8 state)" $? || return 0
+  check "finalizer 5" "${t} no longer carries ${TLM_FINALIZER} (as before the upgrade)" $? || return 0
   t0=${SECONDS}
   wait_until "${FIN_UPGRADE_WAIT}" "${t} to carry ${TLM_FINALIZER} again" fin_has_once "${t}"
-  check "AC 5" "${t} gains ${TLM_FINALIZER} again within ${FIN_UPGRADE_WAIT}s ($((SECONDS - t0))s; the resync is 5 minutes)" $?
+  check "finalizer 5" "${t} gains ${TLM_FINALIZER} again within ${FIN_UPGRADE_WAIT}s ($((SECONDS - t0))s; the resync is 5 minutes)" $?
   after="$(snapshot "${t}" | grep -v '^tenant/')"
   note "\$ diff <(snapshot ${t} before | grep -v ^tenant/) <(the same after)"
   diff <(echo "${before}") <(echo "${after}") | tee -a "${EV}"
   [[ -n "${before}" && "${before}" == "${after}" ]]
-  check "AC 5" "no resourceVersion of ${t}'s ExtendedNamespace, child CRs, HTTPRoutes or BackendTLSPolicies changed ($(grep -c . <<<"${after}") objects)" $?
+  check "finalizer 5" "no resourceVersion of ${t}'s ExtendedNamespace, child CRs, HTTPRoutes or BackendTLSPolicies changed ($(grep -c . <<<"${after}") objects)" $?
   tenant_ready "${t}"
-  check "AC 5" "${t} is still Ready" $?
+  check "finalizer 5" "${t} is still Ready" $?
 }
 
-# f1: the deletion of a default free Tenant, sampled every second (AC 7 to 12).
+# f1: the deletion of a default free Tenant, sampled every second (finalizer 7 to 12).
 fin_deletion() {
-  fin_ev_open 41-deletion-timeline.txt "Deleting ${FIN_NOV}: phase Deleting, the foreground ExtendedNamespace, the order of the end, no writes, no hooks (AC 7 to 12)"
+  fin_ev_open 41-deletion-timeline.txt "Deleting ${FIN_NOV}: phase Deleting, the foreground ExtendedNamespace, the order of the end, no writes, no hooks (finalizer 7 to 12)"
   local t="${FIN_NOV}" ns="tenant-${FIN_NOV}" tl="${TMP}/fin-tl-${FIN_NOV}" host="${FIN_NOV}.${ROOT_DOMAIN}"
   local uid dt dt_e pvs h0 h1 first ens_fg term ours_gone ns_gone ens_gone writes nobj e left
   tenant_is "${t}" '.metadata.deletionTimestamp==null' || { check "setup" "${t} exists and is not being deleted" 1; return 0; }
@@ -525,74 +539,74 @@ fin_deletion() {
   note "  deletionTimestamp ${dt}"
   wait_until 10 "phase Deleting with TenantReady and NamespaceReady False/${FIN_REASON_DELETING}" tenant_is "${t}" \
     "def c(\$t): [.status.conditions[]?|select(.type==\$t)][0]; .status.phase==\"Deleting\" and c(\"TenantReady\").status==\"False\" and c(\"TenantReady\").reason==\"${FIN_REASON_DELETING}\" and c(\"NamespaceReady\").status==\"False\" and c(\"NamespaceReady\").reason==\"${FIN_REASON_DELETING}\" and ((c(\"NamespaceReady\").message // \"\")|length>0)"
-  check "AC 8" "within 10s: phase Deleting, TenantReady False/${FIN_REASON_DELETING}, NamespaceReady False/${FIN_REASON_DELETING} with the ExtendedNamespace's message" $?
-  m8_status "${t}"
+  check "finalizer 8" "within 10s: phase Deleting, TenantReady False/${FIN_REASON_DELETING}, NamespaceReady False/${FIN_REASON_DELETING} with the ExtendedNamespace's message" $?
+  bs_status "${t}"
   printf '$ %s\n' "k get tenant ${t} -o json | jq '<NamespaceReady message>'" >>"${EV}"
-  cond "${t}" NamespaceReady message | m8_redact | sed 's/^/  NamespaceReady: /' | tee -a "${EV}" >/dev/null
+  cond "${t}" NamespaceReady message | bs_redact | sed 's/^/  NamespaceReady: /' | tee -a "${EV}" >/dev/null
   scrape_now operator
   h0="$(prom_rec "sum(tlm_onboarding_steps_total{tenant=\"${t}\"})" 2>/dev/null)"
   wait_until 300 "${TLM_FINALIZER} to leave ${t}" fin_ours_gone "${t}"
-  check "AC 12" "the cleanup finished: ${TLM_FINALIZER} left ${t} within 300s of the delete ($(($(date -u +%s) - dt_e))s)" $?
+  check "finalizer 12" "the cleanup finished: ${TLM_FINALIZER} left ${t} within 300s of the delete ($(($(date -u +%s) - dt_e))s)" $?
   scrape_now operator
   h1="$(prom_rec "sum(tlm_onboarding_steps_total{tenant=\"${t}\"})" 2>/dev/null)"
   sleep 2
   fin_tl_stop "${tl}"
   cmd "k get tenant ${t} -o jsonpath='{.metadata.deletionTimestamp} {.metadata.finalizers}{\"\\n\"}'"
   tenant_is "${t}" ".metadata.finalizers==[\"${FIN_KEEP}\"]"
-  check "AC 7" "removing ${TLM_FINALIZER} kept the dummy ${FIN_KEEP}: it is the only finalizer left" $?
+  check "finalizer 7" "removing ${TLM_FINALIZER} kept the dummy ${FIN_KEEP}: it is the only finalizer left" $?
   [[ -n "${h0}" && "${h0}" == "${h1}" ]]
-  check "AC 10" "no onboarding hook call after the delete: sum(tlm_onboarding_steps_total{tenant=\"${t}\"}) ${h0} -> ${h1} (the envtest covers the instant of the delete)" $?
+  check "finalizer 10" "no onboarding hook call after the delete: sum(tlm_onboarding_steps_total{tenant=\"${t}\"}) ${h0} -> ${h1} (the envtest covers the instant of the delete)" $?
 
   fin_tl_print "${tl}"
   first="$(tl_first_at "${tl}" "tenant/${t}" "^phase=Deleting ready=False/${FIN_REASON_DELETING} ")"
   note "  first phase=Deleting sample: ${first:-none}, $(($(epoch "${first}") - dt_e))s after the deletionTimestamp"
   [[ -n "${first}" ]] && (($(epoch "${first}") - dt_e <= 10))
-  check "AC 8" "the timeline shows phase Deleting and TenantReady ${FIN_REASON_DELETING} within 10s" $?
+  check "finalizer 8" "the timeline shows phase Deleting and TenantReady ${FIN_REASON_DELETING} within 10s" $?
   ens_fg="$(tl_first_at "${tl}" "extendednamespace/${t}" 'dt=[0-9][^ ]* fin=([^ ]*,)?foregroundDeletion(,|[ ])')"
   [[ -n "${ens_fg}" ]]
-  check "AC 9" "the ExtendedNamespace is deleted in the foreground: deletionTimestamp and foregroundDeletion at ${ens_fg:-never} (the UID precondition is the envtest's)" $?
+  check "finalizer 9" "the ExtendedNamespace is deleted in the foreground: deletionTimestamp and foregroundDeletion at ${ens_fg:-never} (the UID precondition is the envtest's)" $?
   term="$(tl_first_at "${tl}" "extendednamespace/${t}" "ready=False/${ENS_REASON_TERMINATING} ")"
   [[ -n "${term}" ]]
-  check "AC 15" "the ExtendedNamespace reports Ready=False/${ENS_REASON_TERMINATING} while it waits (${term:-never})" $?
+  check "finalizer 15" "the ExtendedNamespace reports Ready=False/${ENS_REASON_TERMINATING} while it waits (${term:-never})" $?
   term="$(tl_first_at "${tl}" "namespace/${ns}" '^Terminating ')"
   [[ -n "${term}" ]]
-  check "AC 11" "namespace ${ns} is Terminating (${term:-never})" $?
+  check "finalizer 11" "namespace ${ns} is Terminating (${term:-never})" $?
   ours_gone="$(tl_first_at "${tl}" "tenant/${t}" 'dt=[0-9][^ ]* ours=0 ')"
   ns_gone="$(tl_gone_at "${tl}" "namespace/${ns}")"
   ens_gone="$(tl_gone_at "${tl}" "extendednamespace/${t}")"
   note "  namespace gone ${ns_gone:-never}; ExtendedNamespace gone ${ens_gone:-never}; ${TLM_FINALIZER} removed ${ours_gone:-never}"
   [[ -n "${ours_gone}" && -n "${ns_gone}" && -n "${ens_gone}" && ! "${ns_gone}" > "${ours_gone}" && ! "${ens_gone}" > "${ours_gone}" ]]
-  check "AC 11" "our finalizer went only after the namespace and the ExtendedNamespace were both gone" $?
+  check "finalizer 11" "our finalizer went only after the namespace and the ExtendedNamespace were both gone" $?
   nobj="$(awk -v o="objects/${ns}" '$2 == o' "${tl}" | awk '{print $3}' | sort -u | grep -c .)"
   writes="$(tl_writes_after "${tl}" "${t}" "${dt}")"
   note "  objects sampled in ${ns} after the delete: ${nobj}; writes or creations after ${dt}: $(grep -c . <<<"${writes}")"
-  [[ -n "${writes}" ]] && m8note "${writes}"
+  [[ -n "${writes}" ]] && bs_note "${writes}"
   [[ "${nobj}" -gt 0 && -z "${writes}" ]]
-  check "AC 10" "after the deletionTimestamp the operator wrote no ExtendedNamespace, child CR, route or Secret, and created none (managedFields times of tlm-tenant-* managers)" $?
+  check "finalizer 10" "after the deletionTimestamp the operator wrote no ExtendedNamespace, child CR, route or Secret, and created none (managedFields times of tlm-tenant-* managers)" $?
 
-  note "## AC 12: everything of ${t} is gone, then its PersistentVolumes"
+  note "## finalizer 12: everything of ${t} is gone, then its PersistentVolumes"
   fin_release_keep "${t}"
   wait_until 60 "Tenant ${t} gone" tenant_absent "${t}"
   FIN_NOV_DELETED=1 FIN_DONE=$((FIN_DONE + 1))
   left="$(k get httproutes.gateway.networking.k8s.io -A -o json | jq -r --arg h "${host}" '.items[]|select((.spec.hostnames // [])|index($h))|"\(.metadata.namespace)/\(.metadata.name)"' | tr '\n' ' ')"
   tenant_absent "${t}" && ! k get extendednamespace "${t}" >/dev/null 2>&1 && ! k get namespace "${ns}" >/dev/null 2>&1 && [[ -z "${left}" ]]
-  check "AC 12" "no Tenant, ExtendedNamespace or namespace of ${t}, and no HTTPRoute with ${host} in any namespace" $? "${left}"
+  check "finalizer 12" "no Tenant, ExtendedNamespace or namespace of ${t}, and no HTTPRoute with ${host} in any namespace" $? "${left}"
   # shellcheck disable=SC2016
   wait_until 120 "the PersistentVolumes of ${ns} to go" bash -c '! kubectl --context "$0" get pv -o json | jq -e --arg ns "$1" "[.items[]|select(.spec.claimRef.namespace==\$ns)]|length>0" >/dev/null' "${CONTEXT}" "${ns}"
   local rc=$?
   [[ -n "${pvs}" && "${rc}" -eq 0 ]]
-  check "AC 12" "the PersistentVolumes of ${ns} (${pvs:-none seen}) are gone within 120s after (StorageClass Delete)" $?
+  check "finalizer 12" "the PersistentVolumes of ${ns} (${pvs:-none seen}) are gone within 120s after (StorageClass Delete)" $?
   wait_until 30 "the ${FIN_EV_DONE} event" fin_has_event "${t}" "${uid}" "${FIN_EV_DONE}"
   e="$(fin_print_events "${t}" "${uid}")"
   [[ "$(ev_count "${e}" "${FIN_EV_STARTED}" Normal) $(ev_count "${e}" "${FIN_EV_DONE}" Normal)" == "1 1" ]]
-  check "AC 8" "exactly one Normal ${FIN_EV_STARTED} and one Normal ${FIN_EV_DONE} event on ${t} (UID ${uid})" $?
+  check "finalizer 8" "exactly one Normal ${FIN_EV_STARTED} and one Normal ${FIN_EV_DONE} event on ${t} (UID ${uid})" $?
 }
 
-# f2: the Helm operators' and CloudNativePG's view of november's teardown (AC 13), from the PE's collector.
+# f2: the Helm operators' and CloudNativePG's view of november's teardown (finalizer 13), from the collector.
 fin_teardown_logs() {
   local w rc p f
   fin_td_wait   # f1's finish, still appending to the file, comes first
-  fin_ev_append "${FIN_TD_EVIDENCE}" "AC 13 (e2e group finalizer, f2): the collector's verdicts for tenant-${FIN_NOV}"
+  fin_ev_append "${FIN_TD_EVIDENCE}" "finalizer 13 (e2e group finalizer, f2): the collector's verdicts for tenant-${FIN_NOV}"
   if [[ "${FIN_NOV_DELETED}" -eq 0 ]]; then
     note "## f1 did not run: we delete ${FIN_NOV} here, with the collector around it"
     fin_td_start "${FIN_NOV}"
@@ -608,7 +622,7 @@ fin_teardown_logs() {
   [[ -s "${w}/collect.log" ]] && note "  collector output: $(head -c 400 "${w}/collect.log" | tr '\n' ' ')"
   read -r p f <<<"$(td_verdicts "${EV}" "${FIN_TD_MARKER}")"
   [[ "${rc}" == 0 && "${p}" -ge 1 && "${f}" -eq 0 ]]
-  check "AC 13" "m09-collect-teardown-logs.sh finish exited 0 with ${p} PASS and ${f} FAIL object verdicts above (each finalizer cleared; at most 1 other error and a bounded number of terminating-namespace refusals per object; no error after its finalizer cleared)" $? "exit ${rc}"
+  check "finalizer 13" "teardown-logs.sh finish exited 0 with ${p} PASS and ${f} FAIL object verdicts above (each finalizer cleared; at most 1 other error and a bounded number of terminating-namespace refusals per object; no error after its finalizer cleared)" $? "exit ${rc}"
 }
 
 # fin_block_oscar: the flag at FIN_BLOCKED_AFTER, oscar (redis only) Ready, the Redis Helm operator at 0, oscar deleted.
@@ -633,41 +647,41 @@ fin_is_blocked() {
   tenant_is "$1" "[.status.conditions[]?|select(.type==\"TenantReady\" and .status==\"False\" and .reason==\"${FIN_REASON_BLOCKED}\" and ((.message // \"\")|contains(\"${FIN_HELM_FINALIZER}\")))]|length==1"
 }
 
-# f3: a child finalizer that never clears (AC 16).
+# f3: a child finalizer that never clears (finalizer 16).
 fin_stuck() {
-  fin_ev_open 43-stuck-child.txt "A stuck child: ${FIN_REDIS_OPERATOR} at 0 while ${FIN_OSC} is deleted; ${FIN_REASON_BLOCKED} after ${FIN_BLOCKED_AFTER} (AC 16)"
+  fin_ev_open 43-stuck-child.txt "A stuck child: ${FIN_REDIS_OPERATOR} at 0 while ${FIN_OSC} is deleted; ${FIN_REASON_BLOCKED} after ${FIN_BLOCKED_AFTER} (finalizer 16)"
   local dt first e r="${BP_RESOURCE[redis]:-redisinstances.nexus.quantaspace.com}" fins
   fin_block_oscar || return 0
   dt="$(k get tenant "${FIN_OSC}" -o jsonpath='{.metadata.deletionTimestamp}')"
   wait_until 90 "TenantReady ${FIN_REASON_BLOCKED} naming ${FIN_HELM_FINALIZER}" fin_is_blocked "${FIN_OSC}"
-  check "AC 16" "within 90s of the delete: TenantReady False/${FIN_REASON_BLOCKED}, and the message names ${FIN_HELM_FINALIZER}" $?
-  m8_status "${FIN_OSC}"
+  check "finalizer 16" "within 90s of the delete: TenantReady False/${FIN_REASON_BLOCKED}, and the message names ${FIN_HELM_FINALIZER}" $?
+  bs_status "${FIN_OSC}"
   # The sampler writes a sample a second or more after it reads it, so the poll above can see the reason before the
   # timeline holds it. We wait for the timeline, then take its first such sample.
   wait_until 15 "the sampler's first ${FIN_REASON_BLOCKED} sample" fin_tl_has "${TMP}/fin-tl-${FIN_OSC}" "tenant/${FIN_OSC}" "ready=False/${FIN_REASON_BLOCKED} "
   first="$(tl_first_at "${TMP}/fin-tl-${FIN_OSC}" "tenant/${FIN_OSC}" "ready=False/${FIN_REASON_BLOCKED} ")"
   note "  deletionTimestamp ${dt}; first ${FIN_REASON_BLOCKED} sample ${first:-none}${first:+ ($(($(epoch "${first}") - $(epoch "${dt}")))s after it)}"
   [[ -n "${first}" ]] && (($(epoch "${first}") - $(epoch "${dt}") >= FIN_BLOCKED_S - 1))
-  check "AC 16" "${FIN_REASON_BLOCKED} came no earlier than ${FIN_FLAG} (${FIN_BLOCKED_S}s; ${FIN_REASON_DELETING} before it)" $?
+  check "finalizer 16" "${FIN_REASON_BLOCKED} came no earlier than ${FIN_FLAG} (${FIN_BLOCKED_S}s; ${FIN_REASON_DELETING} before it)" $?
   sleep 25   # two more 10s requeues: a repeated Warning would show
   e="$(fin_print_events "${FIN_OSC}" "${FIN_OSC_UID}")"
   [[ "$(ev_count "${e}" "${FIN_EV_BLOCKED}" Warning) $(ev_count "${e}" "${FIN_EV_STARTED}" Normal)" == "1 1" ]]
-  check "AC 16" "exactly one Warning ${FIN_EV_BLOCKED} and one Normal ${FIN_EV_STARTED} event" $?
+  check "finalizer 16" "exactly one Warning ${FIN_EV_BLOCKED} and one Normal ${FIN_EV_STARTED} event" $?
   scrape_now operator
   wait_until 120 "${FIN_M_DELETING}{state=\"blocked\"} 1" fin_gauge_is blocked 1
-  check "AC 16" "${FIN_M_DELETING}{state=\"blocked\"} is 1 (Prometheus: $(fin_gauge blocked))" $?
+  check "finalizer 16" "${FIN_M_DELETING}{state=\"blocked\"} is 1 (Prometheus: $(fin_gauge blocked))" $?
   fins="$(k -n "tenant-${FIN_OSC}" get "${r}" redis -o jsonpath='{.metadata.finalizers}')"
   note "  RedisInstance finalizers before ${FIN_OSC_FINS}, now ${fins}"
   [[ -n "${fins}" && "${fins}" == "${FIN_OSC_FINS}" && "${fins}" == *"${FIN_HELM_FINALIZER}"* ]]
-  check "AC 16" "TLM removed no foreign finalizer: the RedisInstance keeps ${FIN_HELM_FINALIZER}" $?
+  check "finalizer 16" "TLM removed no foreign finalizer: the RedisInstance keeps ${FIN_HELM_FINALIZER}" $?
   cmd "k get tenant ${FIN_OSC} -o jsonpath='{.metadata.finalizers}{\"\\n\"}'; k get extendednamespace ${FIN_OSC} -o jsonpath='{.metadata.finalizers} {.metadata.deletionTimestamp}{\"\\n\"}'; k get namespace tenant-${FIN_OSC} -o jsonpath='{.status.phase}{\"\\n\"}'"
   fin_has_once "${FIN_OSC}"
-  check "AC 16" "${FIN_OSC} stays, with ${TLM_FINALIZER}" $?
+  check "finalizer 16" "${FIN_OSC} stays, with ${TLM_FINALIZER}" $?
 }
 
-# f4: an operator restart while oscar is blocked, then the fix (AC 16, 17).
+# f4: an operator restart while oscar is blocked, then the fix (finalizer 16, 17).
 fin_restart() {
-  fin_ev_open 44-restart-mid-deletion.txt "Operator restart mid-deletion: no repeated event, one ExtendedNamespace UID; the fix completes it (AC 16, 17)"
+  fin_ev_open 44-restart-mid-deletion.txt "Operator restart mid-deletion: no repeated event, one ExtendedNamespace UID; the fix completes it (finalizer 16, 17)"
   local e t0 uids tl="${TMP}/fin-tl-${FIN_OSC}"
   if [[ "${FIN_OSC_BLOCKING}" -eq 0 ]]; then
     note "## f3 did not run: we block ${FIN_OSC}'s deletion here"
@@ -677,41 +691,41 @@ fin_restart() {
   fi
   scrape_now operator   # the histogram's samples so far survive the restart
   restart_operator
-  check "AC 17" "the tenant operator pod was replaced" $?
+  check "finalizer 17" "the tenant operator pod was replaced" $?
   note "  watching ${RESTART_SETTLE}s"
   sleep "${RESTART_SETTLE}"
   e="$(fin_print_events "${FIN_OSC}" "${FIN_OSC_UID}")"
   [[ "$(ev_count "${e}" "${FIN_EV_STARTED}") $(ev_count "${e}" "${FIN_EV_BLOCKED}")" == "1 1" ]]
-  check "AC 17" "after the restart: still exactly one ${FIN_EV_STARTED} and one ${FIN_EV_BLOCKED}" $?
+  check "finalizer 17" "after the restart: still exactly one ${FIN_EV_STARTED} and one ${FIN_EV_BLOCKED}" $?
   fin_is_blocked "${FIN_OSC}" && fin_has_once "${FIN_OSC}"
-  check "AC 17" "the new manager resumes: ${FIN_OSC} is still ${FIN_REASON_BLOCKED}, with ${TLM_FINALIZER}" $?
+  check "finalizer 17" "the new manager resumes: ${FIN_OSC} is still ${FIN_REASON_BLOCKED}, with ${TLM_FINALIZER}" $?
 
   note "## the fix: ${FIN_REDIS_OPERATOR} back"
   fin_redis_op_up
-  check "AC 16" "${FIN_REDIS_OPERATOR} is back at ${FIN_REDIS_REPLICAS} replicas" $?
+  check "finalizer 16" "${FIN_REDIS_OPERATOR} is back at ${FIN_REDIS_REPLICAS} replicas" $?
   t0=${SECONDS}
   wait_until 300 "Tenant ${FIN_OSC} gone" tenant_absent "${FIN_OSC}"
-  check "AC 16" "after the fix ${FIN_OSC} is gone within 300s ($((SECONDS - t0))s)" $? && FIN_DONE=$((FIN_DONE + 1))
+  check "finalizer 16" "after the fix ${FIN_OSC} is gone within 300s ($((SECONDS - t0))s)" $? && FIN_DONE=$((FIN_DONE + 1))
   FIN_OSC_BLOCKING=0
   sleep 2
   fin_tl_stop "${tl}"
   fin_tl_print "${tl}"
   uids="$(tl_uids "${tl}" "extendednamespace/${FIN_OSC}" | tr '\n' ' ')"
   [[ "$(wc -w <<<"${uids}")" -eq 1 ]]
-  check "AC 17" "one ExtendedNamespace UID over the whole run: ${uids:-none}" $?
+  check "finalizer 17" "one ExtendedNamespace UID over the whole run: ${uids:-none}" $?
   wait_until 30 "the ${FIN_EV_DONE} event" fin_has_event "${FIN_OSC}" "${FIN_OSC_UID}" "${FIN_EV_DONE}"
   e="$(fin_print_events "${FIN_OSC}" "${FIN_OSC_UID}")"
   [[ "$(ev_count "${e}" "${FIN_EV_STARTED}") $(ev_count "${e}" "${FIN_EV_BLOCKED}") $(ev_count "${e}" "${FIN_EV_DONE}" Normal)" == "1 1 1" ]]
-  check "AC 17" "the same end state as without the restart: one ${FIN_EV_STARTED}, one ${FIN_EV_BLOCKED}, one ${FIN_EV_DONE}" $?
+  check "finalizer 17" "the same end state as without the restart: one ${FIN_EV_STARTED}, one ${FIN_EV_BLOCKED}, one ${FIN_EV_DONE}" $?
   scrape_now operator
   wait_until 120 "${FIN_M_DELETING} back to 0" fin_gauges_zero
-  check "AC 16" "${FIN_M_DELETING} is 0 for blocked and in_progress (Prometheus: $(fin_gauge blocked), $(fin_gauge in_progress))" $?
+  check "finalizer 16" "${FIN_M_DELETING} is 0 for blocked and in_progress (Prometheus: $(fin_gauge blocked), $(fin_gauge in_progress))" $?
 }
 
-# f5: the host hand-over under O2-A (AC 20).
+# f5: the host hand-over: the next claimant takes the host once the holder is gone (finalizer 20).
 fin_handover() {
-  fin_ev_open 45-host-handover.txt "Host hand-over: ${FIN_CLAIM} gets ${FIN_PAPA}'s host only once tenant-${FIN_PAPA} is gone (AC 20, O2-A)"
-  local host="${FIN_PAPA}.${ROOT_DOMAIN}" rw="${TMP}/fin-routes" tl="${TMP}/fin-tl-${FIN_PAPA}" f uid dt gone ns_gone ns_seen first max b1 b2 t_req t0
+  fin_ev_open 45-host-handover.txt "Host hand-over: ${FIN_CLAIM} gets ${FIN_PAPA}'s host only once tenant-${FIN_PAPA} is gone (finalizer 20)"
+  local papa_seen host="${FIN_PAPA}.${ROOT_DOMAIN}" rw="${TMP}/fin-routes" tl="${TMP}/fin-tl-${FIN_PAPA}" f uid dt ns_gone ns_seen first max b1 b2 t_req t0
   f="$(fin_papa_features)"
   printf '$ %s\n' "kubectl get httproutes -A -w ... & (every 1s) k get httproutes -A -o json | jq '<epoch ns name hostnames>' > \$TMP/fin-routes.samples" >>"${EV}"
   start_route_watch "${rw}"
@@ -732,46 +746,44 @@ fin_handover() {
   cmd "k delete tenant ${FIN_PAPA} --wait=false"
   dt="$(k get tenant "${FIN_PAPA}" -o jsonpath='{.metadata.deletionTimestamp}')"
   wait_until 300 "Tenant ${FIN_PAPA} gone" tenant_absent "${FIN_PAPA}"
-  check "AC 20" "${FIN_PAPA} is cleaned up and gone within 300s ($((SECONDS - t0))s)" $? && FIN_DONE=$((FIN_DONE + 1))
+  check "finalizer 20" "${FIN_PAPA} is cleaned up and gone within 300s ($((SECONDS - t0))s)" $? && FIN_DONE=$((FIN_DONE + 1))
   t0=${SECONDS}
   wait_until 300 "${FIN_CLAIM} Ready" tenant_ready "${FIN_CLAIM}"
-  check "AC 20" "${FIN_CLAIM} is TenantReady within 300s of the holder's cleanup ($((SECONDS - t0))s)" $?
+  check "finalizer 20" "${FIN_CLAIM} is TenantReady within 300s of the holder's cleanup ($((SECONDS - t0))s)" $?
   sleep 3
   fin_tl_stop "${tl}"
   stop_route_watch
   fin_tl_print "${tl}"
-  gone="$(tl_gone_at "${tl}" "tenant/${FIN_PAPA}")"
   ns_gone="$(tl_gone_at "${tl}" "namespace/tenant-${FIN_PAPA}")"
   ns_seen="$(tl_last_seen "${tl}" "namespace/tenant-${FIN_PAPA}")"
+  papa_seen="$(tl_last_seen "${tl}" "tenant/${FIN_PAPA}")"
   note "  samples with ${host}: $(awk -v h="${host}" '$2 != "--" && $4 ~ h {print $2}' "${rw}.samples" | sort | uniq -c | tr -s ' \n' ' ')"
   max="$(route_ns_max "${rw}.samples" "${host}")"
   [[ "${max}" -eq 1 && -n "$(route_first "${rw}.samples" "${host}" "tenant-${FIN_PAPA}")" ]]
-  check "AC 20" "at every sample at most one namespace's HTTPRoutes carried ${host} (max ${max}), tenant-${FIN_PAPA}'s first" $?
+  check "finalizer 20" "at every sample at most one namespace's HTTPRoutes carried ${host} (max ${max}), tenant-${FIN_PAPA}'s first" $?
   first="$(route_first "${rw}.samples" "${host}" "tenant-${FIN_CLAIM}")"
   note "  namespace tenant-${FIN_PAPA} last seen ${ns_seen:-never} ($(epoch "${ns_seen}")), first seen gone ${ns_gone:-never} ($(epoch "${ns_gone}")); first tenant-${FIN_CLAIM} route with ${host} at ${first:-never}"
   # Two independent 1s samplers: the namespace went in (last seen, first seen gone], so the first sample seen gone
   # can trail the route sampler by a second. A route sampled before the namespace's last present sample is a
   # hand-over while it still existed; at the same second the samplers cannot order them.
   [[ -n "${first}" && -n "${ns_gone}" && -n "${ns_seen}" ]] && ((first >= $(epoch "${ns_seen}")))
-  check "AC 20" "${FIN_CLAIM}'s routes carry the host only once namespace tenant-${FIN_PAPA} is gone (no route sample before its last present sample)" $?
-  tl_all_between "${tl}" "tenant/${FIN_CLAIM}" "${dt}" "${gone:-9}" '(^| )ing=SubdomainConflict '
-  check "AC 20" "while ${FIN_PAPA} was deleting (${dt} to ${gone:-never}), every sample of ${FIN_CLAIM} shows IngressReady SubdomainConflict" $?
+  check "finalizer 20" "${FIN_CLAIM}'s routes carry the host only once namespace tenant-${FIN_PAPA} is gone (no route sample before its last present sample)" $?
+  claim_waited "${tl}" "${dt}"
+  check "finalizer 20" "while ${FIN_PAPA} was deleting (${dt} to its last present sample ${papa_seen:-never}), every sample of ${FIN_CLAIM} shows IngressReady SubdomainConflict" $?
   wait_until 90 "the first $(route_want POST /login auth) on ${host}/login" gw_correct "${FIN_PAPA}" POST /login auth
-  wait_until 120 "a scrape of tenant-${FIN_CLAIM}" scraped_after "tenant-${FIN_CLAIM}" "$(date -u +%s)"
-  b1="$(login_count "${FIN_CLAIM}")"
+  b1="$(login_count "${FIN_CLAIM}" "$(date -u +%s)")"
   for _ in 1 2 3; do gw "${FIN_PAPA}" POST /login; done
   t_req="$(date -u +%s)"
-  wait_until 120 "a scrape of tenant-${FIN_CLAIM}" scraped_after "tenant-${FIN_CLAIM}" "${t_req}"
-  b2="$(login_count "${FIN_CLAIM}")"
+  b2="$(login_count "${FIN_CLAIM}" "${t_req}")"
   note "  /login $(route_code POST /login auth) counter of ${FIN_CLAIM}: ${b1} -> ${b2}"
   counter_rose "${b1}" "${b2}" 3
-  check "AC 20" "the gateway answers ${host}/login from tenant-${FIN_CLAIM}" $?
+  check "finalizer 20" "the gateway answers ${host}/login from tenant-${FIN_CLAIM}" $?
   fin_print_events "${FIN_PAPA}" "${uid}" >/dev/null
 }
 
-# f6: the metrics and the dashboard (AC 21).
+# f6: the metrics and the dashboard (finalizer 21).
 fin_observability() {
-  fin_ev_open 46-deletion-observability.txt "Deletion metrics: no onboarding series for a deleted Tenant, the duration histogram, the gauge, the dashboard (AC 21)"
+  fin_ev_open 46-deletion-observability.txt "Deletion metrics: no onboarding series for a deleted Tenant, the duration histogram, the gauge, the dashboard (finalizer 21)"
   local v q les e n=0 deleting
   if [[ "${FIN_NOV_DELETED}" -eq 0 ]]; then
     note "## f1 did not run: we delete ${FIN_NOV} here"
@@ -783,19 +795,19 @@ fin_observability() {
   scrape_now operator
   v="$(prom_rec "count(tlm_onboarding_steps_total{tenant=\"${FIN_NOV}\"})" 2>/dev/null)"
   [[ "${v}" == 0 && "${FIN_NOV_SERIES}" != 0 ]]
-  check "AC 21" "tlm_onboarding_steps_total has no series for the deleted ${FIN_NOV} in the operator's latest scrape (${FIN_NOV_SERIES} before, ${v} now)" $?
+  check "finalizer 21" "tlm_onboarding_steps_total has no series for the deleted ${FIN_NOV} in the operator's latest scrape (${FIN_NOV_SERIES} before, ${v} now)" $?
   v="$(prom_increase "${FIN_T0}" "${FIN_M_DURATION}_count")"
   awk -v a="${v}" -v b="${FIN_DONE}" 'BEGIN { exit !(a ~ /^[0-9.]+$/ && a + 0 == b + 0 && b > 0) }'
-  check "AC 21" "${FIN_M_DURATION}_count rose by ${v} since the group started: the ${FIN_DONE} cleanups we completed" $?
+  check "finalizer 21" "${FIN_M_DURATION}_count rose by ${v} since the group started: the ${FIN_DONE} cleanups we completed" $?
   mapfile -t les < <(promq "count by (le) (${FIN_M_DURATION}_bucket)" 2>/dev/null | jq -r '.data.result[].metric.le')
   note "  buckets: ${les[*]:-none}"
   les_are_buckets "${les[@]}"
-  check "AC 21" "the histogram's buckets are ${FIN_BUCKETS} and +Inf" $?
+  check "finalizer 21" "the histogram's buckets are ${FIN_BUCKETS} and +Inf" $?
   deleting="$(k get tenants -o json | jq --arg f "${TLM_FINALIZER}" '[.items[]|select(.metadata.deletionTimestamp != null and ((.metadata.finalizers // [])|index($f)) != null)]|length')"
   printf '$ %s\n' "promq 'max by (state) (${FIN_M_DELETING})'" >>"${EV}"
   promq "max by (state) (${FIN_M_DELETING})" | jq -r '.data.result[]|"  \(.metric.state) \(.value[1])"' | tee -a "${EV}" >/dev/null
   [[ "${deleting}" == 0 ]] && fin_gauge_is in_progress 0 && fin_gauge_is blocked 0
-  check "AC 21" "the gauge matches the Tenants being deleted that still carry ${TLM_FINALIZER} (${deleting}): in_progress $(fin_gauge in_progress), blocked $(fin_gauge blocked)" $?
+  check "finalizer 21" "the gauge matches the Tenants being deleted that still carry ${TLM_FINALIZER} (${deleting}): in_progress $(fin_gauge in_progress), blocked $(fin_gauge blocked)" $?
   note "## the dashboard's queries (deploy/platform/observability/dashboards/tlm-deletion.json)"
   while IFS= read -r q; do
     n=$((n + 1))
@@ -803,17 +815,17 @@ fin_observability() {
     e="$(promq "${q}" 2>/dev/null | jq -r '.data.result|length' 2>/dev/null)"
     note "  ${e:-error}"
     [[ "${e}" =~ ^[0-9]+$ && "${e}" -gt 0 ]]
-    check "AC 21" "dashboard query ${n} returns data: ${q}" $?
+    check "finalizer 21" "dashboard query ${n} returns data: ${q}" $?
   done < <(dash_exprs "${FIN_DASHBOARD}")
   [[ "${n}" -ge 3 ]]
-  check "AC 21" "the dashboard has the three panels' queries (${n})" $?
+  check "finalizer 21" "the dashboard has the three panels' queries (${n})" $?
 }
 
-# f7: kubectl delete --cascade=orphan (brief section 4, the orphan row; AC 14). While the Tenant carries the orphan
+# f7: kubectl delete --cascade=orphan (finalizer 14). While the Tenant carries the orphan
 # finalizer the operator writes Deleting status and deletes nothing; once the garbage collector has stripped the
 # ExtendedNamespace's ownerReference our finalizer goes, and the ExtendedNamespace and its namespace stay.
 fin_orphan() {
-  fin_ev_open 49-orphan-cascade.txt "--cascade=orphan on ${FIN_QUE}: the Tenant goes, its ExtendedNamespace and namespace stay, never deleted (AC 14)"
+  fin_ev_open 49-orphan-cascade.txt "--cascade=orphan on ${FIN_QUE}: the Tenant goes, its ExtendedNamespace and namespace stay, never deleted (finalizer 14)"
   local t="${FIN_QUE}" ns="tenant-${FIN_QUE}" tl="${TMP}/fin-tl-${FIN_QUE}" t0 ens
   k get tenant "${t}" >/dev/null 2>&1 || fin_create "setup" "${t}" "${t}" "$(minimal_features)" || return 0
   wait_until "${READY_TIMEOUT}" "Tenant ${t} Ready" tenant_ready "${t}"
@@ -827,8 +839,8 @@ fin_orphan() {
   t0=${SECONDS}
   cmd "k delete tenant ${t} --cascade=orphan --wait=false"
   wait_until 120 "Tenant ${t} gone" tenant_absent "${t}"
-  check "AC 14" "Tenant ${t} is gone within 120s of the orphan delete ($((SECONDS - t0))s)" $?
-  note "  TenantReady messages while it waited: $(awk -v o="tenant/${t}" '$2 == o && / dt=[0-9]/ { sub(/.* msg=/, ""); print }' "${tl}" | sort -u | m8_redact | paste -sd'|' -)"
+  check "finalizer 14" "Tenant ${t} is gone within 120s of the orphan delete ($((SECONDS - t0))s)" $?
+  note "  TenantReady messages while it waited: $(awk -v o="tenant/${t}" '$2 == o && / dt=[0-9]/ { sub(/.* msg=/, ""); print }' "${tl}" | sort -u | bs_redact | paste -sd'|' -)"
   sleep 10   # a late foreground delete of the ExtendedNamespace would show in these samples
   fin_tl_stop "${tl}"
   fin_tl_print "${tl}"
@@ -837,22 +849,22 @@ fin_orphan() {
 ' "k get extendednamespace ${t} -o json | jq '{deletionTimestamp, ownerReferences, finalizers}'" >>"${EV}"
   jq -c '{deletionTimestamp:.metadata.deletionTimestamp,ownerReferences:(.metadata.ownerReferences // []),finalizers:(.metadata.finalizers // [])}' <<<"${ens:-null}" 2>&1 | tee -a "${EV}" >/dev/null
   [[ -n "${ens}" ]] && jq -e "${JQ_ORPHAN_KEPT}" <<<"${ens}" >/dev/null
-  check "AC 14" "ExtendedNamespace ${t} still exists, with no deletionTimestamp and no Tenant ownerReference" $?
+  check "finalizer 14" "ExtendedNamespace ${t} still exists, with no deletionTimestamp and no Tenant ownerReference" $?
   cmd "k get namespace ${ns} -o jsonpath='{.status.phase} {.metadata.deletionTimestamp}{\"\\n\"}'"
   [[ "$(k get namespace "${ns}" -o jsonpath='{.status.phase}{.metadata.deletionTimestamp}' 2>/dev/null)" == Active ]]
-  check "AC 14" "namespace ${ns} still exists and is Active" $?
+  check "finalizer 14" "namespace ${ns} still exists and is Active" $?
   tl_never "${tl}" "extendednamespace/${t}" '(^absent| dt=[0-9])'
-  check "AC 14" "in every 1s sample the ExtendedNamespace was present with no deletionTimestamp: the operator never deleted it while the garbage collector orphaned it" $?
+  check "finalizer 14" "in every 1s sample the ExtendedNamespace was present with no deletionTimestamp: the operator never deleted it while the garbage collector orphaned it" $?
   tl_never "${tl}" "namespace/${ns}" '^(absent|Terminating)'
-  check "AC 14" "in every sample namespace ${ns} was present and not Terminating" $?
+  check "finalizer 14" "in every sample namespace ${ns} was present and not Terminating" $?
   note "## teardown of f7: the orphaned ExtendedNamespace, and with it the namespace"
   fin_orphan_cleanup
   check "setup" "ExtendedNamespace ${t} and namespace ${ns} are deleted and gone" $?
 }
 
-# f9: everything of ours deleted and restored; the leak scan over the run's logs, events and timelines (AC 22).
+# f9: everything of ours deleted and restored; the leak scan over the run's logs, events and timelines (finalizer 22).
 fin_teardown() {
-  fin_ev_open 47-finalizer-teardown.txt "Teardown: our Tenants deleted, the flag, the Redis operator and the webhook restored; no admin value, token or Secret in the logs, events or status (AC 22)"
+  fin_ev_open 47-finalizer-teardown.txt "Teardown: our Tenants deleted, the flag, the Redis operator and the webhook restored; no admin value, token or Secret in the logs, events or status (finalizer 22)"
   local f hits shits files=() d
   fin_tl_stop_all
   [[ -n "${FIN_WATCH_PID}" ]] && { stop_bg "${FIN_WATCH_PID}"; FIN_WATCH_PID=""; }
@@ -866,31 +878,31 @@ fin_teardown() {
   fin_delete_ours && fin_orphan_cleanup
   check "setup" "every Tenant of this group and its namespace are gone, and f7's orphaned ExtendedNamespace" $?
 
-  note "## AC 22: the leak scan over the operator log, our Tenants' events, the timelines and the collector's logs"
-  mkdir -p "${M8_LOGS}" && chmod 700 "${M8_LOGS}"
+  note "## finalizer 22: the leak scan over the operator log, our Tenants' events, the timelines and the collector's logs"
+  mkdir -p "${BS_LOGS}" && chmod 700 "${BS_LOGS}"
   save_operator_log
-  cp "${OPLOG}" "${M8_LOGS}/fin-operator-saved.log" 2>/dev/null
-  k -n "${OP_NS}" logs -l "${OP_SELECTOR}" --all-containers --since-time="${RUN_START_TS:-1970-01-01T00:00:00Z}" --tail=-1 >"${M8_LOGS}/fin-operator-now.log" 2>&1
+  cp "${OPLOG}" "${BS_LOGS}/fin-operator-saved.log" 2>/dev/null
+  k -n "${OP_NS}" logs -l "${OP_SELECTOR}" --all-containers --since-time="${RUN_START_TS:-1970-01-01T00:00:00Z}" --tail=-1 >"${BS_LOGS}/fin-operator-now.log" 2>&1
   k get events -A -o json 2>/dev/null | jq -c --argjson n "$(printf '%s\n' "${FIN_TENANTS[@]}" | jq -R . | jq -sc .)" \
-    '.items[]|select(.involvedObject.kind=="Tenant" and (.involvedObject.name as $x|$n|index($x)))|{name:.involvedObject.name,reason,type,message}' >"${M8_LOGS}/fin-events.json"
-  files=("${M8_LOGS}"/fin-*.log "${M8_LOGS}/fin-events.json")
+    '.items[]|select(.involvedObject.kind=="Tenant" and (.involvedObject.name as $x|$n|index($x)))|{name:.involvedObject.name,reason,type,message}' >"${BS_LOGS}/fin-events.json"
+  files=("${BS_LOGS}"/fin-*.log "${BS_LOGS}/fin-events.json")
   for f in "${TMP}"/fin-tl-*; do [[ -f "${f}" && "${f}" != *.on ]] && files+=("${f}"); done
   for d in "${FIN_TD_DIRS[@]}"; do for f in "${d}"/logs/*.log "${d}/collect.log"; do [[ -f "${f}" ]] && files+=("${f}"); done; done
   for f in "${FIN_EV_FILES[@]}" "${FIN_TD_EVIDENCE}"; do [[ -f "${EVIDENCE_DIR}/${f}" ]] && files+=("${EVIDENCE_DIR}/${f}"); done
-  note "  $(grep -c . "${M8_LOGS}/fin-events.json") events of our Tenants; ${#files[@]} files"
+  note "  $(grep -c . "${BS_LOGS}/fin-events.json") events of our Tenants; ${#files[@]} files"
   printf '$ %s\n' "leak_scan <those files>; secret_scan <the same>   # file:line only" >>"${EV}"
   hits="$(leak_scan "${files[@]}" | sed -e "s#^${TMP}/##" -e "s#^${EVIDENCE_DIR}/##")"
   shits="$(secret_scan "${files[@]}" | sed -e "s#^${TMP}/##" -e "s#^${EVIDENCE_DIR}/##")"
   note "  registered values: ${hits:-none}"
   note "  secret-looking: ${shits:-none}"
   [[ -z "${hits}" && -z "${shits}" ]]
-  check "AC 22" "no admin email or name, JWT value, token or secret-looking content in the operator log, events, timelines, collector logs or our evidence" $?
+  check "finalizer 22" "no admin email or name, JWT value, token or secret-looking content in the operator log, events, timelines, collector logs or our evidence" $?
 }
 
-# m09_cleanup: from tenant-e2e.sh's EXIT trap, first of the group cleanups. It stops our samplers, the watch and the
+# fin_cleanup: from tenant-e2e.sh's EXIT trap, first of the group cleanups. It stops our samplers, the watch and the
 # collector (and its kubectl logs -f followers), puts back the flag, the Redis operator, the webhook and our dummy
 # finalizer, and deletes f7's orphaned ExtendedNamespace.
-m09_cleanup() {
+fin_cleanup() {
   local f n d p
   for f in "${!FIN_TL_PIDS[@]}"; do rm -f "${f}.on"; stop_bg "${FIN_TL_PIDS[${f}]}"; done
   FIN_TL_PIDS=()
@@ -929,7 +941,7 @@ m09_cleanup() {
 # ---------------------------------------------------------------------------------------------------
 # Self-tests (run inside tenant-e2e.sh's self_test: its t helper and counters; never name a local n or fails)
 
-m09_self_test() {
+fin_self_test() {
   local saved_steps="${FIN_STEPS}" o doc fx="${ROOT}/hack/e2e/selftest" d="${TMP}/st9" tj tl rs ev
   mkdir -p "${d}"
   t "fin_select_steps: f1,f4" pass fin_select_steps f1,f4
@@ -947,11 +959,11 @@ m09_self_test() {
   t "fin_step_on: every step when none was selected" pass fin_step_on f5
   FIN_STEPS="${saved_steps}"
 
-  doc="$(M8_RUN_ID=st fin_tenant_doc "${FIN_CLAIM}" "${FIN_PAPA}" '{"redis":{"enabled":false}}' "[\"${FIN_KEEP}\"]")"
-  t "fin_tenant_doc: our label, not the M8 one" pass jq -e --arg m "${M8_LABEL}" --arg h "${FIN_LABEL}" '.metadata.labels[$h]=="true" and (.metadata.labels|has($m)|not)' <<<"${doc}"
+  doc="$(BS_RUN_ID=st fin_tenant_doc "${FIN_CLAIM}" "${FIN_PAPA}" '{"redis":{"enabled":false}}' "[\"${FIN_KEEP}\"]")"
+  t "fin_tenant_doc: our label, not the bootstrap one" pass jq -e --arg m "${BS_LABEL}" --arg h "${FIN_LABEL}" '.metadata.labels[$h]=="true" and (.metadata.labels|has($m)|not)' <<<"${doc}"
   t "fin_tenant_doc: the subdomain given, not the name" pass jq -e '.metadata.name=="papa-claim" and .spec.subdomain=="papa" and .spec.plan=="free"' <<<"${doc}"
   t "fin_tenant_doc: the dummy finalizer" pass jq -e --arg f "${FIN_KEEP}" '.metadata.finalizers==[$f]' <<<"${doc}"
-  t "fin_tenant_doc: no finalizers unless asked" pass jq -e '.metadata|has("finalizers")|not' <<<"$(M8_RUN_ID=st fin_tenant_doc "${FIN_NOV}" "${FIN_NOV}" '{}')"
+  t "fin_tenant_doc: no finalizers unless asked" pass jq -e '.metadata|has("finalizers")|not' <<<"$(BS_RUN_ID=st fin_tenant_doc "${FIN_NOV}" "${FIN_NOV}" '{}')"
   t "fin_tenant_doc: an example.com admin with the fixture's name" pass jq -e '.spec.admin.firstName=="Leopold" and (.spec.admin.email|endswith("@example.com"))' <<<"${doc}"
 
   tj="$(jq -c . "${fx}/tenant-deleting.json")"
@@ -973,9 +985,9 @@ m09_self_test() {
   t "mf_fin_time: the operator's main-resource entry that owns finalizers" pass test "$(mf_fin_time "${tj}")" == 2026-12-14T10:00:01Z
   t "mf_fin_time: nothing when only the e2e owns finalizers" pass test -z "$(mf_fin_time "$(jq -c '.metadata.managedFields|=map(select(.manager!="tlm-tenant-operator" or .subresource=="status"))' <<<"${tj}")")"
 
-  printf '%s\n' '{"type":"ADDED","object":{"metadata":{"name":"n","finalizers":["e2e.tlm.quantaspace.com/m09-keep"]}}}' \
-    '{"type":"MODIFIED","object":{"metadata":{"name":"n","finalizers":["e2e.tlm.quantaspace.com/m09-keep","tlm.quantaspace.com/cleanup"]}}}' \
-    '{"type":"MODIFIED","object":{"metadata":{"name":"n","finalizers":["e2e.tlm.quantaspace.com/m09-keep","tlm.quantaspace.com/cleanup"]},"status":{"phase":"Provisioning"}}}' >"${d}/w-good.json"
+  printf '%s\n' '{"type":"ADDED","object":{"metadata":{"name":"n","finalizers":["e2e.tlm.quantaspace.com/keep"]}}}' \
+    '{"type":"MODIFIED","object":{"metadata":{"name":"n","finalizers":["e2e.tlm.quantaspace.com/keep","tlm.quantaspace.com/cleanup"]}}}' \
+    '{"type":"MODIFIED","object":{"metadata":{"name":"n","finalizers":["e2e.tlm.quantaspace.com/keep","tlm.quantaspace.com/cleanup"]},"status":{"phase":"Provisioning"}}}' >"${d}/w-good.json"
   printf '%s\n' '{"type":"ADDED","object":{"metadata":{"name":"n"}}}' '{"type":"MODIFIED","object":{"metadata":{"name":"n"},"status":{"phase":"Provisioning"}}}' \
     '{"type":"MODIFIED","object":{"metadata":{"name":"n","finalizers":["tlm.quantaspace.com/cleanup"]},"status":{"phase":"Provisioning"}}}' >"${d}/w-late.json"
   printf '%s\n' '{"type":"ADDED","object":{"metadata":{"name":"n","finalizers":["tlm.quantaspace.com/cleanup"]}}}' >"${d}/w-nostatus.json"
@@ -990,7 +1002,7 @@ m09_self_test() {
   t "finalizer_remove_patch: nothing for an empty document" pass test -z "$(finalizer_remove_patch "" e2e.tlm.quantaspace.com/hold)"
 
   o="$(jq -r --arg ts 2026-12-14T10:00:05Z --arg f "${TLM_FINALIZER}" "${JQ_TL_TENANT}" <<<"${tj}")"
-  t "JQ_TL_TENANT: the line's fields" pass test "${o% msg=*}" == "2026-12-14T10:00:05Z tenant/november phase=Deleting ready=False/Deleting ns=False/Deleting ing=- dt=2026-12-14T10:00:04Z ours=1 fin=e2e.tlm.quantaspace.com/m09-keep,tlm.quantaspace.com/cleanup uid=U9"
+  t "JQ_TL_TENANT: the line's fields" pass test "${o% msg=*}" == "2026-12-14T10:00:05Z tenant/november phase=Deleting ready=False/Deleting ns=False/Deleting ing=- dt=2026-12-14T10:00:04Z ours=1 fin=e2e.tlm.quantaspace.com/keep,tlm.quantaspace.com/cleanup uid=U9"
   t "JQ_TL_TENANT: the message on one line, last" pass grep -qx '.* msg=deleting: waiting for ExtendedNamespace november' <<<"${o}"
   t "JQ_TL_TENANT: no spec value in the line" fail grep -qE 'example|Ottoline' <<<"${o}"
   o="$(jq -r --arg ts T "${JQ_TL_ENS}" <<<'{"metadata":{"name":"november","uid":"E1","creationTimestamp":"2026-12-14T10:00:02Z","deletionTimestamp":"2026-12-14T10:00:05Z","finalizers":["foregroundDeletion"],
@@ -1030,12 +1042,20 @@ m09_self_test() {
   t "tl_all_between: every Deleting sample in the window" pass tl_all_between "${tl}" tenant/november 2026-12-14T10:00:05Z 2026-12-14T10:00:11Z '^phase=Deleting '
   t "tl_all_between: a Ready sample in the window" fail tl_all_between "${tl}" tenant/november 2026-12-14T10:00:00Z 2026-12-14T10:00:11Z '^phase=Deleting '
   t "tl_all_between: no sample in the window" fail tl_all_between "${tl}" tenant/november 2026-12-14T11:00:00Z 2026-12-14T12:00:00Z '.'
+  # A gate run's hand-over samples (finalizer 20): papa-claim took the host in the second papa went.
+  printf '%s\n' "2026-12-22T05:37:36Z tenant/papa phase=Deleting ing=RouteAccepted dt=-" "2026-12-22T05:37:36Z tenant/papa-claim phase=Degraded ing=SubdomainConflict dt=-" \
+    "2026-12-22T05:38:06Z tenant/papa phase=Deleting ing=RouteAccepted dt=-" "2026-12-22T05:38:06Z tenant/papa-claim phase=Degraded ing=SubdomainConflict dt=-" \
+    "2026-12-22T05:38:07Z tenant/papa phase=Deleting ing=RouteAccepted dt=-" "2026-12-22T05:38:07Z tenant/papa-claim phase=Ready ing=RouteAccepted dt=-" \
+    "2026-12-22T05:38:08Z tenant/papa absent" "2026-12-22T05:38:08Z tenant/papa-claim phase=Ready ing=RouteAccepted dt=-" >"${d}/tl20h"
+  t "claim_waited: the claimant routed in the second its holder went" pass claim_waited "${d}/tl20h" 2026-12-22T05:37:35Z
+  t "claim_waited: the claimant routed a second before that" fail claim_waited <(sed 's/05:38:06Z tenant\/papa-claim phase=Degraded ing=SubdomainConflict /05:38:06Z tenant\/papa-claim phase=Ready ing=RouteAccepted /' "${d}/tl20h") 2026-12-22T05:37:35Z
+  t "claim_waited: a holder never gone" fail claim_waited <(grep -v absent "${d}/tl20h" | sed '$d') 2026-12-22T05:37:35Z
   t "tl_never: the ExtendedNamespace never deleted" pass tl_never <(grep -v 'extendednamespace/november' "${tl}"; echo 'T extendednamespace/november present ready=True/Ready dt=- fin=- uid=E1') extendednamespace/november '(^absent| dt=[0-9])'
   t "tl_never: a deletionTimestamp in one sample" fail tl_never "${tl}" extendednamespace/november ' dt=[0-9]'
   t "tl_never: an absent sample" fail tl_never <(echo 'T extendednamespace/x present dt=- uid=E'; echo 'T extendednamespace/x absent') extendednamespace/x '(^absent| dt=[0-9])'
   t "tl_never: a Terminating namespace" fail tl_never "${tl}" namespace/tenant-november '^(absent|Terminating)'
   t "tl_never: no sample of the object" fail tl_never "${tl}" namespace/tenant-quebec '^absent'
-  local ens='{"metadata":{"name":"quebec","ownerReferences":[{"apiVersion":"tlm.quantaspace.com/v1alpha1","kind":"Tenant","name":"quebec","uid":"Q1","controller":true}]}}'
+  local ens='{"metadata":{"name":"quebec","ownerReferences":[{"apiVersion":"tlm.quantaspace.com/v1alpha1","kind":"Tenant","name":"quebec","uid":"uid-quebec","controller":true}]}}'
   t "JQ_TENANT_OWNED: owned by its Tenant" pass jq -e "${JQ_TENANT_OWNED}" <<<"${ens}"
   t "JQ_TENANT_OWNED: an orphan" fail jq -e "${JQ_TENANT_OWNED}" <<<"$(jq -c '.metadata.ownerReferences=[]' <<<"${ens}")"
   t "JQ_ORPHAN_KEPT: no ownerReferences, not deleted" pass jq -e "${JQ_ORPHAN_KEPT}" <<<"$(jq -c 'del(.metadata.ownerReferences)' <<<"${ens}")"
@@ -1070,30 +1090,48 @@ m09_self_test() {
   t "les_are_buckets: a missing bucket" fail les_are_buckets 5 10 30 60 120 300 600 1800 +Inf
   t "les_are_buckets: the default buckets" fail les_are_buckets 0.005 0.01 0.025 0.05 0.1 0.25 0.5 1 2.5 5 10 +Inf
 
-  printf '%s\n' 'PE part 1' 'PASS [AC 13] chart render' "${FIN_TD_MARKER} for tenant-x, T" 'PASS [AC 13] A/a: cleared' 'PASS [AC 13] B/b: cleared' 'FAIL [AC 13] C/c: not cleared' >"${d}/td"
+  printf '%s\n' 'earlier part' 'PASS [teardown] chart render' "${FIN_TD_MARKER} for tenant-x, T" 'PASS [teardown] A/a: cleared' 'PASS [teardown] B/b: cleared' 'FAIL [teardown] C/c: not cleared' >"${d}/td"
   t "td_verdicts: counts after the last marker only" pass test "$(td_verdicts "${d}/td" "${FIN_TD_MARKER}")" == "2 1"
   t "td_verdicts: a missing file is 0 0" pass test "$(td_verdicts "${d}/none" "${FIN_TD_MARKER}")" == "0 0"
 
   # The collector on realtime-gateway's real teardown lines (fixture): its refusals run to 204 characters, and the
   # excerpt must keep the "being terminated" at their end for them to count as terminating, not other.
   local tdx="${fx}/teardown-realtime-gateway.jsonl" td13="${d}/td13"
-  fin_td13() { # <excerpt lines>: a one-object AC 13 section, as finish writes it
-    printf '%s\n' "== AC 13: teardown of tenant-november, from 2026-12-15T23:16:20Z" "-- objects with finalizers at start (kind, name, finalizers)"
-    printf 'RealtimeGateway\trealtime-gateway\t%s\n' "${FIN_HELM_FINALIZER}"
-    printf '%s\n' "-- timeline (1 s samples)" "2026-12-15T23:16:34Z RealtimeGateway/realtime-gateway finalizers cleared (object gone)" \
-      "-- operator log excerpts for tenant-november (ts | level | msg | kind/name | error)" "# nexus-realtime-gateway-operator: $(wc -l <<<"$1") lines" "$1" "-- verdicts"
+  fin_td13() { # <excerpt lines> [kind name gone-ts]: a one-object finalizer 13 section, as finish writes it
+    local kind="${2:-RealtimeGateway}" name="${3:-realtime-gateway}" gone="${4:-2026-12-15T23:16:34Z}"
+    printf '%s\n' "== teardown of tenant-november, from 2026-12-15T23:16:20Z" "-- objects with finalizers at start (kind, name, finalizers)"
+    printf '%s\t%s\t%s\n' "${kind}" "${name}" "${FIN_HELM_FINALIZER}"
+    printf '%s\n' "-- timeline (1 s samples)" "${gone} ${kind}/${name} finalizers cleared (object gone)" \
+      "-- operator log excerpts for tenant-november (ts | level | msg | kind/name | error)" "# nexus-${name}-operator: $(wc -l <<<"$1") lines" "$1" "-- verdicts"
   }
   o="$("${FIN_TD_SCRIPT}" excerpt "${tdx}" tenant-november)"
   t "collector excerpt: a 204-character refusal keeps its \"being terminated\"" pass test "$(grep -c 'because it is being terminated$' <<<"${o}")" -eq 2
   fin_td13 "${o}" >"${td13}"
   rs="$("${FIN_TD_SCRIPT}" reclassify "${td13}" 2>&1)"
-  t "collector verdict: realtime-gateway's refusals and the conflict after them are terminating" pass grep -qF "PASS [AC 13] RealtimeGateway/realtime-gateway: ${FIN_HELM_FINALIZER} cleared at 2026-12-15T23:16:34Z; 3 terminating (max 10), 0 other" <<<"${rs}"
+  t "collector verdict: realtime-gateway's refusals and the conflict after them are terminating" pass grep -qF "PASS [teardown] RealtimeGateway/realtime-gateway: ${FIN_HELM_FINALIZER} cleared at 2026-12-15T23:16:34Z; 3 terminating (max 24), 0 other" <<<"${rs}"
   fin_td13 "$(jq -Rr 'fromjson|[.ts, .level, .msg, ((.kind // "") + "/" + .name), ((.error // "")|.[0:200])]|join(" | ")' "${tdx}")" >"${td13}"
   t "collector verdict: cut at 200 characters (the 19r2 bug), the same lines are 3 other" pass grep -qF "3 other (max 1)" <("${FIN_TD_SCRIPT}" reclassify "${td13}" 2>&1)
   fin_td13 "2026-12-15T23:16:30Z | error | Release failed | RealtimeGateway/realtime-gateway | failed to install release: chart not found
 2026-12-15T23:16:31Z | error | Release failed | RealtimeGateway/realtime-gateway | failed to install release: timed out
 ${o}" >"${td13}"
-  t "collector verdict: two unrelated errors still fail the object" pass grep -qF "FAIL [AC 13] RealtimeGateway/realtime-gateway: too many other errors" <("${FIN_TD_SCRIPT}" reclassify "${td13}" 2>&1)
+  t "collector verdict: two unrelated errors still fail the object" pass grep -qF "FAIL [teardown] RealtimeGateway/realtime-gateway: too many other errors" <("${FIN_TD_SCRIPT}" reclassify "${td13}" 2>&1)
+  # A gate run's redis teardown (fixture): Helm's purge found the release Secret the namespace sweep had deleted,
+  # logged twice in one second, then "Release not found" and the finalizer removed.
+  fin_td13 "$(cat "${fx}/teardown-redis-purge.txt")" RedisInstance redis 2026-12-22T04:53:32Z >"${td13}"
+  t "collector verdict: a purge of a release the sweep deleted is terminating, not other" pass grep -qF "PASS [teardown] RedisInstance/redis: ${FIN_HELM_FINALIZER} cleared at 2026-12-22T04:53:32Z; 2 terminating (max 24), 0 other" <("${FIN_TD_SCRIPT}" reclassify "${td13}" 2>&1)
+  # Another run's video-calls teardown (fixture): the Secret went between Helm's read and its delete, so the API
+  # server's NotFound comes back instead of the driver's "release: not found".
+  fin_td13 "$(cat "${fx}/teardown-video-purge.txt")" VideoService video-calls 2026-12-22T05:48:34Z >"${td13}"
+  t "collector verdict: a purge whose Secret went mid-delete is terminating, not other" pass grep -qF "PASS [teardown] VideoService/video-calls: ${FIN_HELM_FINALIZER} cleared at 2026-12-22T05:48:34Z; 2 terminating (max 24), 0 other" <("${FIN_TD_SCRIPT}" reclassify "${td13}" 2>&1)
+  # The same run's messaging teardown in search 19 (fixture): 6 refused reconciles, 13 lines, in 05:08:20 to 05:08:21.
+  local bo; bo="$(cat "${fx}/teardown-messaging-backoff.txt")"
+  fin_td13 "${bo}" MessagingService messaging 2026-12-22T05:08:22Z >"${td13}"
+  t "collector verdict: 13 refusal lines in 2s are within the backoff bound (N = 9, max 27)" pass grep -qF "PASS [teardown] MessagingService/messaging: ${FIN_HELM_FINALIZER} cleared at 2026-12-22T05:08:22Z; 13 terminating (max 27), 0 other" <("${FIN_TD_SCRIPT}" reclassify "${td13}" 2>&1)
+  fin_td13 "$(grep -m1 '| Release failed |' <<<"${bo}" | sed 's/05:08:20Z/05:08:21Z/' | awk '{ for (i = 0; i < 28; i++) print }'; grep 'Removing finalizer' <<<"${bo}")" MessagingService messaging 2026-12-22T05:08:22Z >"${td13}"
+  t "collector verdict: 28 refusals in one second outrun the backoff (max 24)" pass grep -qF "FAIL [teardown] MessagingService/messaging: too many terminating-namespace errors; 28 terminating (max 24)" <("${FIN_TD_SCRIPT}" reclassify "${td13}" 2>&1)
+  fin_td13 "${bo}
+2026-12-22T05:08:22Z | error | Release failed | MessagingService/messaging | $(grep -m1 '| Release failed |' <<<"${bo}" | awk -F' [|] ' '{ print $5 }')" MessagingService messaging 2026-12-22T05:08:22Z >"${td13}"
+  t "collector verdict: a refusal after the finalizer cleared still fails" pass grep -qF "FAIL [teardown] MessagingService/messaging: errors after its finalizer cleared" <("${FIN_TD_SCRIPT}" reclassify "${td13}" 2>&1)
   unset -f fin_td13
 
   printf '%s\n' "2026-12-15T23:18:34Z tenant/oscar phase=Deleting ready=False/Deleting x" "2026-12-15T23:18:37Z tenant/oscar phase=Deleting ready=False/DeletionBlocked x" >"${d}/tl16"
@@ -1111,7 +1149,7 @@ ${o}" >"${td13}"
   t "dashboard: no Grafana-only variable in a query f6 runs as PromQL" fail grep -q '\$__' <(dash_exprs "${FIN_DASHBOARD}")
   t "dashboard: listed in the kustomization" pass grep -qx '      - tlm-deletion.json' "$(dirname "${FIN_DASHBOARD}")/kustomization.yaml"
 
-  # m09_cleanup after an aborted run: samplers, the watch and the collector's finish are gone, the collector is told
+  # fin_cleanup after an aborted run: samplers, the watch and the collector's finish are gone, the collector is told
   # to stop its followers, and the Redis operator, the flag, the webhook and the dummy finalizer are put back.
   # kubectl and the collector are stubs that log what they were asked.
   local klog="${d}/k.log" saved=("${FIN_TD_SCRIPT}" "${FIN_ARGS_BACKUP}" "${FIN_TD_DIRS[@]}") pids pp alive=0
@@ -1127,22 +1165,22 @@ ${o}" >"${td13}"
   echo '["--a=1"]' >"${d}/args.json"
   FIN_TD_SCRIPT="${d}/collector" FIN_ARGS_BACKUP="${d}/args.json" FIN_TD_DIRS=("${d}/w1")
   FIN_REDIS_DOWN=1 FIN_REDIS_REPLICAS=1 FIN_FLAG_PATCHED=1 FINALIZER_RAN=1 WEBHOOK_REMOVED=0 FIN_ORPHAN_LEFT=1
-  m09_cleanup 2>/dev/null
+  fin_cleanup 2>/dev/null
   unset -f kubectl
   for pp in ${pids}; do kill -0 "${pp}" 2>/dev/null && alive=1; done
-  t "m09_cleanup: the samplers, the watch and the collector's finish are gone" pass test "${alive}" -eq 0
-  t "m09_cleanup: a sampler's on-file is removed" fail test -e "${d}/tl-a.on"
-  t "m09_cleanup: the collector is told to stop its followers" pass grep -qx "collector stop ${d}/w1" "${klog}"
-  t "m09_cleanup: the Redis operator is scaled back" pass grep -q "scale deploy/${FIN_REDIS_OPERATOR} --replicas=1" "${klog}"
-  t "m09_cleanup: the operator's arguments are put back" pass grep -qF '"value":["--a=1"]' "${klog}"
-  t "m09_cleanup: only the dummy finalizer is removed" pass grep -qF "patch tenant november --type=json -p [{\"op\":\"test\",\"path\":\"/metadata/finalizers/0\",\"value\":\"${FIN_KEEP}\"}" "${klog}"
-  t "m09_cleanup: f7's orphaned ExtendedNamespace is deleted" pass grep -q "delete extendednamespace ${FIN_QUE} --ignore-not-found --wait=false" "${klog}"
-  t "m09_cleanup: state reset" pass test "${FIN_REDIS_DOWN}${FIN_FLAG_PATCHED}${FIN_ORPHAN_LEFT}${FIN_WATCH_PID}${FIN_TD_PID}${#FIN_TL_PIDS[@]}" == 0000
+  t "fin_cleanup: the samplers, the watch and the collector's finish are gone" pass test "${alive}" -eq 0
+  t "fin_cleanup: a sampler's on-file is removed" fail test -e "${d}/tl-a.on"
+  t "fin_cleanup: the collector is told to stop its followers" pass grep -qx "collector stop ${d}/w1" "${klog}"
+  t "fin_cleanup: the Redis operator is scaled back" pass grep -q "scale deploy/${FIN_REDIS_OPERATOR} --replicas=1" "${klog}"
+  t "fin_cleanup: the operator's arguments are put back" pass grep -qF '"value":["--a=1"]' "${klog}"
+  t "fin_cleanup: only the dummy finalizer is removed" pass grep -qF "patch tenant november --type=json -p [{\"op\":\"test\",\"path\":\"/metadata/finalizers/0\",\"value\":\"${FIN_KEEP}\"}" "${klog}"
+  t "fin_cleanup: f7's orphaned ExtendedNamespace is deleted" pass grep -q "delete extendednamespace ${FIN_QUE} --ignore-not-found --wait=false" "${klog}"
+  t "fin_cleanup: state reset" pass test "${FIN_REDIS_DOWN}${FIN_FLAG_PATCHED}${FIN_ORPHAN_LEFT}${FIN_WATCH_PID}${FIN_TD_PID}${#FIN_TL_PIDS[@]}" == 0000
   : >"${klog}"
   kubectl() { echo "$*" >>"${klog}"; return 0; }
   FIN_TD_DIRS=() FINALIZER_RAN=0
-  m09_cleanup 2>/dev/null
+  fin_cleanup 2>/dev/null
   unset -f kubectl
-  t "m09_cleanup with nothing to undo touches nothing" fail grep -q . "${klog}"
+  t "fin_cleanup with nothing to undo touches nothing" fail grep -q . "${klog}"
   FIN_TD_SCRIPT="${saved[0]}" FIN_ARGS_BACKUP="${saved[1]}" FIN_TD_DIRS=("${saved[@]:2}")
 }

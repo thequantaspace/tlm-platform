@@ -1,0 +1,4 @@
+2026-12-22T04:53:31Z | error | Failed to uninstall release | RedisInstance/redis | uninstallation completed with 1 error(s): uninstall: Failed to purge the release: release: not found
+2026-12-22T04:53:31Z | error | Reconciler error | /redis | uninstallation completed with 1 error(s): uninstall: Failed to purge the release: release: not found
+2026-12-22T04:53:31Z | info | Release not found | RedisInstance/redis | 
+2026-12-22T04:53:31Z | info | Removing finalizer | RedisInstance/redis | 

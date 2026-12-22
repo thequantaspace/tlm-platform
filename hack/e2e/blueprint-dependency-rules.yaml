@@ -1,13 +1,13 @@
 # Copyright 2026 The TLM Authors
 # SPDX-License-Identifier: Apache-2.0
 #
-# Test blueprints for milestone 7 AC 19 and decision 43, applied by the webhooks group of hack/tenant-e2e.sh
+# Test blueprints for webhooks 19, applied by the webhooks group of hack/tenant-e2e.sh
 # and deleted right after. Each depends on one blueprint that may not apply to a Tenant:
 #   e2e-needs-notification           subscription only, optOut: a plan change to subscription makes it apply.
 #   e2e-labelled-needs-notification  optOut, gated by a label: adding the label makes it apply.
-#   e2e-needs-optin                  depends on e2e-optin-dep, which is optIn (D43 a).
-#   e2e-needs-subscription           depends on e2e-subscription-only, not eligible on free (D43 b).
-#   e2e-needs-selected               depends on e2e-selected, gated by a label (D43 c).
+#   e2e-needs-optin                  depends on e2e-optin-dep, which is optIn (case a).
+#   e2e-needs-subscription           depends on e2e-subscription-only, not eligible on free (case b).
+#   e2e-needs-selected               depends on e2e-selected, gated by a label (case c).
 # The target kind is made up and has no CRD, so nothing is installed.
 apiVersion: tlm.quantaspace.com/v1alpha1
 kind: ServiceBlueprint

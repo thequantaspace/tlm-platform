@@ -13,59 +13,55 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# End-to-end run of the tenant reconciler (milestone 6), its webhooks (milestone 7) and the admin bootstrap
-# (milestone 8, 8b), the deletion cleanup behind the finalizer (milestone 9) and the onboarding of a new app
-# service with no TLM change (milestone 10) on the kind cluster.
+# End-to-end run of TLM on the kind cluster: the tenant reconciler, its admission webhooks, the admin bootstrap
+# and its hardening, the deletion cleanup behind the finalizer, and the onboarding of a new app service with no
+# TLM change. Every check is labelled "<group> <n>", and its PASS or FAIL line carries that label.
 #
 # Usage: hack/tenant-e2e.sh [group ...]     or     hack/tenant-e2e.sh --self-test (offline helper tests)
 #   Groups, run in this order when none is given:
 #     contract provision state traffic mtls observability idempotency isolation plan catalog drift
-#     testblueprints deletion                       (milestone 6, unchanged: evidence 40 to 54)
-#     webhooks conflict                             (milestone 7, hack/e2e/m07-groups.sh: evidence 55 to 67)
-#     bootstrap                                     (milestone 8, hack/e2e/m08-groups.sh: evidence 70 to 88)
-#     hardening                                     (milestone 8b, hack/e2e/m08b-groups.sh: evidence 89-h*)
+#     testblueprints deletion                       (this file: evidence 40 to 54)
+#     webhooks conflict                             (hack/e2e/webhooks.sh: evidence 55 to 67)
+#     bootstrap                                     (hack/e2e/bootstrap.sh: evidence 70 to 88)
+#     hardening                                     (hack/e2e/hardening.sh: evidence 89-h*)
 #   hardening:<step,...> runs only those of h1 (notification dedupe, Redis down), h2 (invitationSentAt, operator
 #   restart, activation) and h3 (localdomain DNS, welcome send latency); its setup (h0) and teardown (h9) always run.
-#     finalizer                                     (milestone 9, hack/e2e/m09-groups.sh: evidence 40 to 47 in
-#                                                    E2E_MILESTONE=m09-finalizer-cleanup)
+#     finalizer                                     (hack/e2e/finalizer.sh: evidence 40-finalizer-* to 49-*)
 #   finalizer:<step,...> runs only those of f1 (deletion timeline), f2 (Helm and CNPG teardown logs), f3 (a stuck
 #   child), f4 (operator restart mid-deletion), f5 (host hand-over) and f6 (metrics, dashboard); f0 and f9 always run.
-#     search                                        (milestone 10, hack/e2e/m10-groups.sh: evidence 40 to 47 in
-#                                                    E2E_MILESTONE=m10-demo-and-docs)
+#     search                                        (hack/e2e/search.sh: evidence 40-search-* to 47-*)
 #   search:<step,...> runs only those of s1 (before registration), s2 (registration), s3 (per-tenant control,
 #   subscription), s7 (the app: sign-in, channels, messages, websocket, video, search, isolation; evidence 74 to 76
 #   and 79), s6 (metrics, dashboard), s4 (deletion) and s5 (unregistration); s0 and s9 always run.
 #   bootstrap:<step,...> runs only those bootstrap steps, named by evidence number (bootstrap:74,83), plus
 #   the steps they need: 70 and 72 always (the clean slate and the fixture Tenants), 73 for the setup links,
-#   and the steps whose Tenants or counters a later step reads (m8_select_steps). 82, 87 and the summary always run.
+#   and the steps whose Tenants or counters a later step reads (bs_select_steps). 82, 87 and the summary always run.
 #   Each group writes its evidence files into the evidence directory, and the run ends with
 #   69-e2e-summary.txt, a PASS/FAIL tally. Every command we run is recorded on a line that starts with "$ ".
 #   In those lines "k" means "kubectl --context <context>".
 #
 # Environment:
 #   CLUSTER_NAME (tlm), KUBE_CONTEXT (kind-$CLUSTER_NAME), NEXUS_DIR (../nexus), TLM_ROOT_DOMAIN (127.0.0.1.nip.io)
-#   E2E_QUIET_SECONDS (300)          AC 60 quiet period; shorten it for a dry run
-#   E2E_RESTART_SETTLE_SECONDS (60)  how long we watch for writes after an operator restart (AC 61)
+#   E2E_QUIET_SECONDS (300)          idempotency 60 quiet period; shorten it for a dry run
+#   E2E_RESTART_SETTLE_SECONDS (60)  how long we watch for writes after an operator restart (idempotency 61)
 #   E2E_READY_TIMEOUT (900)          the longest we wait for a Tenant to become Ready
 #   E2E_ORDER_SLACK_SECONDS (0)      tolerated seconds by which a child may precede its dependency's
-#                                    ServiceReady lastTransitionTime (AC 23); 0 is the strict criterion
-#   E2E_GATEWAY_SERVICE_NAME (tlm-gateway)  the service.name Envoy puts on its spans (AC 53)
-#   E2E_MILESTONE (m08-admin-bootstrap)  the .verification/ directory the evidence goes to by default
-#   E2E_EVIDENCE_DIR (.verification/$E2E_MILESTONE)  where the evidence files go
-#   bootstrap only: E2E_PRODUCT_NAME (Nexus), E2E_SETUP_LINK_FORM (query, or fragment after D47's switch),
+#                                    ServiceReady lastTransitionTime (provision 23); 0 is the strict criterion
+#   E2E_GATEWAY_SERVICE_NAME (tlm-gateway)  the service.name Envoy puts on its spans (observability 53)
+#   E2E_EVIDENCE_DIR (.verification/e2e)  where the evidence files go
+#   bootstrap only: E2E_PRODUCT_NAME (Nexus), E2E_SETUP_LINK_FORM (query, or fragment),
 #   E2E_ACTIVATION_SECONDS (60), E2E_RECONCILE_SETTLE_SECONDS (20), E2E_POLL_FLAT_SECONDS (90),
 #   E2E_BOOTSTRAP_TIMEOUT (420)
-#   hardening only: E2E_H2_MIN_AGE_SECONDS (900) and the E2E_H_* contract names at the top of hack/e2e/m08b-groups.sh
+#   hardening only: E2E_H2_MIN_AGE_SECONDS (900) and the E2E_H_* contract names at the top of hack/e2e/hardening.sh
 #   finalizer only: E2E_FIN_UPGRADE (1; 0 skips the upgrade check), E2E_FIN_UPGRADE_TENANT, E2E_FIN_UPGRADE_SECONDS
-#   (360), the E2E_FIN_* contract names at the top of hack/e2e/m09-groups.sh, and the teardown collector's
+#   (360), the E2E_FIN_* contract names at the top of hack/e2e/finalizer.sh, and the teardown collector's
 #   TEARDOWN_TIMEOUT_S (300) and MAX_ERRORS_PER_OBJECT (1)
-#   search only: E2E_SR_WAIT_SECONDS (300), E2E_M10_BASE (3f96228, the AC 3 diff base) and the E2E_SR_* contract
-#   names at the top of hack/e2e/m10-groups.sh
+#   search only: E2E_SR_WAIT_SECONDS (300) and the E2E_SR_* contract names at the top of hack/e2e/search.sh
 #
 # Hygiene: the e2e reads Secrets only for their public ca.crt key (through a pipe, into a private temp file
-# or sha256sum), the webhook serving Secret's public tls.crt (its serial), and, for AC 22, the pg-auth-app
+# or sha256sum), the webhook serving Secret's public tls.crt (its serial), and, for provision 22, the pg-auth-app
 # creationTimestamp. It never reads or decodes any other
-# Secret data, except in the bootstrap group (hack/e2e/m08-groups.sh, whose header lists what it reads and how
+# Secret data, except in the bootstrap group (hack/e2e/bootstrap.sh, whose header lists what it reads and how
 # every value it must not show is kept out of the evidence). At the end we pattern-scan every evidence file and the collected tenant operator log for
 # secret-looking content (private keys, passwords, tokens, credentials in URIs, JWTs, long key=value runs),
 # and print only file:line positions of any hit, never the line.
@@ -77,7 +73,7 @@ CLUSTER_NAME="${CLUSTER_NAME:-tlm}"
 CONTEXT="${KUBE_CONTEXT:-kind-${CLUSTER_NAME}}"
 NEXUS_DIR="$(cd "${NEXUS_DIR:-${ROOT}/../nexus}" 2>/dev/null && pwd || echo "${NEXUS_DIR:-${ROOT}/../nexus}")"
 ROOT_DOMAIN="${TLM_ROOT_DOMAIN:-127.0.0.1.nip.io}"
-EVIDENCE_DIR="${E2E_EVIDENCE_DIR:-${ROOT}/.verification/${E2E_MILESTONE:-m08-admin-bootstrap}}"
+EVIDENCE_DIR="${E2E_EVIDENCE_DIR:-${ROOT}/.verification/e2e}"
 QUIET_SECONDS="${E2E_QUIET_SECONDS:-300}"
 RESTART_SETTLE="${E2E_RESTART_SETTLE_SECONDS:-60}"
 READY_TIMEOUT="${E2E_READY_TIMEOUT:-900}"
@@ -94,25 +90,25 @@ T2=bravo  # hack/e2e/tenant-bravo.yaml
 ALL_GROUPS=(contract provision state traffic mtls observability idempotency isolation plan catalog drift testblueprints deletion
   webhooks conflict bootstrap hardening finalizer search)
 
-# AC 46: "<method> <path> <service>" for every routed path, then the video-calls paths.
-# AC 40: "<service> <path type> <path> <port>" for every rule the tenant's HTTPRoutes must hold (D33).
+# traffic 46: "<method> <path> <service>" for every routed path, then the video-calls paths.
+# traffic 40: "<service> <path type> <path> <port>" for every rule the tenant's HTTPRoutes must hold.
 EXPECTED_RULES=("auth Exact /login 8443" "auth Exact /setup 8443" "workspace Exact /channels 8443"
   "workspace RegularExpression /channels/[^/]+/members 8443" "workspace Exact /members 8443" "messaging Exact /messages 8443"
   "messaging RegularExpression /channels/[^/]+/messages 8443" "realtime-gateway Exact /ws 8443")
 VIDEO_RULES=("video-calls PathPrefix /rooms 8443")
-# AC 12: the applicable blueprints of the default catalog on a free Tenant without video-calls.
+# state 12: the applicable blueprints of the default catalog on a free Tenant without video-calls.
 FREE_SERVICES=(auth messaging notification postgres realtime-gateway redis workspace)
 ROUTE_CASES=("POST /login auth" "POST /setup auth" "GET /channels workspace" "POST /channels/abc/members workspace"
   "GET /members workspace" "POST /messages messaging" "GET /channels/abc/messages messaging" "GET /ws realtime-gateway")
 VIDEO_CASES=("POST /rooms video-calls" "GET /rooms/abc video-calls")
-# AC 46, 52: the answer each routed case must get, as "<code>/<service>": the status code and the service the
-# X-Nexus-Service response header names (answer_src). Since M10 every Nexus service checks a JWT before anything
+# traffic 46, observability 52: the answer each routed case must get, as "<code>/<service>": the status code and the service the
+# X-Nexus-Service response header names (answer_src). Every Nexus service checks a JWT before anything
 # else, so our anonymous request gets 401 from the service that owns the path. auth's POST /login and POST /setup
 # take no JWT: our body-less POSTs get 400 (invalid_request and invalid_token). Envoy never sends the header.
 declare -A ROUTE_ANSWER=(["POST /login"]="400/auth" ["POST /setup"]="400/auth")
 route_want() { local w="${ROUTE_ANSWER["$1 $2"]:-}"; printf '%s\n' "${w:-401/$3}"; }   # <method> <path> <service>
 route_code() { local w; w="$(route_want "$@")"; printf '%s\n' "${w%%/*}"; }            # the code alone
-# AC 47 and 48: Envoy must answer these itself with 404.
+# traffic 47 and 48: Envoy must answer these itself with 404.
 UNKNOWN_CASES=("GET /nope" "GET /channels/abc")
 INTERNAL_CASES=("GET /validate" "POST /users" "POST /publish" "GET /healthz" "GET /metrics")
 
@@ -122,7 +118,7 @@ CA_FILE="${TMP}/root-ca.crt"
 OPERATOR_SCALED_DOWN=0
 OPERATOR_REPLICAS=1
 PROBER_PID=""
-OPLOG="${TMP}/operator.log"     # the tenant operator's log over the run, one save per pod (AC 8)
+OPLOG="${TMP}/operator.log"     # the tenant operator's log over the run, one save per pod (log 8)
 SAVED_PODS=" "
 RUN_START_TS=""
 START=${SECONDS}
@@ -222,7 +218,7 @@ quiet() {
   eval "$1"
 }
 
-# check <AC> <description> <status: 0 is PASS> [detail]
+# check <label> <description> <status: 0 is PASS> [detail]
 check() {
   local verdict=PASS
   if [[ "$3" -eq 0 ]]; then
@@ -344,7 +340,7 @@ snapshot() {
   done
 }
 
-# What a Tenant's provisioning produced, without versions: kind/name and a hash of each spec (AC 59).
+# What a Tenant's provisioning produced, without versions: kind/name and a hash of each spec (deletion 59).
 inventory() {
   local t="$1" ns="tenant-$1" r
   local sorted='def s: walk(if type=="object" then to_entries|sort_by(.key)|from_entries else . end);'
@@ -400,7 +396,7 @@ gw_is() { # gw_is <subdomain> <method> <path> <code|envoy5xx>: one request, for 
   answer_is "$4" "${code}" "${h}"
 }
 
-expect_answer() { # expect_answer <AC> <subdomain> <method> <path> <service>: route_want's answer, once
+expect_answer() { # expect_answer <label> <subdomain> <method> <path> <service>: route_want's answer, once
   local want
   want="$(route_want "$3" "$4" "$5")"
   gw "$2" "$3" "$4"
@@ -420,7 +416,7 @@ gw_answer() {
 }
 
 # answer_src <headers file>: the service that answered: the X-Nexus-Service header of the last response in a
-# curl -D dump (every Nexus service sets it on every answer, M10). Prints nothing when it is absent: Envoy's own
+# curl -D dump (every Nexus service sets it on every answer). Prints nothing when it is absent: Envoy's own
 # answers (404 for an unrouted path, 5xx) never carry it.
 answer_src() {
   tr -d '\r' <"$1" 2>/dev/null | awk 'toupper($0) ~ /^HTTP\// { s = "" }
@@ -431,10 +427,10 @@ answer_src() {
 # gw_correct <subdomain> <method> <path> <service> [want]: want defaults to route_want's answer for the case.
 gw_correct() { [[ "$(gw_answer "$1" "$2" "$3")" == "${5:-$(route_want "$2" "$3" "$4")}" ]]; }
 
-# expect_answer_stable <AC> <subdomain> <method> <path> <service>: the first request may retry for up to 15s
+# expect_answer_stable <label> <subdomain> <method> <path> <service>: the first request may retry for up to 15s
 # (the Gateway programs a new route shortly after TenantReady); after the first correct answer, every one of
 # the next 11 answers (one recorded with its body, then 10) must be that same answer. The correct answer is
-# route_want's: 401 from <service> for an anonymous call, or 400 from auth on its unauthenticated paths (AC 46).
+# route_want's: 401 from <service> for an anonymous call, or 400 from auth on its unauthenticated paths (traffic 46).
 expect_answer_stable() {
   local answers=() a bad=0 first i want
   want="$(route_want "$3" "$4" "$5")"
@@ -477,7 +473,7 @@ stop_prober() {
   PROBER_PID=""
 }
 
-expect_envoy_404() { # expect_envoy_404 <AC> <subdomain> <method> <path>
+expect_envoy_404() { # expect_envoy_404 <label> <subdomain> <method> <path>
   gw "$2" "$3" "$4"
   [[ "${GW_CODE}" == 404 && "${GW_UPSTREAM}" == no ]]
   check "$1" "$3 https://$2.${ROOT_DOMAIN}$4 gives 404 from Envoy (not forwarded)" $? "got ${GW_CODE} upstream=${GW_UPSTREAM}"
@@ -503,12 +499,12 @@ scraped_after() {
   seen=" $(promq "timestamp(up{namespace=\"$1\"}) > $(($2 + 1))" | jq -r '[.data.result[].metric.pod // empty]|join(" ")') "
   for p in ${pods}; do [[ "${seen}" == *" ${p} "* ]] || return 1; done
 }
-PROBE_POD_LABEL=e2e.tlm.quantaspace.com/probe   # the M8 debug pods (PROBE_LABEL in m08-groups.sh)
+PROBE_POD_LABEL=e2e.tlm.quantaspace.com/probe   # the bootstrap group's debug pods (PROBE_LABEL in bootstrap.sh)
 JQ_READY_PODS='.items[]|select(.metadata.deletionTimestamp == null and .status.phase == "Running")
   |select([.status.conditions[]?|select(.type=="Ready" and .status=="True")]|length==1)|.metadata.name' 
 
 # gateway_requests_by_service <namespace>: as requests_by_service, without the tenant operator's own adminStatus
-# polls (GET /users/status, called directly on the service since M8, never through the Gateway; M8 brief A15).
+# polls (GET /users/status, called directly on the service, never through the Gateway).
 gateway_requests_by_service() {
   promq "sum by (service) (http_requests_total{namespace=\"$1\"} unless http_requests_total{method=\"GET\",route=\"/users/status\"})" |
     jq -r '.data.result|sort_by(.metric.service)[]|"\(.metric.service) \(.value[1])"'
@@ -592,7 +588,7 @@ track() {
   "$@"
 }
 
-# phases_check <AC>: a catalog change may pass through Provisioning (NamespaceReady False/NamespaceProvisioning),
+# phases_check <label>: a catalog change may pass through Provisioning (NamespaceReady False/NamespaceProvisioning),
 # but never Degraded.
 phases_check() {
   note "  phases seen while waiting: $(grep . <<<"${PHASES}" | sort | uniq -c | tr -s ' \n' ' ')"
@@ -606,11 +602,11 @@ scale_operator() {
 }
 
 cleanup() {
-  declare -F m10_cleanup >/dev/null && m10_cleanup
-  declare -F m09_cleanup >/dev/null && m09_cleanup
-  declare -F m08b_cleanup >/dev/null && m08b_cleanup
-  declare -F m08_cleanup >/dev/null && m08_cleanup
-  declare -F m07_cleanup >/dev/null && m07_cleanup
+  declare -F sr_cleanup >/dev/null && sr_cleanup
+  declare -F fin_cleanup >/dev/null && fin_cleanup
+  declare -F hd_cleanup >/dev/null && hd_cleanup
+  declare -F bs_cleanup >/dev/null && bs_cleanup
+  declare -F wh_cleanup >/dev/null && wh_cleanup
   if [[ -n "${PROBER_PID}" ]]; then
     rm -f "${TMP}/prober.on"
     kill "${PROBER_PID}" 2>/dev/null
@@ -626,7 +622,7 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM HUP   # so the EXIT trap restores what we changed
 
 # save_operator_log: appends the log (since the run started) of every current tenant operator pod that we
-# have not saved yet. We call it right before each pod is killed (AC 45, 61, 59) and at the end, so the
+# have not saved yet. We call it right before each pod is killed (mtls 45, idempotency 61, deletion 59) and at the end, so the
 # collected log covers the whole run.
 save_operator_log() {
   local pod
@@ -675,7 +671,7 @@ group_contract() {
 
 # Fresh provisioning of both Tenants, then the dependsOn ordering evidence from T1.
 group_provision() {
-  ev_open 41-provisioning-order.txt "Fresh provisioning and dependsOn ordering (AC 22, 23; times for AC 33)"
+  ev_open 41-provisioning-order.txt "Fresh provisioning and dependsOn ordering (provision 22, 23; times for provision 33)"
   local t
   for t in "${T1}" "${T2}"; do
     if k get tenant "${t}" >/dev/null 2>&1; then
@@ -683,7 +679,7 @@ group_provision() {
       cmd "k delete tenant ${t} --wait=false"
       cmd "k wait --for=delete extendednamespace/${t} --timeout=300s"
       cmd "k wait --for=delete namespace/tenant-${t} --timeout=300s"
-      cmd "k wait --for=delete tenant/${t} --timeout=60s"   # the finalizer goes after the namespace (milestone 9)
+      cmd "k wait --for=delete tenant/${t} --timeout=60s"   # the finalizer goes after the namespace
     fi
   done
   local t0
@@ -691,17 +687,17 @@ group_provision() {
   (cd "${ROOT}" && apply_tenant deploy/samples/tenant-free.yaml && apply_tenant hack/e2e/tenant-bravo.yaml)
   for t in "${T1}" "${T2}"; do
     if ! wait_until "${READY_TIMEOUT}" "Tenant ${t} Ready" tenant_ready "${t}"; then
-      check "AC 33" "Tenant ${t} reaches TenantReady" 1
+      check "provision 33" "Tenant ${t} reaches TenantReady" 1
       cmd "k get tenant ${t} -o yaml | redact_admin_yaml"
       return 1
     fi
-    note "Tenant ${t} Ready $(( $(date -u +%s) - t0 ))s after apply (AC 33 wants under 600s)"
+    note "Tenant ${t} Ready $(( $(date -u +%s) - t0 ))s after apply (provision 33 wants under 600s)"
   done
   load_blueprints
 
   local ns="tenant-${T1}" tj
   tj="$(tenant_json "${T1}")"
-  note "## AC 22: auth is created only after postgres is ready (tenant ${T1})"
+  note "## provision 22: auth is created only after postgres is ready (tenant ${T1})"
   local pg_deployed cluster_ready pg_ready secret_ct auth_ct
   pg_deployed="$(child_json "${T1}" postgres | jq -r '[.status.conditions[]?|select(.type=="Deployed")][0].lastTransitionTime // empty')"
   quiet "k -n ${ns} get clusters.postgresql.cnpg.io -o json | jq '.items[]|{name:.metadata.name, ready:[.status.conditions[]?|select(.type==\"Ready\")][0]}'" |
@@ -716,10 +712,10 @@ group_provision() {
     ts="${label#*|}"
     [[ -n "${ts}" && -n "${auth_ct}" && $(epoch "${auth_ct}") -ge $(epoch "${ts}") ]]
     ok=$?
-    check "AC 22" "AuthService created (${auth_ct:-missing}) not before ${label%%|*} (${ts:-missing})" "${ok}"
+    check "provision 22" "AuthService created (${auth_ct:-missing}) not before ${label%%|*} (${ts:-missing})" "${ok}"
   done
 
-  note "## AC 23: no child CR is created before any dependency's <Blueprint>ServiceReady=True transition"
+  note "## provision 23: no child CR is created before any dependency's <Blueprint>ServiceReady=True transition"
   note "child | dependency | dependency ServiceReady ltt | child creationTimestamp | delta s | verdict (slack ${ORDER_SLACK}s)"
   local bp dep dep_ltt child_ct delta cond_type
   for bp in $(printf '%s\n' "${!BP_RESOURCE[@]}" | sort); do
@@ -733,7 +729,7 @@ group_provision() {
       [[ -n "${dep_ltt}" && "${delta}" -ge $((-ORDER_SLACK)) ]]
       ok=$?
       note "${bp} | ${dep} | ${dep_ltt:-missing} | ${child_ct} | ${delta} | $([[ ${ok} -eq 0 ]] && echo ok || echo VIOLATION)"
-      check "AC 23" "${bp} created ${delta}s after ${cond_type}=True" "${ok}"
+      check "provision 23" "${bp} created ${delta}s after ${cond_type}=True" "${ok}"
     done
   done
   note "Note: the operator writes status after the walk that applies a child, so a child created in the same reconcile"
@@ -741,7 +737,7 @@ group_provision() {
   return 0
 }
 
-# check_routes <tenant> <expected rule ...>: AC 39 to 41 for every HTTPRoute of the Tenant.
+# check_routes <tenant> <expected rule ...>: traffic 39 to 41 for every HTTPRoute of the Tenant.
 check_routes() {
   local t="$1" host="$1.${ROOT_DOMAIN}" want got r rjson ok
   shift
@@ -751,10 +747,10 @@ check_routes() {
   got="$(jq -r '.items[]|.spec.rules[]|"\(.backendRefs[0].name) \(.matches[0].path.type) \(.matches[0].path.value) \(.backendRefs[0].port)"' <<<"${rjson}" | sort)"
   [[ "${got}" == "${want}" ]]
   ok=$?   # captured first: the command substitutions in check's arguments reset $?
-  check "AC 40" "tenant-${t}: the rules of all its HTTPRoutes are exactly the D33 table ($(grep -c . <<<"${want}") rules)" "${ok}" \
+  check "traffic 40" "tenant-${t}: the rules of all its HTTPRoutes are exactly the default catalog's route table ($(grep -c . <<<"${want}") rules)" "${ok}" \
     "missing: $(comm -23 <(echo "${want}") <(echo "${got}") | tr '\n' ';') extra: $(comm -13 <(echo "${want}") <(echo "${got}") | tr '\n' ';')"
   [[ "$(jq -r '[.items[].metadata.name]|sort|join(" ")' <<<"${rjson}")" == "$(printf '%s\n' "$@" | awk '{print $1}' | sort -u | tr '\n' ' ' | sed 's/ $//')" ]]
-  check "AC 39" "tenant-${t}: one HTTPRoute per routed blueprint, named after it" $? "$(jq -r '[.items[].metadata.name]|join(",")' <<<"${rjson}")"
+  check "traffic 39" "tenant-${t}: one HTTPRoute per routed blueprint, named after it" $? "$(jq -r '[.items[].metadata.name]|join(",")' <<<"${rjson}")"
   for r in $(jq -r '.items[].metadata.name' <<<"${rjson}"); do
     jq -e --arg r "${r}" --arg h "${host}" --arg t "${t}" '.items[]|select(.metadata.name==$r)|
       (.spec.parentRefs|length==1) and
@@ -764,15 +760,15 @@ check_routes() {
       .metadata.labels["app.kubernetes.io/managed-by"]=="tlm-tenant-operator" and .metadata.labels["tlm.quantaspace.com/tenant"]==$t and
       .metadata.labels["tlm.quantaspace.com/service"]==$r and ([.spec.rules[]|.name // ""|startswith($r + "-")]|all)' \
       <<<"${rjson}" >/dev/null
-    check "AC 39" "HTTPRoute tenant-${t}/${r}: parent tlm-gateway (https), hostname ${host}, only backend ${r}, owned by Tenant ${t}, labels and rule names ${r}-*" $?
+    check "traffic 39" "HTTPRoute tenant-${t}/${r}: parent tlm-gateway (https), hostname ${host}, only backend ${r}, owned by Tenant ${t}, labels and rule names ${r}-*" $?
     jq -e --arg r "${r}" '.items[]|select(.metadata.name==$r)|. as $o|
       [.status.parents[]?|select(.parentRef.name=="tlm-gateway")|.conditions[]|
         select((.type=="Accepted" or .type=="ResolvedRefs") and .status=="True" and .observedGeneration==$o.metadata.generation)]|length==2' \
       <<<"${rjson}" >/dev/null
-    check "AC 41" "HTTPRoute tenant-${t}/${r}: Accepted=True and ResolvedRefs=True for the current generation" $?
+    check "traffic 41" "HTTPRoute tenant-${t}/${r}: Accepted=True and ResolvedRefs=True for the current generation" $?
   done
   ! k -n "tenant-${t}" get httproutes.gateway.networking.k8s.io tenant >/dev/null 2>&1
-  check "AC 39" "tenant-${t}: the old single route tenant-${t}/tenant is gone" $?
+  check "traffic 39" "tenant-${t}: the old single route tenant-${t}/tenant is gone" $?
   local n_routes n_btp msg
   n_routes="$(jq '.items|length' <<<"${rjson}")"
   n_btp="$(k -n "tenant-${t}" get backendtlspolicies.gateway.networking.k8s.io -l app.kubernetes.io/managed-by=tlm-tenant-operator -o name | grep -c .)"
@@ -780,7 +776,7 @@ check_routes() {
   [[ "$(cond "${t}" IngressReady status)" == True &&
     "${msg}" == "${n_routes} HTTPRoutes accepted by envoy-gateway-system/tlm-gateway (listener https); ${n_btp} BackendTLSPolicies accepted" ]]
   ok=$?
-  check "AC 41" "Tenant ${t}: IngressReady=True ($(cond "${t}" IngressReady message))" "${ok}"
+  check "traffic 41" "Tenant ${t}: IngressReady=True ($(cond "${t}" IngressReady message))" "${ok}"
 }
 
 # has_service_series <namespace> <service ...>: every service has a non-zero http_requests_total in Prometheus.
@@ -792,21 +788,21 @@ has_service_series() {
 }
 
 # jq rules of the state group, shared with --self-test so both run the same filters.
-# AC 6 (arg n): object n has exactly one Apply entry in managedFields, from tlm-tenant-operator, on the main resource.
+# state 6 (arg n): object n has exactly one Apply entry in managedFields, from tlm-tenant-operator, on the main resource.
 JQ_SINGLE_APPLY='.items[]|select(.metadata.name==$n)|[.metadata.managedFields[]|select(.operation=="Apply")]|
   length==1 and .[0].manager=="tlm-tenant-operator" and ((.[0].subresource // "")=="")'
-# AC 12 (args t, want = JSON array of names): the ExtendedNamespace spec of a free Tenant.
+# state 12 (args t, want = JSON array of names): the ExtendedNamespace spec of a free Tenant.
 JQ_ENS_SPEC='.spec.tenantName==$t and .spec.plan=="free" and ((.spec.services|sort)==($want|fromjson))'
-# AC 13 (args t, uid): one controller owner reference to the Tenant, with blockOwnerDeletion.
+# state 13 (args t, uid): one controller owner reference to the Tenant, with blockOwnerDeletion.
 JQ_ENS_OWNER='[.metadata.ownerReferences[]?|select(.apiVersion=="tlm.quantaspace.com/v1alpha1" and .kind=="Tenant" and
   .name==$t and .uid==$uid and .controller==true and .blockOwnerDeletion==true)]|length==1'
-# AC 35 (arg b): "<kind> <ready> <replicas>" of the Deployment or StatefulSet named b, or "none 0 0".
+# state 35 (arg b): "<kind> <ready> <replicas>" of the Deployment or StatefulSet named b, or "none 0 0".
 JQ_WORKLOAD='[.items[]|select(.metadata.name==$b)][0]|
   if . == null then "none 0 0" else "\(.kind) \(.status.readyReplicas // 0) \(.spec.replicas // 1)" end'
-# AC 36: observedGeneration everywhere equals the generation, and every condition has a reason and a message.
+# state 36: observedGeneration everywhere equals the generation, and every condition has a reason and a message.
 JQ_CONDITIONS='.metadata.generation as $g | (.status.observedGeneration==$g) and
   ([.status.conditions[]|select(.observedGeneration!=$g or (.reason//"")=="" or (.message//"")=="")]|length==0)'
-# AC 38 (superseded by M8 under AC 51): exactly one AdminProvisioned condition, owned by the onboarding controller.
+# state 38: exactly one AdminProvisioned condition, owned by the onboarding controller.
 # Both controllers write status with the same field manager, so managedFields cannot tell them apart. We judge
 # ownership by the reason instead: only the onboarding reconciler sets these reasons (rollup.Apply never touches
 # AdminProvisioned). The onboarding flags, when set, are true (they are omitempty booleans).
@@ -815,16 +811,16 @@ ONBOARDING_REASONS='["WaitingForTenantReady","NoProvisionHook","OnboardingHookCo
 JQ_ADMIN_ONBOARDED="${ONBOARDING_REASONS}"' as $r | [.status.conditions[]?|select(.type=="AdminProvisioned")] as $c |
   ($c|length==1) and ($c[0]|(.status=="True" or .status=="False") and ((.reason//"") as $x|$r|index($x)!=null) and (.message//"")!="") and
   ([.status|(.adminProvisioned, .invitationSent, .adminActivated)|select(.!=null and .!=true)]|length==0)'
-# AC 52: true when no rule of any HTTPRoute would match /users or /users/status (Exact, PathPrefix or regex).
+# observability 52: true when no rule of any HTTPRoute would match /users or /users/status (Exact, PathPrefix or regex).
 JQ_ROUTES_NO_USERS='[.items[]?.spec.rules[]?.matches[]?.path|select(.!=null) as $m | ("/users","/users/status") as $p |
   ($m.value//"/") as $v | select(
     (($m.type//"PathPrefix")=="Exact" and $v==$p) or
     (($m.type//"PathPrefix")=="PathPrefix" and (($v|rtrimstr("/")) as $b|$b=="" or $p==$b or ($p|startswith($b+"/")))) or
     ($m.type=="RegularExpression" and ($p|test("^(?:"+$v+")$"))))]|length==0'
 
-# Saved state of both settled Tenants, before any change (AC 6, 7, 12, 13, 34, 35, 36, 38).
+# Saved state of both settled Tenants, before any change (state 6, 7, 12, 13, 34, 35, 36, 38).
 group_state() {
-  ev_open 54-tenant-state.txt "Settled Tenant state: SSA managers, RBAC, ExtendedNamespace, status (AC 6, 7, 12, 13, 34, 35, 36, 38)"
+  ev_open 54-tenant-state.txt "Settled Tenant state: SSA managers, RBAC, ExtendedNamespace, status (state 6, 7, 12, 13, 34, 35, 36, 38)"
   ensure_ready "${T1}" "${T2}" || { check "setup" "both Tenants Ready" 1; return 0; }
   ensure_sample_state "${T1}" || { check "setup" "Tenant ${T1} back on the sample state (plan free, no video-calls)" 1; return 0; }
   load_blueprints
@@ -835,7 +831,7 @@ group_state() {
     cmd "k get tenant ${t} -o yaml | redact_admin_yaml"
     tj="$(tenant_json "${t}")"
 
-    note "## AC 6: server-side apply managers (manager, operation, apiVersion, subresource; fieldsV1 not printed)"
+    note "## state 6: server-side apply managers (manager, operation, apiVersion, subresource; fieldsV1 not printed)"
     for r in extendednamespace $(printf '%s\n' "${BP_RESOURCE[@]}" | sort -u) httproutes.gateway.networking.k8s.io backendtlspolicies.gateway.networking.k8s.io; do
       if [[ "${r}" == extendednamespace ]]; then
         out="$(k get extendednamespace "${t}" --show-managed-fields -o json | jq -c '{items: [.]}')"
@@ -850,25 +846,25 @@ group_state() {
         fi
         jq -c --arg n "${name}" '.items[]|select(.metadata.name==$n)|.metadata.managedFields[]|{manager,operation,apiVersion,subresource}' <<<"${out}" | tee -a "${EV}"
         jq -e --arg n "${name}" "${JQ_SINGLE_APPLY}" <<<"${out}" >/dev/null
-        check "AC 6" "${r%%.*}/${name} (${ns}): exactly one Apply manager, tlm-tenant-operator" $?
+        check "state 6" "${r%%.*}/${name} (${ns}): exactly one Apply manager, tlm-tenant-operator" $?
       done
     done
 
-    note "## AC 12, 13: ExtendedNamespace ${t} (spec, ownerReferences, status)"
+    note "## state 12, 13: ExtendedNamespace ${t} (spec, ownerReferences, status)"
     out="$(cmd "k get extendednamespace ${t} -o json | jq '{spec, ownerReferences: .metadata.ownerReferences, status}'")"
     out="$(k get extendednamespace "${t}" -o json)"
     jq -e --arg t "${t}" --arg want "$(printf '%s\n' "${FREE_SERVICES[@]}" | jq -R . | jq -sc .)" "${JQ_ENS_SPEC}" <<<"${out}" >/dev/null
-    check "AC 12" "ExtendedNamespace ${t}: tenantName ${t}, plan free, services exactly ${FREE_SERVICES[*]} (no video-calls)" $? \
+    check "state 12" "ExtendedNamespace ${t}: tenantName ${t}, plan free, services exactly ${FREE_SERVICES[*]} (no video-calls)" $? \
       "tenantName $(jq -r .spec.tenantName <<<"${out}"), plan $(jq -r .spec.plan <<<"${out}"), services $(jq -c .spec.services <<<"${out}")"
     jq -e --arg t "${t}" --arg uid "$(jq -r .metadata.uid <<<"${tj}")" "${JQ_ENS_OWNER}" <<<"${out}" >/dev/null
-    check "AC 13" "ExtendedNamespace ${t} has a controller owner reference to Tenant ${t} with blockOwnerDeletion" $?
+    check "state 13" "ExtendedNamespace ${t} has a controller owner reference to Tenant ${t} with blockOwnerDeletion" $?
 
-    note "## AC 34: status.url"
+    note "## state 34: status.url"
     [[ "$(jq -r .status.url <<<"${tj}")" == "https://$(jq -r .spec.subdomain <<<"${tj}").${ROOT_DOMAIN}" ]]
     ok=$?
-    check "AC 34" "Tenant ${t}: status.url is https://$(jq -r .spec.subdomain <<<"${tj}").${ROOT_DOMAIN}" "${ok}" "$(jq -r .status.url <<<"${tj}")"
+    check "state 34" "Tenant ${t}: status.url is https://$(jq -r .spec.subdomain <<<"${tj}").${ROOT_DOMAIN}" "${ok}" "$(jq -r .status.url <<<"${tj}")"
 
-    note "## AC 35: status.services[] against the release workloads (named after the blueprint; postgres has none: CNPG owns its pods, so 0/0)"
+    note "## state 35: status.services[] against the release workloads (named after the blueprint; postgres has none: CNPG owns its pods, so 0/0)"
     note "blueprint | status ready/desired | workload | workload ready/replicas"
     local svc_lines line bp sr sd wk wr wd
     cmd "k -n ${ns} get deploy,sts -o custom-columns=KIND:.kind,NAME:.metadata.name,REPLICAS:.spec.replicas,READY:.status.readyReplicas"
@@ -879,28 +875,28 @@ group_state() {
       read -r wk wr wd <<<"${line}"
       note "${bp} | ${sr}/${sd} | ${wk} | ${wr}/${wd}"
       [[ "${sr}" == "${wr}" && "${sd}" == "${wd}" ]]
-      check "AC 35" "Tenant ${t}: services[${bp}] ${sr}/${sd} matches ${wk} ${wr}/${wd}" $?
+      check "state 35" "Tenant ${t}: services[${bp}] ${sr}/${sd} matches ${wk} ${wr}/${wd}" $?
     done <<<"${svc_lines}"
     [[ "$(jq -r '[.status.services[].name]|sort|join(" ")' <<<"${tj}")" == "${FREE_SERVICES[*]}" ]]
     ok=$?
-    check "AC 35" "Tenant ${t}: services[] lists every applicable blueprint" "${ok}" "$(jq -c '[.status.services[].name]' <<<"${tj}")"
+    check "state 35" "Tenant ${t}: services[] lists every applicable blueprint" "${ok}" "$(jq -c '[.status.services[].name]' <<<"${tj}")"
 
-    note "## AC 36: conditions (type | status | reason | message | observedGeneration), generation $(jq -r .metadata.generation <<<"${tj}")"
+    note "## state 36: conditions (type | status | reason | message | observedGeneration), generation $(jq -r .metadata.generation <<<"${tj}")"
     jq -r '.status.conditions[]|"\(.type) | \(.status) | \(.reason) | \(.message) | \(.observedGeneration)"' <<<"${tj}" | tee -a "${EV}"
     jq -e "${JQ_CONDITIONS}" <<<"${tj}" >/dev/null
-    check "AC 36" "Tenant ${t}: status.observedGeneration and every condition's observedGeneration equal metadata.generation, each with a reason and a message" $?
+    check "state 36" "Tenant ${t}: status.observedGeneration and every condition's observedGeneration equal metadata.generation, each with a reason and a message" $?
 
-    note "## AC 38 (superseded by M8, approved under AC 51): AdminProvisioned is present and owned by the onboarding controller"
+    note "## state 38: AdminProvisioned is present and owned by the onboarding controller"
     jq -r '.status.conditions[]?|select(.type=="AdminProvisioned")|"AdminProvisioned | \(.status) | \(.reason)"' <<<"${tj}" | tee -a "${EV}"
     jq -e "${JQ_ADMIN_ONBOARDED}" <<<"${tj}" >/dev/null
-    check "AC 38" "Tenant ${t}: one AdminProvisioned condition with an onboarding-controller reason and a message; onboarding flags, when set, are true" $? \
+    check "state 38" "Tenant ${t}: one AdminProvisioned condition with an onboarding-controller reason and a message; onboarding flags, when set, are true" $? \
       "same field manager for both controllers, so ownership is judged by the reason"
   done
 
-  note "## AC 7: the operator's RBAC"
+  note "## state 7: the operator's RBAC"
   cmd "k get clusterrole tlm-tenant-operator -o yaml"
   local verb res want got
-  # M8 ADR decision 45: the operator may get Secrets in a tenant namespace by name, never list or watch them.
+  # The operator may get Secrets in a tenant namespace by name, never list or watch them.
   for c in "list secrets ${T1} no" "watch secrets ${T1} no" "list configmaps ${T1} no" "create deployments.apps ${T1} no" \
     "patch tenants.tlm.quantaspace.com/status - yes" "create httproutes.gateway.networking.k8s.io ${T1} yes"; do
     read -r verb res t want <<<"${c}"
@@ -911,87 +907,84 @@ group_state() {
     fi
     [[ "${got}" == "${want}" ]]
     ok=$?
-    check "AC 7" "tlm-tenant-operator can-i ${verb} ${res}$([[ ${t} == - ]] || echo " in tenant-${t}"): ${want}" "${ok}" "got ${got}"
+    check "state 7" "tlm-tenant-operator can-i ${verb} ${res}$([[ ${t} == - ]] || echo " in tenant-${t}"): ${want}" "${ok}" "got ${got}"
   done
   return 0
 }
 
 group_traffic() {
-  ev_open 42-gateway-traffic.txt "HTTPRoutes and traffic through the Gateway (AC 39 to 41, 46 to 51)"
+  ev_open 42-gateway-traffic.txt "HTTPRoutes and traffic through the Gateway (traffic 39 to 41, 46 to 51)"
   ensure_ready "${T1}" "${T2}" || { check "setup" "both Tenants Ready" 1; return 0; }
   ensure_video "${T1}" on || { check "setup" "Tenant ${T1} Ready with video-calls" 1; return 0; }
   ensure_video "${T2}" off
   extract_ca || { check "setup" "root CA extracted" 1; return 0; }
-  note "## AC 39 to 41: one HTTPRoute per routed blueprint, each accepted; IngressReady rolls them up"
+  note "## traffic 39 to 41: one HTTPRoute per routed blueprint, each accepted; IngressReady rolls them up"
   check_routes "${T1}" "${EXPECTED_RULES[@]}" "${VIDEO_RULES[@]}"
   check_routes "${T2}" "${EXPECTED_RULES[@]}"
 
   local c m p s
-  note "## AC 46: each routed path reaches its service over mutual TLS (401 from the service named in X-Nexus-Service for an anonymous call; 400 from auth on POST /login and POST /setup)"
+  note "## traffic 46: each routed path reaches its service over mutual TLS (401 from the service named in X-Nexus-Service for an anonymous call; 400 from auth on POST /login and POST /setup)"
   for c in "${ROUTE_CASES[@]}" "${VIDEO_CASES[@]}"; do
     read -r m p s <<<"${c}"
-    expect_answer_stable "AC 46" "${T1}" "${m}" "${p}" "${s}"
+    expect_answer_stable "traffic 46" "${T1}" "${m}" "${p}" "${s}"
   done
-  note "## AC 47: unknown paths"
-  for c in "${UNKNOWN_CASES[@]}"; do read -r m p <<<"${c}"; expect_envoy_404 "AC 47" "${T1}" "${m}" "${p}"; done
+  note "## traffic 47: unknown paths"
+  for c in "${UNKNOWN_CASES[@]}"; do read -r m p <<<"${c}"; expect_envoy_404 "traffic 47" "${T1}" "${m}" "${p}"; done
 
-  note "## AC 48: internal endpoints are not reachable, and the services' request counters do not move"
+  note "## traffic 48: internal endpoints are not reachable, and the services' request counters do not move"
   local before after t_req
   # New pods' series appear in Prometheus only after their first scrape, so we wait until every routed
   # service has a non-empty counter, and then for one more scrape, before we take the "before" sample.
   # shellcheck disable=SC2046 # one argument per routed service
   wait_until 180 "http_requests_total for every routed service of ${T1}" has_service_series "tenant-${T1}" $(routed_services "${T1}")
-  wait_until 120 "a scrape of tenant-${T1} after the AC 46 requests" scraped_after "tenant-${T1}" "$(date -u +%s)"
+  wait_until 120 "a scrape of tenant-${T1} after the traffic 46 requests" scraped_after "tenant-${T1}" "$(date -u +%s)"
   before="$(quiet "gateway_requests_by_service tenant-${T1}")"
   note "request totals before: $(tr '\n' ';' <<<"${before}")"
-  for c in "${INTERNAL_CASES[@]}"; do read -r m p <<<"${c}"; expect_envoy_404 "AC 48" "${T1}" "${m}" "${p}"; done
+  for c in "${INTERNAL_CASES[@]}"; do read -r m p <<<"${c}"; expect_envoy_404 "traffic 48" "${T1}" "${m}" "${p}"; done
   t_req="$(date -u +%s)"
   wait_until 120 "a scrape of tenant-${T1} after the internal requests" scraped_after "tenant-${T1}" "${t_req}"
   after="$(quiet "gateway_requests_by_service tenant-${T1}")"
   note "request totals after:  $(tr '\n' ';' <<<"${after}")"
   [[ -n "${before}" && "${before}" == "${after}" ]]
-  check "AC 48" "no service's http_requests_total moved during the internal requests (the operator's GET /users/status polls left out)" $?
+  check "traffic 48" "no service's http_requests_total moved during the internal requests (the operator's GET /users/status polls left out)" $?
 
-  note "## AC 49: a host that is no Tenant's"
-  expect_envoy_404 "AC 49" nobody POST /login
+  note "## traffic 49: a host that is no Tenant's"
+  expect_envoy_404 "traffic 49" nobody POST /login
 
-  note "## AC 50: each host reaches only its own namespace (per-tenant /login counters)"
-  local q1 q2 a1 a2 b1 b2 i lc
+  note "## traffic 50: each host reaches only its own namespace (per-tenant /login counters)"
+  local a1 a2 b1 b2 i lc t0
   lc="$(route_code POST /login auth)"
   wait_until 15 "the first ${lc} on ${T2}/login" gw_correct "${T2}" POST /login auth
-  q1="sum(http_requests_total{namespace=\"tenant-${T1}\",tenant=\"${T1}\",route=\"/login\",code=\"${lc}\"}) or vector(0)"
-  q2="sum(http_requests_total{namespace=\"tenant-${T2}\",tenant=\"${T2}\",route=\"/login\",code=\"${lc}\"}) or vector(0)"
+  # login_count reads each counter only after a scrape of its namespace that started after the given time, so the
+  # baseline holds every request so far (that first one on ${T2} included) and a series a stalled Prometheus
+  # dropped is never read as 0.
   for t in "${T1}" "${T2}"; do
-    wait_until 120 "a scrape of tenant-${t}" scraped_after "tenant-${t}" "$(date -u +%s)"
-    a1="$(quiet "promq '${q1}'" | jq -r '.data.result[0].value[1]')"
-    a2="$(quiet "promq '${q2}'" | jq -r '.data.result[0].value[1]')"
+    t0="$(date -u +%s)"
+    a1="$(login_count "${T1}" "${t0}")"; a2="$(login_count "${T2}" "${t0}")"
     for i in 1 2 3; do gw "${t}" POST /login; done
     t_req="$(date -u +%s)"
-    wait_until 120 "a scrape of tenant-${T1}" scraped_after "tenant-${T1}" "${t_req}"
-    wait_until 120 "a scrape of tenant-${T2}" scraped_after "tenant-${T2}" "${t_req}"
-    b1="$(quiet "promq '${q1}'" | jq -r '.data.result[0].value[1]')"
-    b2="$(quiet "promq '${q2}'" | jq -r '.data.result[0].value[1]')"
-    note "  /login ${lc} counters: ${T1} ${a1} -> ${b1}, ${T2} ${a2} -> ${b2}"
+    b1="$(login_count "${T1}" "${t_req}")"; b2="$(login_count "${T2}" "${t_req}")"
+    note "  /login ${lc} counters: ${T1} ${a1:-unread} -> ${b1:-unread}, ${T2} ${a2:-unread} -> ${b2:-unread}"
     if [[ "${t}" == "${T1}" ]]; then
-      awk -v a="${a1}" -v b="${b1}" -v c="${a2}" -v d="${b2}" 'BEGIN { exit !(b - a >= 3 && d == c) }'
+      counter_rose "${a1}" "${b1}" 3 && counter_same "${a2}" "${b2}"
     else
-      awk -v a="${a2}" -v b="${b2}" -v c="${a1}" -v d="${b1}" 'BEGIN { exit !(b - a >= 3 && d == c) }'
+      counter_rose "${a2}" "${b2}" 3 && counter_same "${a1}" "${b1}"
     fi
-    check "AC 50" "3 requests to ${t}.${ROOT_DOMAIN}/login are counted by tenant-${t}'s auth only" $?
+    check "traffic 50" "3 requests to ${t}.${ROOT_DOMAIN}/login are counted by tenant-${t}'s auth only" $?
   done
 
-  note "## AC 51: /rooms on a Tenant without video-calls"
-  expect_envoy_404 "AC 51" "${T2}" POST /rooms
+  note "## traffic 51: /rooms on a Tenant without video-calls"
+  expect_envoy_404 "traffic 51" "${T2}" POST /rooms
   return 0
 }
 
 group_mtls() {
-  ev_open 43-backend-mtls.txt "Backend TLS: CA copies, client certificates required, Envoy verifies the backend (AC 42 CA refs, 44, 45)"
+  ev_open 43-backend-mtls.txt "Backend TLS: CA copies, client certificates required, Envoy verifies the backend (mtls 42 CA refs, 44, 45)"
   ensure_ready "${T1}" || { check "setup" "Tenant ${T1} Ready" 1; return 0; }
   ensure_video "${T1}" on
   extract_ca || { check "setup" "root CA extracted" 1; return 0; }
   local ns="tenant-${T1}" root_hash ca_hash svc host out t
-  note "## AC 42: each BackendTLSPolicy takes its CA from the service's own cert-manager Secret <bp>-tls (key ca.crt)"
+  note "## mtls 42: each BackendTLSPolicy takes its CA from the service's own cert-manager Secret <bp>-tls (key ca.crt)"
   note "We read only the public ca.crt key, through a pipe into sha256sum; tls.key is never read."
   root_hash="$(sha256sum <"${CA_FILE}" | cut -d' ' -f1)"
   note "sha256(platform-pki/platform-root-ca ca.crt) = ${root_hash}"
@@ -1000,25 +993,25 @@ group_mtls() {
     for svc in $(routed_services "${t}"); do
       k -n "tenant-${t}" get backendtlspolicies "${svc}" -o json | jq -e --arg h "${svc}.tenant-${t}.svc.cluster.local" --arg s "${svc}-tls" \
         '.spec.validation.hostname==$h and (.spec.validation.caCertificateRefs==[{"group":"","kind":"Secret","name":$s}])' >/dev/null
-      check "AC 42" "BackendTLSPolicy tenant-${t}/${svc}: hostname ${svc}.tenant-${t}.svc.cluster.local, caCertificateRefs [Secret ${svc}-tls]" $?
+      check "mtls 42" "BackendTLSPolicy tenant-${t}/${svc}: hostname ${svc}.tenant-${t}.svc.cluster.local, caCertificateRefs [Secret ${svc}-tls]" $?
       ca_hash="$(quiet "k -n tenant-${t} get secret ${svc}-tls -o 'jsonpath={.data.ca\\.crt}' | base64 -d | sha256sum | cut -d' ' -f1")"
       note "sha256(tenant-${t}/${svc}-tls ca.crt) = ${ca_hash}"
       [[ "${ca_hash}" == "${root_hash}" ]]
-      check "AC 42" "tenant-${t}/${svc}-tls ca.crt equals the platform root CA" $?
+      check "mtls 42" "tenant-${t}/${svc}-tls ca.crt equals the platform root CA" $?
     done
   done
 
-  note "## AC 44: tenant services require a client certificate on 8443 (probe from the workspace pod, no client cert)"
+  note "## mtls 44: tenant services require a client certificate on 8443 (probe from the workspace pod, no client cert)"
   note "PROBE_PY (run with python3 -c, argv host port mode):"
   note "${PROBE_PY}"
   for svc in $(routed_services "${T1}"); do
     host="${svc}.${ns}.svc.cluster.local"
     out="$(cmd "k -n ${ns} exec deploy/workspace -- python3 -c \"\$PROBE_PY\" ${host} 8443 tls")"
     [[ "${out}" == *TLS_FAILED* ]]
-    check "AC 44" "TLS to ${host}:8443 without a client certificate fails" $? "${out##*$'\n'}"
+    check "mtls 44" "TLS to ${host}:8443 without a client certificate fails" $? "${out##*$'\n'}"
   done
 
-  note "## AC 45: Envoy verifies the backend hostname (tamper test with the tenant operator scaled to 0)"
+  note "## mtls 45: Envoy verifies the backend hostname (tamper test with the tenant operator scaled to 0)"
   OPERATOR_REPLICAS="$(k -n "${OP_NS}" get deploy "${OP_DEPLOY}" -o jsonpath='{.spec.replicas}')"
   local good wrong="wrong.${ns}.svc.cluster.local"
   good="$(k -n "${ns}" get backendtlspolicies auth -o jsonpath='{.spec.validation.hostname}')"
@@ -1034,22 +1027,22 @@ group_mtls() {
   gw "${T1}" POST /login
   [[ "${poll}" -eq 0 ]] && answer_is envoy5xx "${GW_CODE}" "${TMP}/h"
   local ok=$?
-  check "AC 45" "with hostname ${wrong}, /login gives a 5xx from Envoy (no X-Nexus-Service, not forwarded)" "${ok}" \
+  check "mtls 45" "with hostname ${wrong}, /login gives a 5xx from Envoy (no X-Nexus-Service, not forwarded)" "${ok}" \
     "poll $([[ ${poll} -eq 0 ]] && echo saw || echo never saw) one in 60s; last answer ${GW_CODE} upstream=${GW_UPSTREAM}"
-  expect_answer "AC 45" "${T1}" GET /channels workspace   # the other services are unaffected
+  expect_answer "mtls 45" "${T1}" GET /channels workspace   # the other services are unaffected
   scale_operator "${OPERATOR_REPLICAS}"
   wait_until 180 "the tenant operator Available" operator_available
   OPERATOR_SCALED_DOWN=0
   wait_until 120 "the operator to restore the auth hostname" \
     bash -c "[[ \"\$(kubectl --context ${CONTEXT} -n ${ns} get backendtlspolicies auth -o jsonpath='{.spec.validation.hostname}')\" == ${good} ]]"
-  check "AC 45" "the tenant operator restored hostname ${good}" $?
+  check "mtls 45" "the tenant operator restored hostname ${good}" $?
   wait_until 90 "POST /login to give $(route_code POST /login auth) again" gw_is "${T1}" POST /login "$(route_code POST /login auth)"
-  expect_answer "AC 45" "${T1}" POST /login auth
+  expect_answer "mtls 45" "${T1}" POST /login auth
   return 0
 }
 
 group_observability() {
-  ev_open 44-observability.txt "Prometheus and Tempo for gateway traffic (AC 52, 53)"
+  ev_open 44-observability.txt "Prometheus and Tempo for gateway traffic (observability 52, 53)"
   ensure_ready "${T1}" || { check "setup" "Tenant ${T1} Ready" 1; return 0; }
   ensure_video "${T1}" on
   extract_ca || { check "setup" "root CA extracted" 1; return 0; }
@@ -1059,31 +1052,31 @@ group_observability() {
   t_req="$(date -u +%s)"
   wait_until 120 "a scrape of tenant-${T1} after the requests" scraped_after "tenant-${T1}" "${t_req}"
 
-  note "## AC 52: http_requests_total{tenant=\"${T1}\"} by service and route: code 401 from each JWT-protected path, 400 from auth's POST /login and POST /setup"
+  note "## observability 52: http_requests_total{tenant=\"${T1}\"} by service and route: code 401 from each JWT-protected path, 400 from auth's POST /login and POST /setup"
   res="$(cmd "promq 'sum by (service, route, code) (http_requests_total{namespace=\"tenant-${T1}\",tenant=\"${T1}\"})' | jq -r '.data.result|sort_by(.metric.service,.metric.route)[]|\"\\(.metric.service) \\(.metric.route) \\(.metric.code) \\(.value[1])\"'")"
   for c in "${ROUTE_CASES[@]}" "${VIDEO_CASES[@]}"; do
     read -r m p s <<<"${c}"
     route="$(sed -E 's#/abc(/|$)#/{id}\1#' <<<"${p}")"
     code="$(route_code "${m}" "${p}" "${s}")"
     grep -qE "^${s} ${route//[\{\}]/.} ${code} [1-9]" <<<"${res}"
-    check "AC 52" "series service=${s} route=${route} code=${code} tenant=${T1} has samples" $?
+    check "observability 52" "series service=${s} route=${route} code=${code} tenant=${T1} has samples" $?
   done
   res="$(cmd "promq 'count(http_requests_total{namespace=~\"tenant-(${T1}|${T2})\",route=~\"/validate|/publish|/healthz|/metrics\"})' | jq -r '.data.result|length'")"
   [[ "${res##*$'\n'}" == 0 ]]
-  check "AC 52" "no http_requests_total series for the internal paths (/validate, /publish, /healthz, /metrics) in either tenant" $? \
-    "/users is left out: the operator calls POST /users and GET /users/status since M8 (AC 51)"
+  check "observability 52" "no http_requests_total series for the internal paths (/validate, /publish, /healthz, /metrics) in either tenant" $? \
+    "/users is left out: the operator calls POST /users and GET /users/status directly on the service"
   local rt
   for rt in "${T1}" "${T2}"; do
     printf '$ %s\n' "routes_json ${rt} | jq '<any Exact, PathPrefix or regex rule matching /users or /users/status>'" >>"${EV}"
     routes_json "${rt}" | jq -e "${JQ_ROUTES_NO_USERS}" >/dev/null
-    check "AC 52" "tenant-${rt}: no HTTPRoute rule matches /users or /users/status (operator-only paths)" $?
+    check "observability 52" "tenant-${rt}: no HTTPRoute rule matches /users or /users/status (operator-only paths)" $?
   done
   note "## gateway metrics with the tenant label from envoy-proxy-podmonitor.yaml (supporting)"
   res="$(cmd "promq 'sum by (tenant) (envoy_cluster_upstream_rq_total{tenant=~\"${T1}|${T2}\"})' | jq -r '.data.result[]|\"\\(.metric.tenant) \\(.value[1])\"'")"
   grep -q "^${T1} " <<<"${res}"
-  check "AC 52" "Envoy upstream request counters carry tenant=${T1} (derived from httproute/tenant-${T1}/...)" $?
+  check "observability 52" "Envoy upstream request counters carry tenant=${T1} (derived from httproute/tenant-${T1}/...)" $?
 
-  note "## AC 53: Tempo traces whose gateway span (${GATEWAY_SVC}) is the parent of a ${T1} service span"
+  note "## observability 53: Tempo traces whose gateway span (${GATEWAY_SVC}) is the parent of a ${T1} service span"
   local q ids id trace found
   for s in $(printf '%s\n' "${ROUTE_CASES[@]}" "${VIDEO_CASES[@]}" | awk '{print $3}' | sort -u); do
     q="$(jq -rn --arg q "{ resource.tenant = \"${T1}\" && resource.service.name = \"${s}\" }" '$q|@uri')"
@@ -1100,20 +1093,20 @@ group_observability() {
       [[ -n "${found}" ]] || sleep 5
     done
     [[ -n "${found}" ]]
-    check "AC 53" "Tempo has a ${T1} trace through the gateway into ${s}" $?
+    check "observability 53" "Tempo has a ${T1} trace through the gateway into ${s}" $?
   done
   return 0
 }
 
 group_idempotency() {
-  ev_open 45-idempotency.txt "Idempotency: quiet period and operator restart (AC 60, 61)"
+  ev_open 45-idempotency.txt "Idempotency: quiet period and operator restart (idempotency 60, 61)"
   ensure_ready "${T1}" "${T2}" || { check "setup" "both Tenants Ready" 1; return 0; }
   load_blueprints
   local before now t_start changed="" restarts0 old_pod new_pod
   before="$(for t in "${T1}" "${T2}"; do snapshot "${t}"; done)"
   note "## snapshot before the quiet period ($(wc -l <<<"${before}") lines)"
   note "${before}"
-  note "## AC 60: ${QUIET_SECONDS}s quiet period, re-snapshot every 15s"
+  note "## idempotency 60: ${QUIET_SECONDS}s quiet period, re-snapshot every 15s"
   t_start="$(date -u +%FT%TZ)"
   local end=$((SECONDS + QUIET_SECONDS))
   while ((SECONDS < end)); do
@@ -1124,7 +1117,7 @@ group_idempotency() {
   note "\$ diff <(snapshot before) <(snapshot after)"
   diff <(echo "${before}") <(echo "${now:-${before}}") | tee -a "${EV}"
   [[ -z "${changed}" ]]
-  check "AC 60" "no resourceVersion or lastTransitionTime changed during ${QUIET_SECONDS}s" $? "${changed:-unchanged}"
+  check "idempotency 60" "no resourceVersion or lastTransitionTime changed during ${QUIET_SECONDS}s" $? "${changed:-unchanged}"
   printf '$ %s\n' "k -n ${OP_NS} logs deploy/${OP_DEPLOY} --since-time=${t_start} | grep -ciE 'created child|pruned child|deleted ingress object|status changed'" >>"${EV}"
   local logs writes W_DESC='"created child", "pruned child", "deleted ingress object", "status changed"'
   logs="$(k -n "${OP_NS}" logs deploy/"${OP_DEPLOY}" --since-time="${t_start}" 2>&1)"
@@ -1132,9 +1125,9 @@ group_idempotency() {
   note "  operator log lines in the window: $(grep -c . <<<"${logs}"), write lines (${W_DESC}): ${writes}"
   grep -iE 'created child|pruned child|deleted ingress object|status changed' <<<"${logs}" | head -20 | tee -a "${EV}"
   [[ "${writes}" -eq 0 ]]
-  check "AC 60" "the operator logs show no writes during the quiet period" $?
+  check "idempotency 60" "the operator logs show no writes during the quiet period" $?
 
-  note "## AC 61: restart the tenant operator on settled Tenants"
+  note "## idempotency 61: restart the tenant operator on settled Tenants"
   before="$(for t in "${T1}" "${T2}"; do snapshot "${t}"; done)"
   old_pod="$(operator_pod)"
   restarts0="$(operator_restarts)"
@@ -1156,12 +1149,12 @@ group_idempotency() {
   note "\$ diff <(snapshot before) <(snapshot after restart)"
   diff <(echo "${before}") <(echo "${now}") | tee -a "${EV}"
   [[ -z "${changed}" && "${new_pod}" != "${old_pod}" ]]
-  check "AC 61" "no resourceVersion changed in the ${RESTART_SETTLE}s after the operator restart" $?
+  check "idempotency 61" "no resourceVersion changed in the ${RESTART_SETTLE}s after the operator restart" $?
   return 0
 }
 
 group_isolation() {
-  ev_open 46-isolation.txt "Tenant isolation (AC 65)"
+  ev_open 46-isolation.txt "Tenant isolation (isolation 65)"
   ensure_ready "${T1}" "${T2}" || { check "setup" "both Tenants Ready" 1; return 0; }
   note "PROBE_PY (run with python3 -c, argv host port mode):"
   note "${PROBE_PY}"
@@ -1170,20 +1163,20 @@ group_isolation() {
     read -r from to <<<"${pair}"
     out="$(cmd "k -n tenant-${from} exec deploy/workspace -- python3 -c \"\$PROBE_PY\" auth.tenant-${from}.svc.cluster.local 8443 tcp")"
     [[ "${out}" == *TCP_CONNECTED* ]]
-    check "AC 65" "control: tenant-${from} reaches its own auth:8443" $? "${out##*$'\n'}"
+    check "isolation 65" "control: tenant-${from} reaches its own auth:8443" $? "${out##*$'\n'}"
     out="$(cmd "k -n tenant-${from} exec deploy/workspace -- python3 -c \"\$PROBE_PY\" auth.tenant-${to}.svc.cluster.local 8443 tcp")"
     [[ "${out}" == *TCP_TIMEOUT* ]]
-    check "AC 65" "tenant-${from} to auth.tenant-${to}:8443 times out" $? "${out##*$'\n'}"
+    check "isolation 65" "tenant-${from} to auth.tenant-${to}:8443 times out" $? "${out##*$'\n'}"
     out="$(cmd "k -n tenant-${from} get networkpolicies -o json | jq '[..|strings|select(test(\"tenant-${to}|^${to}\$\"))]|length'")"
     [[ "${out##*$'\n'}" == 0 ]]
-    check "AC 65" "no NetworkPolicy in tenant-${from} names ${to}" $?
+    check "isolation 65" "no NetworkPolicy in tenant-${from} names ${to}" $?
   done
   cmd "k -n tenant-${T1} get networkpolicies"
   return 0
 }
 
 group_plan() {
-  ev_open 47-plan-update.txt "Plan update free to subscription (AC 54)"
+  ev_open 47-plan-update.txt "Plan update free to subscription (plan 54)"
   ensure_ready "${T1}" || { check "setup" "Tenant ${T1} Ready" 1; return 0; }
   ensure_video "${T1}" on
   load_blueprints
@@ -1200,22 +1193,22 @@ group_plan() {
   cmd "k patch tenant ${T1} --type=merge -p '{\"spec\":{\"plan\":\"subscription\"}}'"
   wait_until 120 "ExtendedNamespace ${T1} plan subscription" \
     track bash -c "[[ \"\$(kubectl --context ${CONTEXT} get extendednamespace ${T1} -o jsonpath='{.spec.plan}')\" == subscription ]]"
-  check "AC 54" "ExtendedNamespace ${T1} has spec.plan: subscription" $?
+  check "plan 54" "ExtendedNamespace ${T1} has spec.plan: subscription" $?
   wait_until "${READY_TIMEOUT}" "Tenant ${T1} Ready on subscription" track tenant_ready "${T1}"
-  check "AC 54" "Tenant ${T1} returns to TenantReady=True" $?
-  phases_check "AC 54"
+  check "plan 54" "Tenant ${T1} returns to TenantReady=True" $?
+  phases_check "plan 54"
   note "## after"
   got="$(cmd "k get namespace ${ns} -o jsonpath='{.metadata.labels.tlm\\.quantaspace\\.com/plan}'")"
   [[ "${got##*$'\n'}" == subscription ]]
-  check "AC 54" "namespace label tlm.quantaspace.com/plan=subscription" $?
+  check "plan 54" "namespace label tlm.quantaspace.com/plan=subscription" $?
   got="$(cmd "k -n ${ns} get resourcequota tenant-quota -o json | jq -cS '.spec.hard'")"
   want='{"limits.cpu":"6","limits.memory":"8Gi","persistentvolumeclaims":"3","pods":"30","requests.cpu":"2","requests.memory":"4Gi","requests.storage":"10Gi","services.loadbalancers":"0","services.nodeports":"0"}'
   [[ "${got##*$'\n'}" == "${want}" ]]
-  check "AC 54" "ResourceQuota matches the subscription row (D21, D29)" $? "want ${want}"
+  check "plan 54" "ResourceQuota matches the subscription plan" $? "want ${want}"
   got="$(cmd "k -n ${ns} get limitrange tenant-limits -o json | jq -cS '.spec.limits[0]|{default,defaultRequest,max}'")"
   want='{"default":{"cpu":"500m","memory":"256Mi"},"defaultRequest":{"cpu":"50m","memory":"64Mi"},"max":{"cpu":"1","memory":"1Gi"}}'
   [[ "${got##*$'\n'}" == "${want}" ]]
-  check "AC 54" "LimitRange matches the subscription row (D25, D29)" $? "want ${want}"
+  check "plan 54" "LimitRange matches the subscription plan" $? "want ${want}"
   note "## child specs against the nexus goldens (<bp>-subscription-video.yaml, tenantName ${T1}, maxParticipants 80)"
   for bp in $(printf '%s\n' "${!BP_RESOURCE[@]}" | sort); do
     golden="${NEXUS_DIR}/tests/blueprints/golden/${bp}-subscription-video.yaml"
@@ -1224,13 +1217,13 @@ group_plan() {
       jq -cS --arg t "${T1}" '.tenantName=$t|if has("maxParticipants") then .maxParticipants=80 else . end')"
     got="$(cmd "k -n ${ns} get ${BP_RESOURCE[${bp}]} ${bp} -o json | jq -cS .spec")"
     [[ "${got##*$'\n'}" == "${want}" ]]
-    check "AC 54" "${bp} spec equals the subscription golden" $? "want ${want}"
+    check "plan 54" "${bp} spec equals the subscription golden" $? "want ${want}"
   done
   return 0
 }
 
 group_catalog() {
-  ev_open 48-catalog-reactions.txt "Blueprint and feature changes reach every Tenant, without disrupting traffic (AC 55, 56, 57, 72)"
+  ev_open 48-catalog-reactions.txt "Blueprint and feature changes reach every Tenant, without disrupting traffic (catalog 55, 56, 57, 72)"
   ensure_ready "${T1}" "${T2}" || { check "setup" "both Tenants Ready" 1; return 0; }
   ensure_video "${T1}" on
   extract_ca
@@ -1238,7 +1231,7 @@ group_catalog() {
   local res="${BP_RESOURCE[notification]:-}" t lit="mail.e2e.example.test"
   [[ -n "${res}" ]] || { check "setup" "notification blueprint present" 1; return 0; }
 
-  note "## AC 55: delete the notification blueprint, then re-apply it"
+  note "## catalog 55: delete the notification blueprint, then re-apply it"
   PHASES=""
   cmd "k delete serviceblueprint notification"
   for t in "${T1}" "${T2}"; do
@@ -1246,7 +1239,7 @@ group_catalog() {
       [[ -z \"\$(kubectl --context ${CONTEXT} -n tenant-${t} get ${res} -o name)\" ]] &&
       kubectl --context ${CONTEXT} get tenant ${t} -o json | jq -e '([.status.conditions[]?|select(.type==\"NotificationServiceReady\")]|length==0) and ([.status.services[]?|select(.name==\"notification\")]|length==0)' >/dev/null &&
       kubectl --context ${CONTEXT} get extendednamespace ${t} -o json | jq -e '(.spec.services|index(\"notification\"))==null' >/dev/null"
-    check "AC 55" "${t}: NotificationService, its condition, its services[] entry and its ENS entry are gone" $?
+    check "catalog 55" "${t}: NotificationService, its condition, its services[] entry and its ENS entry are gone" $?
     cmd "k -n tenant-${t} get ${res}; k get tenant ${t} -o jsonpath='{.status.conditions[*].type}{\"\\n\"}'; k get extendednamespace ${t} -o jsonpath='{.spec.services}{\"\\n\"}'"
   done
   cmd "k apply --server-side --field-manager=tlm-e2e -f ${NEXUS_DIR}/blueprints/notification.yaml"
@@ -1256,23 +1249,23 @@ group_catalog() {
       kubectl --context ${CONTEXT} get extendednamespace ${t} -o json | jq -e '(.spec.services|index(\"notification\"))!=null' >/dev/null"
     wait_until "${READY_TIMEOUT}" "Tenant ${t} Ready" track tenant_ready "${t}"
     tenant_json "${t}" | jq -e '([.status.conditions[]|select(.type=="NotificationServiceReady" and .status=="True")]|length==1) and ([.status.services[]|select(.name=="notification")]|length==1)' >/dev/null
-    check "AC 55" "${t}: NotificationService, NotificationServiceReady=True and its services[] entry are back" $?
+    check "catalog 55" "${t}: NotificationService, NotificationServiceReady=True and its services[] entry are back" $?
   done
-  phases_check "AC 55"
+  phases_check "catalog 55"
 
-  note "## AC 56: disabling video-calls removes its HTTPRoute, rules and BackendTLSPolicy"
+  note "## catalog 56: disabling video-calls removes its HTTPRoute, rules and BackendTLSPolicy"
   local probe_file="${TMP}/prober.txt" n_total n_bad n_503 san_before san_after moved
   ensure_video "${T1}" on
   cmd "route_rules_table ${T1}"
   cmd "k patch tenant ${T1} --type=merge --patch-file hack/e2e/patch-video-off.yaml"
   wait_until 300 "the video-calls route and policy gone" video_ingress_gone "${T1}"
-  check "AC 56" "disabled: no HTTPRoute, route rule or BackendTLSPolicy for video-calls" $?
+  check "catalog 56" "disabled: no HTTPRoute, route rule or BackendTLSPolicy for video-calls" $?
   cmd "route_rules_table ${T1}"
   wait_until 90 "POST /rooms to give 404" gw_is "${T1}" POST /rooms 404
-  expect_envoy_404 "AC 56" "${T1}" POST /rooms
+  expect_envoy_404 "catalog 56" "${T1}" POST /rooms
   wait_until "${READY_TIMEOUT}" "Tenant ${T1} Ready without video" tenant_ready "${T1}"
 
-  note "## AC 72: enable then disable video-calls on Ready ${T1} (plan $(tenant_json "${T1}" | jq -r .spec.plan)) under live traffic"
+  note "## catalog 72: enable then disable video-calls on Ready ${T1} (plan $(tenant_json "${T1}" | jq -r .spec.plan)) under live traffic"
   printf '$ %s\n' "san_failures ${T1}   # envoy_cluster_ssl_fail_verify_san per httproute/tenant-${T1}/ cluster, summed over the proxy pods" >>"${EV}"
   san_before="$(san_failures "${T1}")"
   note "${san_before}"
@@ -1281,9 +1274,9 @@ group_catalog() {
   cmd "k patch tenant ${T1} --type=merge --patch-file hack/e2e/patch-video-on.yaml"
   wait_until "${READY_TIMEOUT}" "Tenant ${T1} Ready with video" tenant_ready "${T1}"
   route_has_backend "${T1}" video-calls && btp_exists "${T1}" video-calls
-  check "AC 56" "re-enabled: the video-calls HTTPRoute, its rules and its BackendTLSPolicy are back" $?
+  check "catalog 56" "re-enabled: the video-calls HTTPRoute, its rules and its BackendTLSPolicy are back" $?
   cmd "route_rules_table ${T1}"
-  expect_answer_stable "AC 56" "${T1}" POST /rooms video-calls
+  expect_answer_stable "catalog 56" "${T1}" POST /rooms video-calls
   cmd "k patch tenant ${T1} --type=merge --patch-file hack/e2e/patch-video-off.yaml"
   wait_until 300 "the video-calls route and policy gone" video_ingress_gone "${T1}"
   wait_until "${READY_TIMEOUT}" "Tenant ${T1} Ready without video" tenant_ready "${T1}"
@@ -1294,38 +1287,38 @@ group_catalog() {
   note "  live traffic during the change: ${n_total} requests, ${n_bad} wrong answers, ${n_503} of them 503"
   grep -vE 'want=([^ ]+) got=\1$' "${probe_file}" | head -20 | tee -a "${EV}"
   [[ "${n_total}" -gt 0 && "${n_bad}" -eq 0 ]]
-  check "AC 72" "every /login and /members answer during enable and disable was route_want's ($(route_want POST /login auth), $(route_want GET /members workspace); zero 503s)" $?
+  check "catalog 72" "every /login and /members answer during enable and disable was route_want's ($(route_want POST /login auth), $(route_want GET /members workspace); zero 503s)" $?
   printf '$ %s\n' "san_failures ${T1}" >>"${EV}"
   san_after="$(san_failures "${T1}")"
   note "${san_after}"
   # A cluster that exists after the change must have the same count as before (0 for a new one).
   moved="$(join -a 2 -e 0 -o 0,1.2,2.2 <(echo "${san_before}") <(echo "${san_after}") | awk 'NF == 3 && $2 != $3')"
   [[ -n "${san_after}" && -z "${moved}" ]]
-  check "AC 72" "envoy_cluster_ssl_fail_verify_san did not move for any httproute/tenant-${T1}/ cluster" $? "${moved//$'\n'/; }"
+  check "catalog 72" "envoy_cluster_ssl_fail_verify_san did not move for any httproute/tenant-${T1}/ cluster" $? "${moved//$'\n'/; }"
   note "  video-calls stays disabled on ${T1} from here on."
 
-  note "## AC 57: a literal added to notification's valueMapping reaches every Tenant's CR"
+  note "## catalog 57: a literal added to notification's valueMapping reaches every Tenant's CR"
   PHASES=""
   cmd "k patch serviceblueprint notification --type=json -p '[{\"op\":\"add\",\"path\":\"/spec/valueMapping/smtp.host\",\"value\":\"${lit}\"}]'"
   for t in "${T1}" "${T2}"; do
     wait_until 120 "${t} NotificationService smtp.host=${lit}" track bash -c \
       "[[ \"\$(kubectl --context ${CONTEXT} -n tenant-${t} get ${res} notification -o jsonpath='{.spec.smtp.host}')\" == ${lit} ]]"
-    check "AC 57" "${t}: NotificationService spec.smtp.host is ${lit}" $?
+    check "catalog 57" "${t}: NotificationService spec.smtp.host is ${lit}" $?
     cmd "k -n tenant-${t} get ${res} notification -o jsonpath='{.spec}{\"\\n\"}'"
   done
   cmd "k patch serviceblueprint notification --type=json -p '[{\"op\":\"remove\",\"path\":\"/spec/valueMapping/smtp.host\"}]'"
   for t in "${T1}" "${T2}"; do
     wait_until 120 "${t} smtp.host removed" track bash -c \
       "[[ -z \"\$(kubectl --context ${CONTEXT} -n tenant-${t} get ${res} notification -o jsonpath='{.spec.smtp.host}')\" ]]"
-    check "AC 57" "${t}: removing the literal removes it from the CR (SSA owns the field)" $?
+    check "catalog 57" "${t}: removing the literal removes it from the CR (SSA owns the field)" $?
     wait_until "${READY_TIMEOUT}" "Tenant ${t} Ready" track tenant_ready "${t}"
   done
-  phases_check "AC 57"
+  phases_check "catalog 57"
   return 0
 }
 
 group_drift() {
-  ev_open 49-drift.txt "Drift correction (AC 58)"
+  ev_open 49-drift.txt "Drift correction (drift 58)"
   ensure_ready "${T1}" || { check "setup" "Tenant ${T1} Ready" 1; return 0; }
   load_blueprints
   local ns="tenant-${T1}" res uid want
@@ -1334,7 +1327,7 @@ group_drift() {
   cmd "k -n ${ns} delete ${res} notification --wait=false"
   wait_until 300 "NotificationService recreated with a new uid" bash -c \
     "u=\$(kubectl --context ${CONTEXT} -n ${ns} get ${res} notification -o jsonpath='{.metadata.uid}' 2>/dev/null); [[ -n \"\$u\" && \"\$u\" != ${uid} ]]"
-  check "AC 58" "a hand-deleted NotificationService is recreated" $? "old uid ${uid}"
+  check "drift 58" "a hand-deleted NotificationService is recreated" $? "old uid ${uid}"
   cmd "k -n ${ns} get ${res} notification -o jsonpath='{.metadata.uid} {.metadata.creationTimestamp}{\"\\n\"}'"
   wait_until "${READY_TIMEOUT}" "Tenant ${T1} Ready" tenant_ready "${T1}"
 
@@ -1344,22 +1337,22 @@ group_drift() {
   wait_until 120 "replicaCount back to ${want}" bash -c \
     "[[ \"\$(kubectl --context ${CONTEXT} -n ${ns} get ${res} workspace -o jsonpath='{.spec.replicaCount}')\" == ${want} ]]"
   local ok=$?
-  check "AC 58" "a hand edit of WorkspaceService replicaCount ($((want + 1))) is reverted to ${want}" "${ok}"
+  check "drift 58" "a hand edit of WorkspaceService replicaCount ($((want + 1))) is reverted to ${want}" "${ok}"
   cmd "k -n ${ns} get ${res} workspace -o jsonpath='{.spec.replicaCount}{\"\\n\"}'"
   wait_until "${READY_TIMEOUT}" "Tenant ${T1} Ready" tenant_ready "${T1}"
   return 0
 }
 
-# AC 18 and 29 with the hack/e2e test blueprints, on the free Tenant T2. Every test blueprint is removed again.
+# testblueprints 18 and 29 with the hack/e2e test blueprints, on the free Tenant T2. Every test blueprint is removed again.
 group_testblueprints() {
-  ev_open 50-test-blueprints.txt "Eligibility, tenantSelector, unknown target kind and dependsOn cycle with test blueprints (AC 18, 29, 30)"
+  ev_open 50-test-blueprints.txt "Eligibility, tenantSelector, unknown target kind and dependsOn cycle with test blueprints (testblueprints 18, 29, 30)"
   ensure_ready "${T2}" || { check "setup" "Tenant ${T2} Ready" 1; return 0; }
   local c_sub=E2eSubscriptionOnlyServiceReady c_sel=E2eSelectedServiceReady out r0 r1
   has_cond() { tenant_json "$1" | jq -e --arg c "$2" '[.status.conditions[]?|select(.type==$c)]|length==1' >/dev/null; }
   no_cond() { ! has_cond "$@"; }
   local r_tb
   r_tb="$(operator_restarts)"
-  note "## AC 18"
+  note "## testblueprints 18"
   (cd "${ROOT}" && cmd "k apply --server-side --field-manager=tlm-e2e -f hack/e2e/blueprint-subscription-only.yaml -f hack/e2e/blueprint-tenant-selector.yaml")
   note "  watching ${T2} for 30s: neither test blueprint may produce a condition"
   local end=$((SECONDS + 30)) appeared=""
@@ -1370,30 +1363,30 @@ group_testblueprints() {
     sleep "${POLL}"
   done
   [[ -z "${appeared}" ]]
-  check "AC 18" "free ${T2} without the label: no condition for e2e-subscription-only or e2e-selected" $? "${appeared}"
+  check "testblueprints 18" "free ${T2} without the label: no condition for e2e-subscription-only or e2e-selected" $? "${appeared}"
   cmd "k label tenant ${T2} e2e.tlm.quantaspace.com/selected=true"
   wait_until 120 "${c_sel} on ${T2}" has_cond "${T2}" "${c_sel}"
-  check "AC 18" "with the label, e2e-selected applies (${c_sel} present)" $?
+  check "testblueprints 18" "with the label, e2e-selected applies (${c_sel} present)" $?
   cmd "k get tenant ${T2} -o json | jq -c '.status.conditions[]|select(.type==\"${c_sel}\" or .type==\"${c_sub}\")|{type,status,reason,message}'"
   wait_until 60 "${c_sel} to report TargetKindNotServed" bash -c "kubectl --context ${CONTEXT} get tenant ${T2} -o json |
     jq -e '[.status.conditions[]|select(.type==\"${c_sel}\" and .status==\"False\" and .reason==\"TargetKindNotServed\" and (.message|contains(\"E2eWidget\")))]|length==1' >/dev/null"
-  check "AC 30" "e2e-selected (target kind E2eWidget has no CRD): ${c_sel}=False, reason TargetKindNotServed, message names E2eWidget" $?
+  check "testblueprints 30" "e2e-selected (target kind E2eWidget has no CRD): ${c_sel}=False, reason TargetKindNotServed, message names E2eWidget" $?
   tenant_json "${T2}" | jq -e --arg c "${c_sel}" '[.status.conditions[]|select((.type|endswith("ServiceReady")) and .type!=$c and .status!="True")]|length==0' >/dev/null
-  check "AC 30" "every other <Blueprint>ServiceReady on ${T2} stays True while the unknown kind is reported" $?
+  check "testblueprints 30" "every other <Blueprint>ServiceReady on ${T2} stays True while the unknown kind is reported" $?
   [[ "$(operator_restarts)" == "${r_tb}" ]]
-  check "AC 30" "the operator pod did not restart" $?
+  check "testblueprints 30" "the operator pod did not restart" $?
   out="$(cmd "k get extendednamespace ${T2} -o jsonpath='{.spec.services}'")"
   [[ "${out}" == *e2e-selected* && "${out}" != *e2e-subscription-only* ]]
-  check "AC 18" "ENS spec.services lists e2e-selected and not e2e-subscription-only" $?
+  check "testblueprints 18" "ENS spec.services lists e2e-selected and not e2e-subscription-only" $?
   no_cond "${T2}" "${c_sub}"
-  check "AC 18" "the subscription-only blueprint still has no condition on free ${T2}" $?
+  check "testblueprints 18" "the subscription-only blueprint still has no condition on free ${T2}" $?
   cmd "k label tenant ${T2} e2e.tlm.quantaspace.com/selected-"
   wait_until 120 "${c_sel} removed" no_cond "${T2}" "${c_sel}"
-  check "AC 18" "removing the label removes ${c_sel}" $?
+  check "testblueprints 18" "removing the label removes ${c_sel}" $?
   cmd "k delete serviceblueprint e2e-subscription-only e2e-selected"
   wait_until "${READY_TIMEOUT}" "Tenant ${T2} Ready" tenant_ready "${T2}"
 
-  note "## AC 29"
+  note "## testblueprints 29"
   r0="$(operator_restarts)"
   (cd "${ROOT}" && cmd "k apply --server-side --field-manager=tlm-e2e -f hack/e2e/blueprint-cycle.yaml")
   cycle_reported() {
@@ -1401,27 +1394,27 @@ group_testblueprints() {
       and .status=="False" and .reason=="DependencyCycle" and (.message|contains("e2e-cycle-a") and contains("e2e-cycle-b")))]|length==2' >/dev/null
   }
   wait_until 120 "DependencyCycle on both members" cycle_reported
-  check "AC 29" "both cycle members show False/DependencyCycle naming both blueprints" $?
+  check "testblueprints 29" "both cycle members show False/DependencyCycle naming both blueprints" $?
   cmd "k get tenant ${T2} -o json | jq -c '.status.conditions[]|select(.type|test(\"E2eCycle|TenantReady\"))|{type,status,reason,message}'"
   [[ "$(cond "${T2}" TenantReady status)" == False ]]
-  check "AC 29" "TenantReady is False while the cycle exists" $?
+  check "testblueprints 29" "TenantReady is False while the cycle exists" $?
   note "  watching the operator pod's restartCount for 60s"
   end=$((SECONDS + 60))
   while ((SECONDS < end)); do sleep 10; [[ "$(operator_restarts)" == "${r0}" ]] || break; done
   r1="$(operator_restarts)"
   [[ "${r1}" == "${r0}" ]]
-  check "AC 29" "the operator pod's restartCount did not change" $? "${r0} -> ${r1}"
+  check "testblueprints 29" "the operator pod's restartCount did not change" $? "${r0} -> ${r1}"
   printf '$ %s\n' "k -n ${OP_NS} logs deploy/${OP_DEPLOY} --since=90s | grep -i cycle | tail -20" >>"${EV}"
   k -n "${OP_NS}" logs deploy/"${OP_DEPLOY}" --since=90s 2>&1 | grep -i cycle | tail -20 | tee -a "${EV}"
   note "  cycle log lines in the last 90s: $(k -n "${OP_NS}" logs deploy/"${OP_DEPLOY}" --since=90s 2>&1 | grep -ci cycle) (backoff keeps this small; a hot loop gives thousands)"
   cmd "k delete serviceblueprint e2e-cycle-a e2e-cycle-b"
   wait_until "${READY_TIMEOUT}" "Tenant ${T2} recovers to Ready" tenant_ready "${T2}"
-  check "AC 29" "removing the cycle lets ${T2} recover to TenantReady=True" $?
+  check "testblueprints 29" "removing the cycle lets ${T2} recover to TenantReady=True" $?
   return 0
 }
 
 group_deletion() {
-  ev_open 51-deletion.txt "Deletion by owner references (AC 62, 63, 64)"
+  ev_open 51-deletion.txt "Deletion by owner references (deletion 62, 63, 64)"
   ensure_ready "${T1}" "${T2}" || { check "setup" "both Tenants Ready" 1; return 0; }
   load_blueprints
   local t out inv_before snap1 t0
@@ -1429,11 +1422,11 @@ group_deletion() {
     out="$(quiet "k get tenant ${t} -o json | jq -c '.metadata.finalizers // []'")"
     note "  ${out}"
     [[ "${out}" == '["tlm.quantaspace.com/cleanup"]' ]]
-    check "AC 62" "Tenant ${t} has exactly one finalizer, the operator's tlm.quantaspace.com/cleanup (milestone 9)" $? "${out}"
+    check "deletion 62" "Tenant ${t} has exactly one finalizer, the operator's tlm.quantaspace.com/cleanup" $? "${out}"
   done
   inv_before="$(inventory "${T2}")"
   snap1="$(snapshot "${T1}")"
-  note "## AC 63: delete Tenant ${T2}"
+  note "## deletion 63: delete Tenant ${T2}"
   cmd "k get extendednamespace ${T2}; k -n tenant-${T2} get httproutes,backendtlspolicies,deploy,sts"
   t0=${SECONDS}
   cmd "k delete tenant ${T2} --wait=false"
@@ -1442,50 +1435,50 @@ group_deletion() {
   local rc=$?
   note "  ${T2} cleaned up in $((SECONDS - t0))s"
   [[ "${rc}" -eq 0 && $((SECONDS - t0)) -le 300 ]] && ! k get namespace "tenant-${T2}" >/dev/null 2>&1
-  check "AC 63" "ExtendedNamespace ${T2} and namespace tenant-${T2} are gone within 300s" $?
+  check "deletion 63" "ExtendedNamespace ${T2} and namespace tenant-${T2} are gone within 300s" $?
   out="$(cmd "k get namespaces,extendednamespaces --no-headers 2>&1 | grep -E 'Terminating|${T2}' || true")"
   [[ -z "$(grep -vE '^\$ ' <<<"${out}")" ]]
-  check "AC 63" "nothing of ${T2} is left or stuck in Terminating" $?
+  check "deletion 63" "nothing of ${T2} is left or stuck in Terminating" $?
 
-  note "## AC 64: ${T1} is untouched and Ready"
+  note "## deletion 64: ${T1} is untouched and Ready"
   [[ "$(snapshot "${T1}")" == "${snap1}" ]] && tenant_ready "${T1}"
-  check "AC 64" "${T1}'s resourceVersions are unchanged and it is still Ready" $?
+  check "deletion 64" "${T1}'s resourceVersions are unchanged and it is still Ready" $?
 
-  ev_open 52-restart-mid-provisioning.txt "Recreate the deleted Tenant, restarting the operator mid-provisioning (AC 59, 64)"
+  ev_open 52-restart-mid-provisioning.txt "Recreate the deleted Tenant, restarting the operator mid-provisioning (deletion 59, 64)"
   cmd "k wait --for=delete tenant/${T2} --timeout=60s"   # the finalizer goes after the namespace: recreate only once it is gone
   (cd "${ROOT}" && apply_tenant hack/e2e/tenant-bravo.yaml)
   wait_until 300 "NamespaceReady on ${T2}" bash -c "kubectl --context ${CONTEXT} get tenant ${T2} -o json | jq -e '[.status.conditions[]?|select(.type==\"NamespaceReady\" and .status==\"True\")]|length==1' >/dev/null"
   if tenant_ready "${T2}"; then
-    check "AC 59" "the restart happens mid-provisioning (Tenant not yet Ready)" 1 "the Tenant was already Ready"
+    check "deletion 59" "the restart happens mid-provisioning (Tenant not yet Ready)" 1 "the Tenant was already Ready"
   else
-    check "AC 59" "the restart happens mid-provisioning (Tenant not yet Ready)" 0 "$(tenant_json "${T2}" | jq -r '[.status.conditions[]|select(.status=="True")|.type]|join(",")') True so far"
+    check "deletion 59" "the restart happens mid-provisioning (Tenant not yet Ready)" 0 "$(tenant_json "${T2}" | jq -r '[.status.conditions[]|select(.status=="True")|.type]|join(",")') True so far"
   fi
   save_operator_log
   cmd "k -n ${OP_NS} delete pod -l ${OP_SELECTOR} --wait=true"
   wait_until 180 "the tenant operator Available" operator_available
   wait_until "${READY_TIMEOUT}" "Tenant ${T2} Ready again" tenant_ready "${T2}"
-  check "AC 64" "the recreated Tenant ${T2} provisions to Ready" $?
+  check "deletion 64" "the recreated Tenant ${T2} provisions to Ready" $?
   local inv_after
   inv_after="$(inventory "${T2}")"
   note "\$ diff <(inventory before deletion) <(inventory after recreate and restart)"
   diff <(echo "${inv_before}") <(echo "${inv_after}") | tee -a "${EV}"
   [[ "${inv_before}" == "${inv_after}" ]]
   local ok=$?
-  check "AC 59" "same objects and specs as the first provisioning, no duplicates ($(wc -l <<<"${inv_after}") objects)" "${ok}"
+  check "deletion 59" "same objects and specs as the first provisioning, no duplicates ($(wc -l <<<"${inv_after}") objects)" "${ok}"
   out="$(k get extendednamespace -l "tlm.quantaspace.com/tenant=${T2}" -o name | wc -l)"
   [[ "${out}" -eq 1 ]]
-  check "AC 59" "exactly one ExtendedNamespace for ${T2}" $? "${out}"
+  check "deletion 59" "exactly one ExtendedNamespace for ${T2}" $? "${out}"
   return 0
 }
 
 # ---------------------------------------------------------------------------------------------------
 # Summary
 
-# AC 8: the tenant operator's log over the whole run, saved as 53-operator.log next to the evidence.
+# log 8: the tenant operator's log over the whole run, saved as 53-operator.log next to the evidence.
 operator_log_report() {
-  ev_open 53-operator-log.txt "Tenant operator log over the run (AC 8)"
+  ev_open 53-operator-log.txt "Tenant operator log over the run (log 8)"
   save_operator_log
-  local raw="${EVIDENCE_DIR}/53-operator.log" n not_json no_tenant ac8 spec hits
+  local raw="${EVIDENCE_DIR}/53-operator.log" n not_json no_tenant spec hits
   cp "${OPLOG}" "${raw}" 2>/dev/null || : >"${raw}"
   n="$(grep -c . "${raw}")"
   note "collected ${n} lines from pods:${SAVED_PODS}(since ${RUN_START_TS}) into 53-operator.log"
@@ -1493,29 +1486,29 @@ operator_log_report() {
   not_json="$(jq -R -r '. as $l | try (fromjson|empty) catch $l' "${raw}" | grep -c .)"
   note "  ${not_json}"
   [[ "${n}" -gt 0 && "${not_json}" -eq 0 ]]
-  check "AC 8" "every operator log line is structured JSON (${n} lines)" $? "${not_json} unstructured; see 53-operator.log"
+  check "log 8" "every operator log line is structured JSON (${n} lines)" $? "${not_json} unstructured; see 53-operator.log"
   printf '$ %s\n' "jq -R -c 'fromjson? | select(has(\"reconcileID\") and ((.tenant // \"\") == \"\")) | {ts, msg}' 53-operator.log" >>"${EV}"
   no_tenant="$(jq -R -c 'fromjson? | select(has("reconcileID") and ((.tenant // "") == "")) | {ts, msg}' "${raw}")"
   head -20 <<<"${no_tenant}" | tee -a "${EV}"
   note "  reconcile lines: $(jq -R -c 'fromjson? | select(has("reconcileID"))' "${raw}" | grep -c .), without a tenant field: $(grep -c . <<<"${no_tenant}")"
   [[ -z "${no_tenant}" ]]
-  check "AC 8" "every reconcile line (one with a reconcileID) carries tenant" $?
+  check "log 8" "every reconcile line (one with a reconcileID) carries tenant" $?
   printf '$ %s\n' "grep -ciE 'password|token|BEGIN .*PRIVATE' 53-operator.log" >>"${EV}"
-  ac8="$(grep -ciE 'password|token|BEGIN .*PRIVATE' "${raw}")"
-  note "  ${ac8}"
-  [[ "${ac8}" -eq 0 ]]
-  check "AC 8" "the AC 8 grep over the full log returns nothing" $?
+  hits="$(grep -ciE 'password|token|BEGIN .*PRIVATE' "${raw}")"
+  note "  ${hits}"
+  [[ "${hits}" -eq 0 ]]
+  check "log 8" "the password, token and private key grep over the full log finds nothing" $?
   # Spec values and manifest text: YAML or JSON object keys from a child spec, a release manifest, or a Kind line.
   printf '$ %s\n' "grep -nE '\"spec\":|apiVersion:|^---\$|kind: [A-Z]|replicaCount|maxParticipants|podDisruptionBudget|autoscaling|existingSecret|tenantName' 53-operator.log | cut -d: -f1" >>"${EV}"
   spec="$(grep -nE '"spec":|apiVersion:|^---$|kind: [A-Z]|replicaCount|maxParticipants|podDisruptionBudget|autoscaling|existingSecret|tenantName' "${raw}" | cut -d: -f1 | tr '\n' ' ')"
   note "  lines: ${spec:-none}"
   [[ -z "${spec}" ]]
-  check "AC 8" "the log holds no spec values or manifest text" $?
+  check "log 8" "the log holds no spec values or manifest text" $?
   printf '$ %s\n' "secret_scan 53-operator.log   # file:line of secret-looking content, never the line" >>"${EV}"
   hits="$(secret_scan "${raw}" | tr '\n' ' ')"
   note "  ${hits:-none}"
   [[ -z "${hits}" ]]
-  check "AC 8" "the secret pattern scan finds nothing in the log" $?
+  check "log 8" "the secret pattern scan finds nothing in the log" $?
 }
 
 summary() {
@@ -1531,7 +1524,7 @@ summary() {
   note "  ${hits:-none}"
   [[ -z "${hits}" ]]
   check "hygiene" "no email address or admin name (${PII_NAMES}) in any evidence file the e2e writes (40 to 89)" $?
-  m08_summary_checks
+  bs_summary_checks
   note ""
   note "file | PASS | FAIL"
   for f in "${FILES[@]}"; do
@@ -1617,7 +1610,7 @@ self_test() {
   t "secret_scan on the certwatcher's key file path" fail test -n "$(secret_scan "${h}.path")"
   t "secret_scan on a base64 key value" pass test -n "$(secret_scan "${h}.b64")"
   # A JSON error code and prose before a status code are not credentials; real password shapes still are.
-  printf '%s\n' 'PASS [AC 24] POST /setup with a 5-byte password: 400 {"error":"weak_password"} -- 400 {"error":"weak_password"}' >"${h}.weak"
+  printf '%s\n' 'PASS [bootstrap 24] POST /setup with a 5-byte password: 400 {"error":"weak_password"} -- 400 {"error":"weak_password"}' >"${h}.weak"
   printf '%s\n' '{"error":"weak_password"}' 'reason: weak_password' 'password: <5' >"${h}.code"
   t "secret_scan: a PASS line with 400 weak_password" fail test -n "$(secret_scan "${h}.weak")"
   t "secret_scan: weak_password as a JSON error code or reason" fail test -n "$(secret_scan "${h}.code")"
@@ -1628,7 +1621,7 @@ self_test() {
   t "secret_scan: a PGPASSWORD assignment" pass test -n "$(secret_scan "${h}.pwenv")"
   t "secret_scan: a quoted password assignment" pass test -n "$(secret_scan "${h}.pwq")"
 
-  # AC 46, 52: the answer each routed case must get, and who wrote an answer (the X-Nexus-Service header).
+  # traffic 46, observability 52: the answer each routed case must get, and who wrote an answer (the X-Nexus-Service header).
   t "route_want: a JWT-protected path wants 401 from its service" pass test "$(route_want GET /channels workspace)" == 401/workspace
   t "route_want: the search path wants 401 from search" pass test "$(route_want GET '/search?q=hello' search)" == 401/search
   t "route_want: video's /rooms wants 401 from video-calls" pass test "$(route_want POST /rooms video-calls)" == 401/video-calls
@@ -1657,47 +1650,47 @@ self_test() {
     {"metadata":{"name":"d"},"status":{"phase":"Pending"}}]}'
   t "JQ_READY_PODS: only the Ready, Running, not deleted pod" pass test "$(jq -r "${JQ_READY_PODS}" <<<"${pj}" | tr '\n' ' ')" == "a "
 
-  # The state group's jq rules (AC 6, 12, 13, 35, 36, 38) on inline fixtures, each in both directions.
+  # The state group's jq rules (state 6, 12, 13, 35, 36, 38) on inline fixtures, each in both directions.
   local fx="${ROOT}/hack/e2e/selftest" want tenant ens
   want="$(printf '%s\n' "${FREE_SERVICES[@]}" | jq -R . | jq -sc .)"
-  t "AC 6: one Apply manager (plus Helm and status Updates)" pass jq -e --arg n auth "${JQ_SINGLE_APPLY}" "${fx}/managed-fields-good.json"
-  t "AC 6: a second Apply manager" fail jq -e --arg n auth "${JQ_SINGLE_APPLY}" "${fx}/managed-fields-two-apply.json"
-  t "AC 6: the only Apply is another manager" fail jq -e --arg n auth "${JQ_SINGLE_APPLY}" "${fx}/managed-fields-foreign.json"
+  t "state 6: one Apply manager (plus Helm and status Updates)" pass jq -e --arg n auth "${JQ_SINGLE_APPLY}" "${fx}/managed-fields-good.json"
+  t "state 6: a second Apply manager" fail jq -e --arg n auth "${JQ_SINGLE_APPLY}" "${fx}/managed-fields-two-apply.json"
+  t "state 6: the only Apply is another manager" fail jq -e --arg n auth "${JQ_SINGLE_APPLY}" "${fx}/managed-fields-foreign.json"
   ens="${fx}/extendednamespace.json"
-  t "AC 12: free spec with exactly the default services" pass jq -e --arg t acme --arg want "${want}" "${JQ_ENS_SPEC}" "${ens}"
-  t "AC 12: video-calls in the services" fail jq -e --arg t acme --arg want "${want}" "${JQ_ENS_SPEC}" <(jq '.spec.services+=["video-calls"]' "${ens}")
-  t "AC 12: plan subscription" fail jq -e --arg t acme --arg want "${want}" "${JQ_ENS_SPEC}" <(jq '.spec.plan="subscription"' "${ens}")
-  t "AC 12: another tenantName" fail jq -e --arg t bravo --arg want "${want}" "${JQ_ENS_SPEC}" "${ens}"
-  t "AC 13: controller owner reference to the Tenant" pass jq -e --arg t acme --arg uid U1 "${JQ_ENS_OWNER}" "${ens}"
-  t "AC 13: owner uid of another Tenant" fail jq -e --arg t acme --arg uid U2 "${JQ_ENS_OWNER}" "${ens}"
-  t "AC 13: owner reference without controller" fail jq -e --arg t acme --arg uid U1 "${JQ_ENS_OWNER}" <(jq '.metadata.ownerReferences[0].controller=false' "${ens}")
-  t "AC 35: Deployment auth gives its kind, ready and replicas" pass test "$(jq -r --arg b auth "${JQ_WORKLOAD}" "${fx}/workloads.json")" == "Deployment 2 2"
-  t "AC 35: StatefulSet redis without readyReplicas reads 0" pass test "$(jq -r --arg b redis "${JQ_WORKLOAD}" "${fx}/workloads.json")" == "StatefulSet 0 3"
-  t "AC 35: postgres has no workload (0/0)" pass test "$(jq -r --arg b postgres "${JQ_WORKLOAD}" "${fx}/workloads.json")" == "none 0 0"
-  t "AC 35: a 1/2 workload does not read as 2/2" fail test "$(jq -r --arg b messaging "${JQ_WORKLOAD}" "${fx}/workloads.json")" == "Deployment 2 2"
+  t "state 12: free spec with exactly the default services" pass jq -e --arg t acme --arg want "${want}" "${JQ_ENS_SPEC}" "${ens}"
+  t "state 12: video-calls in the services" fail jq -e --arg t acme --arg want "${want}" "${JQ_ENS_SPEC}" <(jq '.spec.services+=["video-calls"]' "${ens}")
+  t "state 12: plan subscription" fail jq -e --arg t acme --arg want "${want}" "${JQ_ENS_SPEC}" <(jq '.spec.plan="subscription"' "${ens}")
+  t "state 12: another tenantName" fail jq -e --arg t bravo --arg want "${want}" "${JQ_ENS_SPEC}" "${ens}"
+  t "state 13: controller owner reference to the Tenant" pass jq -e --arg t acme --arg uid U1 "${JQ_ENS_OWNER}" "${ens}"
+  t "state 13: owner uid of another Tenant" fail jq -e --arg t acme --arg uid U2 "${JQ_ENS_OWNER}" "${ens}"
+  t "state 13: owner reference without controller" fail jq -e --arg t acme --arg uid U1 "${JQ_ENS_OWNER}" <(jq '.metadata.ownerReferences[0].controller=false' "${ens}")
+  t "state 35: Deployment auth gives its kind, ready and replicas" pass test "$(jq -r --arg b auth "${JQ_WORKLOAD}" "${fx}/workloads.json")" == "Deployment 2 2"
+  t "state 35: StatefulSet redis without readyReplicas reads 0" pass test "$(jq -r --arg b redis "${JQ_WORKLOAD}" "${fx}/workloads.json")" == "StatefulSet 0 3"
+  t "state 35: postgres has no workload (0/0)" pass test "$(jq -r --arg b postgres "${JQ_WORKLOAD}" "${fx}/workloads.json")" == "none 0 0"
+  t "state 35: a 1/2 workload does not read as 2/2" fail test "$(jq -r --arg b messaging "${JQ_WORKLOAD}" "${fx}/workloads.json")" == "Deployment 2 2"
   tenant="${fx}/tenant-status.json"
-  t "AC 36: conditions current, with reasons and messages" pass jq -e "${JQ_CONDITIONS}" "${tenant}"
-  t "AC 36: a stale condition observedGeneration" fail jq -e "${JQ_CONDITIONS}" <(jq '.status.conditions[1].observedGeneration=2' "${tenant}")
-  t "AC 36: a stale status.observedGeneration" fail jq -e "${JQ_CONDITIONS}" <(jq '.status.observedGeneration=2' "${tenant}")
-  t "AC 36: an empty message" fail jq -e "${JQ_CONDITIONS}" <(jq '.status.conditions[0].message=""' "${tenant}")
-  t "AC 36: a missing reason" fail jq -e "${JQ_CONDITIONS}" <(jq 'del(.status.conditions[0].reason)' "${tenant}")
+  t "state 36: conditions current, with reasons and messages" pass jq -e "${JQ_CONDITIONS}" "${tenant}"
+  t "state 36: a stale condition observedGeneration" fail jq -e "${JQ_CONDITIONS}" <(jq '.status.conditions[1].observedGeneration=2' "${tenant}")
+  t "state 36: a stale status.observedGeneration" fail jq -e "${JQ_CONDITIONS}" <(jq '.status.observedGeneration=2' "${tenant}")
+  t "state 36: an empty message" fail jq -e "${JQ_CONDITIONS}" <(jq '.status.conditions[0].message=""' "${tenant}")
+  t "state 36: a missing reason" fail jq -e "${JQ_CONDITIONS}" <(jq 'del(.status.conditions[0].reason)' "${tenant}")
   local ap='.status.conditions+=[{"type":"AdminProvisioned","status":"True","reason":"AdminActivated","message":"m"}]'
-  t "AC 38: AdminProvisioned owned by onboarding" pass jq -e "${JQ_ADMIN_ONBOARDED}" <(jq "${ap}|.status.adminProvisioned=true" "${tenant}")
-  t "AC 38: WaitingForTenantReady, no flags yet" pass jq -e "${JQ_ADMIN_ONBOARDED}" <(jq '.status.conditions+=[{"type":"AdminProvisioned","status":"False","reason":"WaitingForTenantReady","message":"m"}]' "${tenant}")
-  t "AC 38: no AdminProvisioned condition" fail jq -e "${JQ_ADMIN_ONBOARDED}" "${tenant}"
-  t "AC 38: a reason the onboarding controller never sets" fail jq -e "${JQ_ADMIN_ONBOARDED}" <(jq "${ap}|.status.conditions[-1].reason=\"Ready\"" "${tenant}")
-  t "AC 38: two AdminProvisioned conditions" fail jq -e "${JQ_ADMIN_ONBOARDED}" <(jq "${ap}|${ap}" "${tenant}")
-  t "AC 38: an empty message" fail jq -e "${JQ_ADMIN_ONBOARDED}" <(jq "${ap}|.status.conditions[-1].message=\"\"" "${tenant}")
-  t "AC 38: a flag set to false" fail jq -e "${JQ_ADMIN_ONBOARDED}" <(jq "${ap}|.status.invitationSent=false" "${tenant}")
+  t "state 38: AdminProvisioned owned by onboarding" pass jq -e "${JQ_ADMIN_ONBOARDED}" <(jq "${ap}|.status.adminProvisioned=true" "${tenant}")
+  t "state 38: WaitingForTenantReady, no flags yet" pass jq -e "${JQ_ADMIN_ONBOARDED}" <(jq '.status.conditions+=[{"type":"AdminProvisioned","status":"False","reason":"WaitingForTenantReady","message":"m"}]' "${tenant}")
+  t "state 38: no AdminProvisioned condition" fail jq -e "${JQ_ADMIN_ONBOARDED}" "${tenant}"
+  t "state 38: a reason the onboarding controller never sets" fail jq -e "${JQ_ADMIN_ONBOARDED}" <(jq "${ap}|.status.conditions[-1].reason=\"Ready\"" "${tenant}")
+  t "state 38: two AdminProvisioned conditions" fail jq -e "${JQ_ADMIN_ONBOARDED}" <(jq "${ap}|${ap}" "${tenant}")
+  t "state 38: an empty message" fail jq -e "${JQ_ADMIN_ONBOARDED}" <(jq "${ap}|.status.conditions[-1].message=\"\"" "${tenant}")
+  t "state 38: a flag set to false" fail jq -e "${JQ_ADMIN_ONBOARDED}" <(jq "${ap}|.status.invitationSent=false" "${tenant}")
   local rj='{"items":[{"spec":{"rules":[{"matches":[{"path":{"type":"Exact","value":"/login"}}]},{"matches":[{"path":{"type":"Exact","value":"/setup"}}]},
     {"matches":[{"path":{"type":"RegularExpression","value":"/channels/[^/]+/members"}}]},{"matches":[{"path":{"type":"PathPrefix","value":"/rooms"}}]}]}}]}'
-  t "AC 52: the D33 routes match neither /users path" pass jq -e "${JQ_ROUTES_NO_USERS}" <<<"${rj}"
-  t "AC 52: no HTTPRoutes at all" pass jq -e "${JQ_ROUTES_NO_USERS}" <<<'{"items":[]}'
-  t "AC 52: PathPrefix /user-guide is not /users" pass jq -e "${JQ_ROUTES_NO_USERS}" <<<"$(jq '.items[0].spec.rules[3].matches[0].path.value="/user-guide"' <<<"${rj}")"
-  t "AC 52: an Exact /users rule" fail jq -e "${JQ_ROUTES_NO_USERS}" <<<"$(jq '.items[0].spec.rules[0].matches[0].path.value="/users"' <<<"${rj}")"
-  t "AC 52: PathPrefix /users catches /users/status" fail jq -e "${JQ_ROUTES_NO_USERS}" <<<"$(jq '.items[0].spec.rules[3].matches[0].path.value="/users"' <<<"${rj}")"
-  t "AC 52: PathPrefix / catches both" fail jq -e "${JQ_ROUTES_NO_USERS}" <<<"$(jq '.items[0].spec.rules[3].matches[0].path.value="/"' <<<"${rj}")"
-  t "AC 52: a regex matching /users/status" fail jq -e "${JQ_ROUTES_NO_USERS}" <<<"$(jq '.items[0].spec.rules[2].matches[0].path.value="/users/[^/]+"' <<<"${rj}")"
+  t "observability 52: the default catalog routes match neither /users path" pass jq -e "${JQ_ROUTES_NO_USERS}" <<<"${rj}"
+  t "observability 52: no HTTPRoutes at all" pass jq -e "${JQ_ROUTES_NO_USERS}" <<<'{"items":[]}'
+  t "observability 52: PathPrefix /user-guide is not /users" pass jq -e "${JQ_ROUTES_NO_USERS}" <<<"$(jq '.items[0].spec.rules[3].matches[0].path.value="/user-guide"' <<<"${rj}")"
+  t "observability 52: an Exact /users rule" fail jq -e "${JQ_ROUTES_NO_USERS}" <<<"$(jq '.items[0].spec.rules[0].matches[0].path.value="/users"' <<<"${rj}")"
+  t "observability 52: PathPrefix /users catches /users/status" fail jq -e "${JQ_ROUTES_NO_USERS}" <<<"$(jq '.items[0].spec.rules[3].matches[0].path.value="/users"' <<<"${rj}")"
+  t "observability 52: PathPrefix / catches both" fail jq -e "${JQ_ROUTES_NO_USERS}" <<<"$(jq '.items[0].spec.rules[3].matches[0].path.value="/"' <<<"${rj}")"
+  t "observability 52: a regex matching /users/status" fail jq -e "${JQ_ROUTES_NO_USERS}" <<<"$(jq '.items[0].spec.rules[2].matches[0].path.value="/users/[^/]+"' <<<"${rj}")"
 
   local ty
   ty="$(printf '%s\n' 'spec:' '  admin:' '    email: admin@acme.example.com' '    firstName: Ada' '    lastName: Lovelace' '  displayName: Acme' '  subdomain: acme' |
@@ -1706,11 +1699,11 @@ self_test() {
   t "redact_admin_yaml keeps the rest of the spec" pass grep -qx '  subdomain: acme' <<<"${ty}"
   t "redact_admin_yaml keeps the keys" pass test "$(grep -c '<redacted>' <<<"${ty}")" -eq 3
 
-  m07_self_test
-  m08_self_test
-  m08b_self_test
-  m09_self_test
-  m10_self_test
+  wh_self_test
+  bs_self_test
+  hd_self_test
+  fin_self_test
+  sr_self_test
 
   echo "self-test: ${n} tests, ${fails} failed"
   [[ "${fails}" -eq 0 ]]
@@ -1720,8 +1713,8 @@ main() {
   if [[ "${1:-}" == --self-test ]]; then self_test; exit; fi
   local groups=() g
   for g in "$@"; do
-    if [[ "${g}" == bootstrap:* ]]; then   # bootstrap:<step,...>: only those bootstrap steps (m8_select_steps)
-      m8_select_steps "${g#bootstrap:}" || exit 2
+    if [[ "${g}" == bootstrap:* ]]; then   # bootstrap:<step,...>: only those bootstrap steps (bs_select_steps)
+      bs_select_steps "${g#bootstrap:}" || exit 2
       g=bootstrap
     elif [[ "${g}" == hardening:* ]]; then   # hardening:<step,...>: only those of h1 h2 h3 (hd_select_steps)
       hd_select_steps "${g#hardening:}" || exit 2
@@ -1729,8 +1722,8 @@ main() {
     elif [[ "${g}" == finalizer:* ]]; then   # finalizer:<step,...>: only those of f1 to f6 (fin_select_steps)
       fin_select_steps "${g#finalizer:}" || exit 2
       g=finalizer
-    elif [[ "${g}" == search:* ]]; then   # search:<step,...>: only those of s1 to s6 (m10_select_steps)
-      m10_select_steps "${g#search:}" || exit 2
+    elif [[ "${g}" == search:* ]]; then   # search:<step,...>: only those of s1 to s6 (sr_select_steps)
+      sr_select_steps "${g#search:}" || exit 2
       g=search
     fi
     [[ " ${ALL_GROUPS[*]} " == *" ${g} "* ]] || { echo "unknown group ${g}; groups: ${ALL_GROUPS[*]}, or bootstrap:<step,...>, hardening:<step,...>, finalizer:<step,...>, search:<step,...>" >&2; exit 2; }
@@ -1766,21 +1759,21 @@ main() {
   summary
 }
 
-# The milestone 7 groups, helpers and self-tests. They use the helpers above.
-# shellcheck source=hack/e2e/m07-groups.sh
-source "${E2E}/m07-groups.sh"
-# The milestone 8 group, helpers and self-tests. They use the helpers of both files above.
-# shellcheck source=hack/e2e/m08-groups.sh
-source "${E2E}/m08-groups.sh"
-# The milestone 8b group (H1 to H3) and its self-tests. It uses the helpers of the three files above.
-# shellcheck source=hack/e2e/m08b-groups.sh
-source "${E2E}/m08b-groups.sh"
-# The milestone 9 group (finalizer, f0 to f9) and its self-tests. It uses the helpers of the four files above.
-# shellcheck source=hack/e2e/m09-groups.sh
-source "${E2E}/m09-groups.sh"
-# The milestone 10 group (search, s0 to s9) and its self-tests. It uses the helpers of the five files above.
-# shellcheck source=hack/e2e/m10-groups.sh
-source "${E2E}/m10-groups.sh"
+# The webhooks and conflict groups, helpers and self-tests. They use the helpers above.
+# shellcheck source=hack/e2e/webhooks.sh
+source "${E2E}/webhooks.sh"
+# The bootstrap group, helpers and self-tests. They use the helpers of both files above.
+# shellcheck source=hack/e2e/bootstrap.sh
+source "${E2E}/bootstrap.sh"
+# The hardening group (h0 to h9) and its self-tests. It uses the helpers of the three files above.
+# shellcheck source=hack/e2e/hardening.sh
+source "${E2E}/hardening.sh"
+# The finalizer group (f0 to f9) and its self-tests. It uses the helpers of the four files above.
+# shellcheck source=hack/e2e/finalizer.sh
+source "${E2E}/finalizer.sh"
+# The search group (s0 to s9) and its self-tests. It uses the helpers of the five files above.
+# shellcheck source=hack/e2e/search.sh
+source "${E2E}/search.sh"
 
 # Sourcing the file (for a dry run of its helpers) defines the functions without running anything.
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

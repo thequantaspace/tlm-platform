@@ -2,13 +2,14 @@
 # Copyright 2026 The TLM Authors
 # SPDX-License-Identifier: Apache-2.0
 #
-# Milestone 9, AC 13: collect the Helm operators' and CloudNativePG's view of one tenant namespace's teardown,
-# and show that every app finalizer in it cleared with at most one logged error per object and no retry loop.
+# The teardown collector of the finalizer group (finalizer 13): collect the Helm operators' and CloudNativePG's
+# view of one tenant namespace's teardown, and show that every app finalizer in it cleared with at most one logged
+# error per object and no retry loop.
 # It only reads the cluster. The caller deletes the Tenant between the two calls:
 #
-#   hack/e2e/m09-collect-teardown-logs.sh start  tenant-<t> <workdir>
+#   hack/e2e/teardown-logs.sh start  tenant-<t> <workdir>
 #   kubectl delete tenant <t> --wait=false
-#   hack/e2e/m09-collect-teardown-logs.sh finish tenant-<t> <workdir> <evidence-file>
+#   hack/e2e/teardown-logs.sh finish tenant-<t> <workdir> <evidence-file>
 #
 # start records every object in the namespace that carries a finalizer, and follows the CNPG instance manager's
 # log in each Postgres pod of the namespace: CNPG removes cnpg.io/deleteDatabase from there, and those pods and
@@ -18,27 +19,43 @@
 # FAIL. Evidence lines carry only times, levels, messages, kinds and names; Helm values never reach these logs.
 #
 # Verdicts. We sort each object's error lines into two classes:
-# - terminating: a create refused because the namespace "is being terminated", and an optimistic-lock status
-#   conflict ("the object has been modified") after such a refusal. The namespace sweep deletes a release's
-#   dependents, watchDependentResources makes the Helm operator try to recreate them, and the API server refuses.
-#   That is expected while the namespace terminates, and it stops once the uninstall finalizer runs.
+# - terminating: lines the namespace sweep causes. A create refused because the namespace "is being terminated",
+#   and an optimistic-lock status conflict ("the object has been modified") after such a refusal: the sweep deletes
+#   a release's dependents, watchDependentResources makes the Helm operator try to recreate them, and the API
+#   server refuses. And an uninstall that "Failed to purge the release": the sweep deleted the release's storage
+#   Secret before Helm purged it. Helm's Secret driver says "release: not found" when the Secret is gone before its
+#   read, and the API server's 'secrets "sh.helm.release.v1.<name>.v<n>" not found' when it goes between the read
+#   and the delete. Helm joins its uninstall errors into one string, so the operator's
+#   errors.Is(err, driver.ErrReleaseNotFound) misses it and returns it; the next reconcile finds no release, logs
+#   "Release not found" and removes the finalizer, the end state the uninstall wanted.
 # - other: every other error line.
-# An object passes when its finalizers cleared (it is gone), other <= MAX_ERRORS_PER_OBJECT,
-# terminating <= MAX_TERMINATING_ERRORS_PER_OBJECT, and no error of either class comes after its finalizer cleared
-# (after the operator's last "Removing finalizer" line, or, without one, after the sample that saw it gone).
-# An error after the clear means the operator kept reconciling a finished object: a loop.
+# An object passes when its finalizers cleared (it is gone), other <= MAX_ERRORS_PER_OBJECT, terminating <= the
+# backoff bound below, and no error of either class comes after its finalizer cleared (after the operator's last
+# "Removing finalizer" line, or, without one, after the sample that saw it gone). An error after the clear means
+# the operator kept reconciling a finished object: a loop.
 #
-#   hack/e2e/m09-collect-teardown-logs.sh reclassify <evidence-file>
+# The terminating bound. Each refused reconcile returns its error, and controller-runtime requeues the object with
+# its per-item exponential backoff: 5 ms, then twice the delay after each failure (client-go's
+# DefaultControllerRateLimiter; a success resets it, and the reconcile before the sweep succeeded). The n-th
+# attempt starts 5 ms * (2^(n-1) - 1) after the first, so in a window of W ms at most
+#   N(W) = 1 + floor(log2(W / 5 + 1))
+# attempts fail. W runs from the object's first terminating line to its clear; the log stamps whole seconds, so
+# W = (clear - first + 1) * 1000 is an upper bound. Each failed attempt writes at most 3 lines (the operator's
+# error, controller-runtime's "Reconciler error", one status conflict), so terminating <= 3 * N(W). A gate run
+# had 13 lines (6 attempts) in 05:08:20 to 05:08:21: W = 2000, N = 9, bound 27. A hot loop that skips the
+# backoff overruns it within a second.
+#
+#   hack/e2e/teardown-logs.sh reclassify <evidence-file>
 #
 # reruns only the verdicts on the last teardown section of an evidence file, from its saved object list, timeline
 # and excerpts, without touching the cluster. It prints to stdout and appends nothing.
 #
-#   hack/e2e/m09-collect-teardown-logs.sh excerpt <json-log> <namespace>
+#   hack/e2e/teardown-logs.sh excerpt <json-log> <namespace>
 #
 # prints the excerpt lines finish would take from one operator log (the self-test runs it on a fixture).
 #
 # Env: KUBE_CONTEXT (kind-tlm), NEXUS_NAMESPACE (nexus-system), CNPG_NAMESPACE (cnpg-system),
-#      TEARDOWN_TIMEOUT_S (300), MAX_ERRORS_PER_OBJECT (1), MAX_TERMINATING_ERRORS_PER_OBJECT (10).
+#      TEARDOWN_TIMEOUT_S (300), MAX_ERRORS_PER_OBJECT (1).
 set -euo pipefail
 
 CONTEXT="${KUBE_CONTEXT:-kind-tlm}"
@@ -46,13 +63,12 @@ NEXUS_NS="${NEXUS_NAMESPACE:-nexus-system}"
 CNPG_NS="${CNPG_NAMESPACE:-cnpg-system}"
 TIMEOUT_S="${TEARDOWN_TIMEOUT_S:-300}"
 MAX_ERRORS="${MAX_ERRORS_PER_OBJECT:-1}"
-MAX_TERMINATING="${MAX_TERMINATING_ERRORS_PER_OBJECT:-10}"
 HELM_FINALIZER=helm.sdk.operatorframework.io/uninstall-release
 CNPG_FINALIZER=cnpg.io/deleteDatabase
 
 k() { kubectl --context "${CONTEXT}" --request-timeout=30s "$@"; }
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
-die() { echo "m09-collect-teardown-logs: $*" >&2; exit 2; }
+die() { echo "teardown-logs: $*" >&2; exit 2; }
 
 # Every object in the namespace with a finalizer, one "Kind<TAB>name<TAB>finalizers" line each.
 finalized_objects() { # ns types
@@ -153,16 +169,20 @@ object_lines() { # excerpts-dir kind name fins
   esac
 }
 
-# "terminating other after clears" for one object's lines; $1 is the time the sampler saw it gone.
+# "terminating other after clears first cleared" for one object's lines; $1 is the time the sampler saw it gone.
+# first is the time of its first terminating line, cleared that of its last "Removing finalizer" line, or the
+# sampler's time without one; "-" when there is none.
 classify() { # gone-ts < lines
   awk -F' [|] ' -v gone="$1" '
     { ts = substr($1, 1, 19) }
     $3 ~ /^(Uninstalled release|Release not found|Removing finalizer)$/ { clears++ }
-    $3 == "Removing finalizer" { removed = NR }
+    $3 == "Removing finalizer" { removed = NR; removed_ts = ts }
     $2 == "error" {
-      if ($5 ~ /because it is being terminated/) { term++; seen = 1 }
-      else if (seen && $5 ~ /the object has been modified/) { term++ }
-      else { other++ }
+      if ($5 ~ /because it is being terminated/) { t = 1; seen = 1 }
+      else if (seen && $5 ~ /the object has been modified/) { t = 1 }
+      else if ($5 ~ /Failed to purge the release: (release: not found|secrets "sh\.helm\.release\.v1\.[^"]+" not found)$/) { t = 1 }
+      else { t = 0 }
+      if (t) { term++; if (first == "") first = ts } else { other++ }
       n++; enr[n] = NR; ets[n] = ts
     }
     END {
@@ -170,32 +190,44 @@ classify() { # gone-ts < lines
         if (removed) { if (enr[i] > removed) after++ }
         else if (gone != "" && ets[i] > substr(gone, 1, 19)) { after++ }
       }
-      printf "%d %d %d %d\n", term, other, after, clears
+      cleared = removed ? removed_ts : substr(gone, 1, 19)
+      printf "%d %d %d %d %s %s\n", term, other, after, clears, (first == "" ? "-" : first), (cleared == "" ? "-" : cleared)
     }'
+}
+
+# terminating_bound <first> <cleared>: 3 * N(W), the most terminating lines the backoff allows (see the header).
+terminating_bound() {
+  local w n=1
+  [[ "$1" != - && "$2" != - ]] || { echo 0; return; }
+  w=$((($(date -u -d "$2Z" +%s) - $(date -u -d "$1Z" +%s) + 1) * 1000))
+  ((w > 0)) || w=1000
+  while ((5 * ((1 << n) - 1) <= w)); do n=$((n + 1)); done
+  echo $((3 * n))
 }
 
 # One PASS, FAIL or INFO line per recorded object. Reads objects.tsv, cleared.tsv (kind, name, time) and
 # excerpts/*.txt in $1. Returns 1 on any FAIL.
 verdicts() { # dir
-  local dir="$1" fail=0 kind name fins gone term other after clears counts
+  local dir="$1" fail=0 kind name fins gone term other after clears first cleared max_term counts
   while IFS=$'\t' read -r kind name fins; do
     case ",${fins}," in
       *",${HELM_FINALIZER},"* | *",${CNPG_FINALIZER},"*) ;;
       *) echo "INFO ${kind}/${name} (${fins}) is not an app finalizer; timeline only"; continue ;;
     esac
     gone="$(awk -F'\t' -v k="${kind}" -v n="${name}" '$1 == k && $2 == n { print $3; exit }' "${dir}/cleared.tsv")"
-    read -r term other after clears < <(object_lines "${dir}/excerpts" "${kind}" "${name}" "${fins}" | classify "${gone}")
-    counts="${term} terminating (max ${MAX_TERMINATING}), ${other} other (max ${MAX_ERRORS}), ${after} after clear, ${clears} uninstall/clear lines"
+    read -r term other after clears first cleared < <(object_lines "${dir}/excerpts" "${kind}" "${name}" "${fins}" | classify "${gone}")
+    max_term="$(terminating_bound "${first}" "${cleared}")"
+    counts="${term} terminating (max ${max_term}), ${other} other (max ${MAX_ERRORS}), ${after} after clear, ${clears} uninstall/clear lines"
     if [[ -z "${gone}" ]]; then
-      echo "FAIL [AC 13] ${kind}/${name}: finalizer ${fins} not cleared; ${counts}"; fail=1
+      echo "FAIL [teardown] ${kind}/${name}: finalizer ${fins} not cleared; ${counts}"; fail=1
     elif ((after > 0)); then
-      echo "FAIL [AC 13] ${kind}/${name}: errors after its finalizer cleared (retry loop); ${counts}"; fail=1
+      echo "FAIL [teardown] ${kind}/${name}: errors after its finalizer cleared (retry loop); ${counts}"; fail=1
     elif ((other > MAX_ERRORS)); then
-      echo "FAIL [AC 13] ${kind}/${name}: too many other errors; ${counts}"; fail=1
-    elif ((term > MAX_TERMINATING)); then
-      echo "FAIL [AC 13] ${kind}/${name}: too many terminating-namespace errors; ${counts}"; fail=1
+      echo "FAIL [teardown] ${kind}/${name}: too many other errors; ${counts}"; fail=1
+    elif ((term > max_term)); then
+      echo "FAIL [teardown] ${kind}/${name}: too many terminating-namespace errors; ${counts}"; fail=1
     else
-      echo "PASS [AC 13] ${kind}/${name}: ${fins} cleared at ${gone}; ${counts}"
+      echo "PASS [teardown] ${kind}/${name}: ${fins} cleared at ${gone}; ${counts}"
     fi
   done <"${dir}/objects.tsv"
   # Errors about objects without a finalizer (a CNPG Cluster, say) gate nothing, but we show their volume.
@@ -213,7 +245,7 @@ finish() { # ns workdir evidence
   local ns="$1" dir="$2" ev="$3" fail=0 tl_rc=0 f logs
   [[ -f "${dir}/objects.tsv" ]] || die "run start first (${dir}/objects.tsv missing)"
   {
-    echo "== AC 13: teardown of ${ns}, from $(cat "${dir}/start-time")"
+    echo "== teardown of ${ns}, from $(cat "${dir}/start-time")"
     echo "-- objects with finalizers at start (kind, name, finalizers)"
     cat "${dir}/objects.tsv"
     echo "-- timeline (1 s samples)"
@@ -234,7 +266,7 @@ finish() { # ns workdir evidence
   echo "-- verdicts" >>"${ev}"
   verdicts "${dir}" >>"${ev}" || fail=1
   if ((tl_rc != 0)); then
-    echo "FAIL [AC 13] ${ns} not gone within ${TIMEOUT_S}s" >>"${ev}"; fail=1
+    echo "FAIL [teardown] ${ns} not gone within ${TIMEOUT_S}s" >>"${ev}"; fail=1
   fi
   return "${fail}"
 }
@@ -250,7 +282,7 @@ reclassify() { # evidence
   [[ -f "${ev}" ]] || die "no evidence file ${ev}"
   dir="$(mktemp -d)"
   awk -v d="${dir}" '
-    /^== AC 13: teardown of / { sec++; part = ""; name = "" }
+    /^== teardown of / { sec++; part = ""; name = "" }
     { if (sec == 0) next }
     /^-- objects with finalizers/ { part = "obj"; next }
     /^-- timeline/ { part = "tl"; next }
@@ -263,7 +295,7 @@ reclassify() { # evidence
     END { print sec > (d "/last") }
   ' "${ev}"
   local last; last="$(cat "${dir}/last")"
-  ((last > 0)) || { rm -rf "${dir}"; die "no '== AC 13: teardown of' section in ${ev}"; }
+  ((last > 0)) || { rm -rf "${dir}"; die "no '== teardown of' section in ${ev}"; }
   mkdir -p "${dir}/run/excerpts"
   cp "${dir}/obj.${last}" "${dir}/run/objects.tsv"
   timeline_cleared <"${dir}/tl.${last}" >"${dir}/run/cleared.tsv"

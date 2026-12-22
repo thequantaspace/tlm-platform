@@ -1,0 +1,5 @@
+2026-12-22T05:48:27Z | info | Reconciled release | VideoService/video-calls | 
+2026-12-22T05:48:33Z | error | Failed to uninstall release | VideoService/video-calls | uninstallation completed with 1 error(s): uninstall: Failed to purge the release: secrets "sh.helm.release.v1.video-calls.v1" not found
+2026-12-22T05:48:33Z | error | Reconciler error | /video-calls | uninstallation completed with 1 error(s): uninstall: Failed to purge the release: secrets "sh.helm.release.v1.video-calls.v1" not found
+2026-12-22T05:48:33Z | info | Release not found | VideoService/video-calls | 
+2026-12-22T05:48:33Z | info | Removing finalizer | VideoService/video-calls | 

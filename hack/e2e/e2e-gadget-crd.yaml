@@ -1,7 +1,7 @@
 # Copyright 2026 The TLM Authors
 # SPDX-License-Identifier: Apache-2.0
 #
-# A served test kind for milestone 7 AC 30 (blueprint-param-bound.yaml), installed by the webhooks group of
+# A served test kind for webhooks 30 (blueprint-param-bound.yaml), installed by the webhooks group of
 # hack/tenant-e2e.sh and deleted after it. No controller runs for it, so its objects never report Ready.
 # The ClusterRole gives the tenant operator what an app's own RBAC gives it for real kinds (nexus ships
 # tlm-tenant-operator-nexus for its kinds); it covers only this test group.
