@@ -108,14 +108,14 @@ func TestValidateTenant(t *testing.T) {
 			`spec.features[widget].parameters.count: Invalid value: 11: must be less than or equal to 10`,
 		}},
 		{"T-dependency Disabled names every applicable dependent", tenant(free, features{nAlpha: off()}, gold), []string{
-			`spec.features[alpha].enabled: Forbidden: alpha is required by needier, needy, which apply to this Tenant (ADR 0001 decision 4)`,
+			`spec.features[alpha].enabled: Forbidden: alpha is required by needier, needy, which apply to this Tenant`,
 		}},
 		{"T-dependency accepts disabling the dependents too", tenant(free, features{nAlpha: off(), "needy": off(), "needier": off()}, gold), nil},
 		{"T-dependency ignores a dependency that isn't registered", tenant(free, nil, gold), nil},
 		{"several rules in one request, in rule order", tenant(free, features{"nope": on(), nBeta: on(), nAlpha: off()}, gold), []string{
 			`spec.features[nope]: Invalid value: "nope": no ServiceBlueprint has this name`,
 			`spec.features[beta].enabled: Forbidden: ServiceBlueprint beta is not available on plan free (eligible plans: subscription)`,
-			`spec.features[alpha].enabled: Forbidden: alpha is required by needier, needy, which apply to this Tenant (ADR 0001 decision 4)`,
+			`spec.features[alpha].enabled: Forbidden: alpha is required by needier, needy, which apply to this Tenant`,
 		}},
 	}
 	for _, tt := range tests {
@@ -125,7 +125,7 @@ func TestValidateTenant(t *testing.T) {
 	}
 }
 
-// The causes beyond decision 4's Disabled: each would leave the dependent DependencyNotApplicable.
+// The causes beyond Disabled: each would leave the dependent DependencyNotApplicable.
 func TestValidateTenant_DependencyCauses(t *testing.T) {
 	both := []tlmv1alpha1.Plan{free, sub}
 	tests := []struct {
@@ -149,7 +149,7 @@ func TestValidateTenant_DependencyCauses(t *testing.T) {
 		{"the same dependent after the plan change that makes it apply",
 			catalogOf(newBP(nAlpha, optOut, both), newBP("needy", optOut, []tlmv1alpha1.Plan{sub}, deps(nAlpha))),
 			tenant(sub, features{nAlpha: off()}, nil),
-			[]string{`spec.features[alpha].enabled: Forbidden: alpha is required by needy, which applies to this Tenant (ADR 0001 decision 4)`}},
+			[]string{`spec.features[alpha].enabled: Forbidden: alpha is required by needy, which applies to this Tenant`}},
 		{"SelectorMismatch",
 			catalogOf(newBP(nAlpha, optOut, both, selectLabel(keyTier, valGold)), newBP("needy", optOut, both, deps(nAlpha))),
 			tenant(free, nil, nil),
@@ -157,7 +157,7 @@ func TestValidateTenant_DependencyCauses(t *testing.T) {
 		{"a label that makes a dependent apply",
 			catalogOf(newBP(nAlpha, optOut, both), newBP("needy", optOut, both, deps(nAlpha), selectLabel(keyTier, valGold))),
 			tenant(free, features{nAlpha: off()}, gold),
-			[]string{`spec.features[alpha].enabled: Forbidden: alpha is required by needy, which applies to this Tenant (ADR 0001 decision 4)`}},
+			[]string{`spec.features[alpha].enabled: Forbidden: alpha is required by needy, which applies to this Tenant`}},
 		{"a dependent with an invalid selector is the catalog's fault",
 			catalogOf(newBP(nAlpha, optOut, both), newBP("needy", optOut, both, deps(nAlpha), func(bp *tlmv1alpha1.ServiceBlueprint) {
 				bp.Spec.Eligibility.TenantSelector = &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "a", Operator: "Bad"}}}

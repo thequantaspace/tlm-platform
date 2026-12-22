@@ -31,7 +31,7 @@ import (
 	tlmv1alpha1 "github.com/thequantaspace/tlm-platform/api/v1alpha1"
 )
 
-// blueprintOnboarding is a blueprint that uses every milestone 8 field.
+// blueprintOnboarding is a blueprint that uses every onboarding field.
 const blueprintOnboarding = `
 apiVersion: tlm.quantaspace.com/v1alpha1
 kind: ServiceBlueprint
@@ -113,7 +113,7 @@ var (
 	platformEgress   = specPath("platformEgress")
 )
 
-var _ = Describe("ServiceBlueprint onboarding validation (milestone 8)", func() {
+var _ = Describe("ServiceBlueprint onboarding validation", func() {
 	It("accepts onboarding hooks, generated Secrets and platform egress together", func() {
 		expectValid(blueprintFrom(blueprintOnboarding))
 	})
@@ -186,7 +186,7 @@ var _ = Describe("ServiceBlueprint onboarding validation (milestone 8)", func() 
 	)
 })
 
-var _ = Describe("Tenant status.inviteResendHandled (milestone 8)", func() {
+var _ = Describe("Tenant status.inviteResendHandled", func() {
 	DescribeTable("checks the length on a status update",
 		func(length int, valid bool) {
 			name := fmt.Sprintf("resend-%d", length)
@@ -211,7 +211,7 @@ var _ = Describe("Tenant status.inviteResendHandled (milestone 8)", func() {
 	)
 })
 
-var _ = Describe("Reserved names (milestone 8, B1)", func() {
+var _ = Describe("Reserved names", func() {
 	DescribeTable("rejects a reserved blueprint name, with a message saying so",
 		func(name string) {
 			obj := blueprintFrom(blueprintOnboarding, set(name, "metadata", "name"))
@@ -241,7 +241,7 @@ var _ = Describe("Reserved names (milestone 8, B1)", func() {
 	})
 })
 
-var _ = Describe("Tenant spec.admin freeze without a webhook (milestone 8, S2)", func() {
+var _ = Describe("Tenant spec.admin freeze without a webhook", func() {
 	const frozen = "spec.admin can't change once status.adminProvisioned is true"
 	setProvisioned := func(name string, provisioned bool) {
 		GinkgoHelper()

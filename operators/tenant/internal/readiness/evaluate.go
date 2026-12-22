@@ -113,7 +113,7 @@ func WorkloadInProgress(w Workload) bool {
 	return w.ProgressingStatus == metav1.ConditionTrue && w.ProgressingReason != reasonNewReplicaSetAvailable
 }
 
-// Evaluate applies the decision 34 rules in order; the first that fails gives the reason.
+// Evaluate applies the readiness rules in order; the first that fails gives the reason.
 func Evaluate(in Input) Result {
 	res := Result{}
 	for _, w := range in.Workloads {

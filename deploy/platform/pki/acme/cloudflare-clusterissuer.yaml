@@ -1,4 +1,4 @@
-# Optional public issuer for a real root domain (ADR 0001 decisions 23 and 37).
+# Optional public issuer for a real root domain.
 #
 # This is a template. hack/platform-up.sh applies it only when an ACME email (TLM_ACME_EMAIL or
 # TLM_ACME_EMAIL_GCP_SECRET) and a token Secret (TLM_CLOUDFLARE_TOKEN_SECRET) are set, and it

@@ -14,8 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package ingress builds the tenant's HTTPRoute and BackendTLSPolicies (ADR 0001 decisions 14, 33
-// and 35) and reads their status.
+// Package ingress builds the tenant's HTTPRoute and BackendTLSPolicies
+// and reads their status.
 package ingress
 
 import (
@@ -41,7 +41,7 @@ var (
 const (
 	gatewayGroup = "gateway.networking.k8s.io"
 	// tlsSecretSuffix names the Secret the extended namespace operator's Certificate writes for each
-	// service: <service>-tls, whose ca.crt is the platform root CA (ADR 0001 decision 16).
+	// service: <service>-tls, whose ca.crt is the platform root CA.
 	tlsSecretSuffix = "-tls"
 
 	maxRuleName = 63

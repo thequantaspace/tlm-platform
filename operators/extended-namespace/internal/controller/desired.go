@@ -112,7 +112,7 @@ func (b builder) serviceAccount(svc string) *corev1ac.ServiceAccountApplyConfigu
 		WithOwnerReferences(b.ownerRef())
 }
 
-// role has no rules: ADR 0001 decision 20.
+// role builds the service account's Role. It has no rules: the service needs no Kubernetes API access.
 func (b builder) role(svc string) *rbacac.RoleApplyConfiguration {
 	return rbacac.Role(svc, b.ns).
 		WithLabels(b.serviceLabels(svc)).

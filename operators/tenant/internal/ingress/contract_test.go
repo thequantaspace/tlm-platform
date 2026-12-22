@@ -38,10 +38,10 @@ type expectedRule struct {
 }
 
 // TestDefaultCatalogRoutes builds the routes from the copied default catalog and checks them against
-// the hand-written decision 33 table, so the route contract holds without a cluster. Each
+// the hand-written route table, so the route contract holds without a cluster. Each
 // blueprint's route holds that blueprint's rows, in table order.
 func TestDefaultCatalogRoutes(t *testing.T) {
-	data, err := os.ReadFile(filepath.Join("testdata", "d33-routes.yaml"))
+	data, err := os.ReadFile(filepath.Join("testdata", "default-catalog-routes.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}

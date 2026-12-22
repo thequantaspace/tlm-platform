@@ -37,7 +37,7 @@ func IndexSubdomain(ctx context.Context, idx client.FieldIndexer) error {
 	})
 }
 
-// SubdomainHolder returns the name of the claimant that holds the host (ADR 0001 decision 42): the
+// SubdomainHolder returns the name of the claimant that holds the host: the
 // oldest creationTimestamp, then the smallest name. Tenants being deleted still count, because
 // their routes exist until garbage collection removes them. It returns "" for no claimants.
 func SubdomainHolder(claimants []tlmv1alpha1.Tenant) string {

@@ -34,7 +34,7 @@ import (
 )
 
 var (
-	// blueprintName is the ADR 0001 decision 41 pattern, which the CRD enforces on metadata.name.
+	// blueprintName is the ServiceBlueprint name pattern, which the CRD enforces on metadata.name.
 	blueprintName   = regexp.MustCompile(`^[a-z][a-z0-9]*(-[a-z][a-z0-9]*)*$`)
 	valueMappingKey = regexp.MustCompile(`^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$`)
 )
@@ -127,7 +127,7 @@ func checkValueMapping(bp *tlmv1alpha1.ServiceBlueprint, plans config.Plans,
 		case ref.Feature == "":
 		case !blueprintName.MatchString(ref.Feature):
 			refErrs = append(refErrs, field.Invalid(path, v,
-				fmt.Sprintf("%s is not a ServiceBlueprint name (ADR 0001 decision 41)", ref.Feature)))
+				fmt.Sprintf("%s is not a ServiceBlueprint name", ref.Feature)))
 		case ref.Feature == bp.Name:
 			if _, ok := bp.Spec.Parameters[ref.Parameter]; ref.Kind == blueprint.RefFeatureParameter && !ok {
 				paramErrs = append(paramErrs, field.Invalid(path, v,

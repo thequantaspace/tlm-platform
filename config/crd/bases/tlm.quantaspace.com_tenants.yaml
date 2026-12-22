@@ -265,7 +265,7 @@ spec:
         type: object
         x-kubernetes-validations:
         - message: metadata.name must be a DNS label of at most 56 characters, so
-            that tenant-<name> is a namespace name (ADR 0001 decision 10)
+            that tenant-<name> is a namespace name
           rule: self.metadata.name.size() <= 56 && self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')
         - message: 'spec.admin can''t change once status.adminProvisioned is true:
             the admin was provisioned from these values'

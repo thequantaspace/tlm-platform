@@ -39,7 +39,7 @@ spec:
           targetLabel: gateway
       metricRelabelings:
         # Prometheus anchors the regex, so only route clusters match, for example
-        # httproute/tenant-acme/tenant/rule/3 gives tenant="acme".
+        # httproute/tenant-acme/auth/rule/0 gives tenant="acme".
         - sourceLabels: [envoy_cluster_name]
           regex: httproute/tenant-([^/]+)/.+
           targetLabel: tenant

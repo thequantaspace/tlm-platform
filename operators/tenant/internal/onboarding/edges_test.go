@@ -98,7 +98,7 @@ func (w *secretWrites) count(op string) int {
 	return w.ops[op]
 }
 
-var _ = Describe("Tenant onboarding edges (milestone 10)", func() {
+var _ = Describe("Tenant onboarding edges", func() {
 	It("reports NoProvisionHook when no applicable blueprint declares provisionAdmin, and calls no hook", func() {
 		c := newCase(noOnboarding)
 		startOperator(c.app)

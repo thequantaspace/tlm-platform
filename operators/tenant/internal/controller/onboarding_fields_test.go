@@ -139,11 +139,11 @@ func TestResyncDefault(t *testing.T) {
 		}
 	}
 	if DefaultResync != 5*time.Minute {
-		t.Errorf("DefaultResync is %v; the AC 8 e2e waits up to 6 minutes for it", DefaultResync)
+		t.Errorf("DefaultResync is %v; the onboarding e2e waits up to 6 minutes for it", DefaultResync)
 	}
 }
 
-var _ = Describe("Onboarding fields in the tenant controller (milestone 8)", func() {
+var _ = Describe("Onboarding fields in the tenant controller", func() {
 	var (
 		tenant string
 		ns     string

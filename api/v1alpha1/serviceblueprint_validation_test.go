@@ -150,15 +150,15 @@ const (
 	keyMaximum = "maximum"
 )
 
-const decision41Message = "metadata.name must be lowercase segments joined by single '-', " +
-	"each starting with a letter, at most 63 characters (ADR 0001 decision 41)"
+const blueprintNameMessage = "metadata.name must be lowercase segments joined by single '-', " +
+	"each starting with a letter, at most 63 characters"
 
 func parameters(spec map[string]any) mutation {
 	return set(spec, "spec", "parameters")
 }
 
-var _ = Describe("ServiceBlueprint schema rules (milestone 7)", func() {
-	DescribeTable("decision 41 accepts names whose segments start with a letter",
+var _ = Describe("ServiceBlueprint schema rules", func() {
+	DescribeTable("the name pattern accepts names whose segments start with a letter",
 		func(name string) {
 			expectValid(blueprintFrom(blueprintBase, set(name, "metadata", "name")))
 		},
@@ -169,9 +169,9 @@ var _ = Describe("ServiceBlueprint schema rules (milestone 7)", func() {
 		Entry("63 characters", "a"+strings.Repeat("b1", 31)),
 	)
 
-	DescribeTable("decision 41 denies every other name",
+	DescribeTable("the name pattern denies every other name",
 		func(name string) {
-			expectInvalid(blueprintFrom(blueprintBase, set(name, "metadata", "name")), decision41Message)
+			expectInvalid(blueprintFrom(blueprintBase, set(name, "metadata", "name")), blueprintNameMessage)
 		},
 		Entry("video.calls", "video.calls"),
 		Entry("video--calls", "video--calls"),
@@ -183,9 +183,9 @@ var _ = Describe("ServiceBlueprint schema rules (milestone 7)", func() {
 		Entry("64 characters", "a"+strings.Repeat("b", 63)),
 	)
 
-	It("applies decision 41 to a name made from generateName", func() {
+	It("applies the name pattern to a name made from generateName", func() {
 		obj := blueprintFrom(blueprintBase, remove("metadata", "name"), set("gen-2", "metadata", "generateName"))
-		expectInvalid(obj, decision41Message)
+		expectInvalid(obj, blueprintNameMessage)
 	})
 
 	It("checks Video-Calls, which the API server's own name check rejects first", func() {
@@ -193,7 +193,7 @@ var _ = Describe("ServiceBlueprint schema rules (milestone 7)", func() {
 		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected an Invalid error, got: %v", err)
 	})
 
-	DescribeTable("dependsOn items match decision 41",
+	DescribeTable("dependsOn items match the name pattern",
 		func(item string) {
 			expectInvalid(blueprintFrom(blueprintBase, set([]any{item}, "spec", "dependsOn")), "spec.dependsOn[0]")
 		},

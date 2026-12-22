@@ -1,6 +1,6 @@
 fullnameOverride: kps
 
-# Alerting is out of scope (ADR 0001, decision 9), so we ship no Alertmanager and no default rules.
+# Alerting is out of scope, so we ship no Alertmanager and no default rules.
 alertmanager:
   enabled: false
 defaultRules:

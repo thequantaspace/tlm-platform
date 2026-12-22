@@ -31,7 +31,7 @@
 #   RECORD_FONT_SIZE (14)            agg's font size, in pixels
 #   TLM_ROOT_DOMAIN (127.0.0.1.nip.io)  the one root domain (besides nip.io and example.com) the cast may name
 #   TLM_ACME_EMAIL                   the email the scan must not find (optional; else read from the cluster)
-#   RECORD_EVIDENCE_DIR (.verification/m11-real-domain)  where the hygiene and GIF reports go
+#   RECORD_EVIDENCE_DIR (.verification/walkthrough)  where the hygiene and GIF reports go
 #                                    (52-cast-hygiene.txt, 53-gif-meta.txt); the directory is gitignored
 
 set -uo pipefail
@@ -43,7 +43,7 @@ IDLE="${RECORD_IDLE_LIMIT:-2}"
 GIF_IDLE="${RECORD_GIF_IDLE_LIMIT:-4}"
 export WALKTHROUGH_PAUSE="${WALKTHROUGH_PAUSE:-3}"
 FONT_SIZE="${RECORD_FONT_SIZE:-14}"
-EVIDENCE_DIR="${RECORD_EVIDENCE_DIR:-${ROOT}/.verification/m11-real-domain}"
+EVIDENCE_DIR="${RECORD_EVIDENCE_DIR:-${ROOT}/.verification/walkthrough}"
 OUT=docs/walkthrough
 CAST="${OUT}/tlm-walkthrough.cast"
 GIF="${OUT}/tlm-walkthrough.gif"
@@ -156,14 +156,14 @@ agg --quiet --idle-time-limit "${GIF_IDLE}" --last-frame-duration 4 --cols "${co
 
 # 3. Hygiene of the cast: every output event and the header, terminal escapes stripped.
 HYG="${EVIDENCE_DIR}/52-cast-hygiene.txt"
-header "${HYG}" "Hygiene of ${CAST}: no token, JWT, setup link, key, password, home path, user or host name, foreign email or domain (M11 AC 9)" \
+header "${HYG}" "Hygiene of ${CAST}: no token, JWT, setup link, key, password, home path, user or host name, foreign email or domain" \
   "hack/record-walkthrough.sh   # the scan below runs on the cast's header and output, ANSI escapes removed"
 scan_cast "${CAST}" >>"${HYG}"
 hyg=$?
 
 # 4. The GIF's size, frames and playing time (the sum of its frame delays).
 META="${EVIDENCE_DIR}/53-gif-meta.txt"
-header "${META}" "${GIF}: size, frames and playing time (M11 AC 9: at most 5 MB and 120 s)" \
+header "${META}" "${GIF}: size, frames and playing time (at most 5 MB and 120 s)" \
   "hack/record-walkthrough.sh   # agg --idle-time-limit ${GIF_IDLE} --last-frame-duration 4 --cols ${cols} --rows ${rows} --font-size ${FONT_SIZE} --theme asciinema"
 python3 -I - "${GIF}" "${CAST}" "${GIF_IDLE}" "${MAX_BYTES}" "${MAX_SECONDS}" >>"${META}" <<'EOF'
 import json, os, sys

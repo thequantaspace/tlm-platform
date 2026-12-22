@@ -99,7 +99,7 @@ func validEmail(e string) bool {
 	return len(validation.IsDNS1123Subdomain(domain)) == 0
 }
 
-// dependencyErrors applies ADR 0001 decision 4 and its extension to every cause a Tenant controls:
+// dependencyErrors rejects disabling a feature another feature requires, for every cause a Tenant controls:
 // no applicable blueprint may depend on one that doesn't apply because of the Tenant's own spec.
 // A missing name, a cycle or an invalid selector is the catalog's fault; the reconciler reports it.
 func dependencyErrors(t *tlmv1alpha1.Tenant, catalog map[string]*tlmv1alpha1.ServiceBlueprint) field.ErrorList {
@@ -131,7 +131,7 @@ func dependencyErrors(t *tlmv1alpha1.Tenant, catalog map[string]*tlmv1alpha1.Ser
 		switch g.cause {
 		case blueprint.Disabled:
 			errs = append(errs, field.Forbidden(enabled,
-				fmt.Sprintf("%s is required by %s, %s to this Tenant (ADR 0001 decision 4)", d, by, applies)))
+				fmt.Sprintf("%s is required by %s, %s to this Tenant", d, by, applies)))
 		case blueprint.NotEnabled:
 			errs = append(errs, field.Required(enabled,
 				fmt.Sprintf("%s is optIn and is required by %s, %s to this Tenant; enable %s or disable %s", d, by, applies, d, by)))

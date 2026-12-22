@@ -1,4 +1,4 @@
-# Shared entry point for all tenant traffic (decision D14).
+# Shared entry point for all tenant traffic.
 # The EnvoyProxy and Gateway live in envoy-gateway-system, which is also where Envoy Gateway
 # runs the proxy pods, so NetworkPolicies allow them.
 #
@@ -8,9 +8,9 @@
 # kind has no LoadBalancer, so the proxy Service is a NodePort with fixed ports, and
 # deploy/kind/cluster.yaml maps host 80 and 443 to those node ports.
 #
-# Envoy reaches tenant Services over mutual TLS (decision 35): backendTLS presents the client
+# Envoy reaches tenant Services over mutual TLS: backendTLS presents the client
 # certificate from client-certificate.yaml, and BackendTLSPolicies verify the backends. The
-# services serve TLS 1.3 only (decision 24), so we pin the minimum to 1.3.
+# services serve TLS 1.3 only, so we pin the minimum to 1.3.
 #
 # Both listeners accept only *.<rootDomain>. The literal 127.0.0.1.nip.io is the default, and
 # hack/platform-up.sh replaces it when TLM_ROOT_DOMAIN is set.
@@ -43,14 +43,14 @@ spec:
       kind: Secret
       name: tlm-gateway-client-tls   # same namespace; EnvoyProxy refs cannot cross namespaces
     minVersion: "1.3"
-  # Every request gets a gateway span, the parent of the service span (brief B7), sent to the
+  # Every request gets a gateway span, the parent of the service span, sent to the
   # OpenTelemetry Collector over OTLP/gRPC. The backendRef crosses namespaces with no ReferenceGrant:
   # Envoy Gateway v1.10 allows it through its PermissiveTelemetryReferenceGrant flag (on by default)
   # and logs that it did. A grant from EnvoyProxy or Gateway in envoy-gateway-system did not satisfy
-  # that check in M6, so a later Envoy Gateway upgrade must recheck tracing.
+  # that check when we tested it, so a later Envoy Gateway upgrade must recheck tracing.
   telemetry:
     # The access log keeps Envoy Gateway's default JSON fields, except that the path drops its query string:
-    # the admin's setup link carries a single-use token in ?token= (milestone 8, brief section 8).
+    # the admin's setup link carries a single-use token in ?token=.
     accessLog:
       settings:
         - format:
@@ -121,7 +121,7 @@ spec:
       port: 80
       hostname: "*.127.0.0.1.nip.io"
       allowedRoutes:
-        # Only namespaces labelled by the tenant operator may attach routes.
+        # Only namespaces the ExtendedNamespace operator labels as tenant namespaces may attach routes.
         namespaces:
           from: Selector
           selector:

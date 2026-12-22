@@ -31,7 +31,7 @@ import (
 	tlmv1alpha1 "github.com/thequantaspace/tlm-platform/api/v1alpha1"
 )
 
-// desiredChild is the child CR of blueprint bp: named after the blueprint (the M5 chart contract).
+// desiredChild is the child CR of blueprint bp: named after the blueprint (the chart contract).
 func desiredChild(t *tlmv1alpha1.Tenant, bp string, gvk schema.GroupVersionKind, spec map[string]any) *unstructured.Unstructured {
 	u := &unstructured.Unstructured{Object: map[string]any{"spec": spec}}
 	u.SetGroupVersionKind(gvk)
@@ -65,7 +65,7 @@ func (r *Reconciler) getObject(ctx context.Context, gvk schema.GroupVersionKind,
 // the only path that carries fieldValidation, so we keep it despite the deprecation.
 func (r *Reconciler) patchChild(ctx context.Context, u *unstructured.Unstructured, opts ...client.PatchOption) error {
 	opts = append(opts, client.FieldOwner(FieldOwner), client.ForceOwnership, client.FieldValidation("Strict"))
-	return r.Patch(ctx, u, client.Apply, opts...) //nolint:staticcheck // Client.Apply has no fieldValidation; M5 requires Strict
+	return r.Patch(ctx, u, client.Apply, opts...) //nolint:staticcheck // Client.Apply has no fieldValidation; the chart contract requires Strict
 }
 
 // specDiffers reports whether applying desired would change the spec of existing, through a dry run.

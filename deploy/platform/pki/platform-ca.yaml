@@ -17,7 +17,7 @@ spec:
   isCA: true
   commonName: TLM Platform Root CA
   secretName: platform-root-ca
-  duration: 87600h        # 10 years: we have no root rotation story yet (open question Q2)
+  duration: 87600h        # 10 years: we have no root rotation story yet (see Limitations in docs/architecture.md)
   privateKey:
     algorithm: ECDSA
     size: 256

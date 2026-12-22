@@ -83,7 +83,7 @@ build: manifests generate fmt vet ## Compile every package.
 
 OPERATOR ?= extended-namespace
 
-# Default host: the Docker bridge resolver on this VM refuses Go's DNS queries, so "go mod download" fails on the bridge.
+# Default host: on some hosts the Docker bridge resolver refuses Go's DNS queries, so "go mod download" fails on the bridge.
 DOCKER_BUILD_NETWORK ?= host
 
 .PHONY: docker-build
@@ -201,7 +201,7 @@ collector-redaction-test: ## Check, in a local Collector container, that trace s
 	hack/collector-redaction-test.sh
 
 .PHONY: tenant-e2e
-tenant-e2e: ## Run the milestone 6 tenant e2e on kind (E2E_GROUPS="traffic mtls", E2E_QUIET_SECONDS=300).
+tenant-e2e: ## Run the tenant e2e on kind (E2E_GROUPS="traffic mtls", E2E_QUIET_SECONDS=300).
 	hack/tenant-e2e.sh $(E2E_GROUPS)
 
 .PHONY: cover-check

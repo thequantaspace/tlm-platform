@@ -114,7 +114,7 @@ func expectIngressKept(stored *tlmv1alpha1.ServiceBlueprint) {
 	Expect(got.Generation).To(Equal(stored.Generation))
 }
 
-var _ = Describe("Onboarding webhook rules (milestone 8)", func() {
+var _ = Describe("Onboarding webhook rules", func() {
 	Context("T-admin-frozen", func() {
 		DescribeTable("allows an admin change before the admin is provisioned",
 			func(change tenantChange) {
@@ -218,7 +218,7 @@ var _ = Describe("Onboarding webhook rules (milestone 8)", func() {
 	})
 })
 
-var _ = Describe("Reserved names in the blueprint webhook (milestone 8, B1)", func() {
+var _ = Describe("Reserved names in the blueprint webhook", func() {
 	DescribeTable("denies a reserved blueprint name on create, with the CRD rule removed",
 		func(name string) {
 			bp := validBlueprint(func(bp *tlmv1alpha1.ServiceBlueprint) {

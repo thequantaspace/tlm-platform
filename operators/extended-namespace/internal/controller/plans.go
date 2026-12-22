@@ -40,7 +40,7 @@ func resources(cpu, memory string) corev1.ResourceList {
 	}
 }
 
-// planTable holds the sizes of ADR 0001 decisions 21 and 29. A new plan is a new row.
+// planTable holds the size of each plan. A new plan is a new row.
 var planTable = map[tlmv1alpha1.Plan]planSizing{
 	tlmv1alpha1.PlanFree: {
 		quota: corev1.ResourceList{

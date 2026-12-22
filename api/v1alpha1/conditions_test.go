@@ -55,13 +55,13 @@ func TestServiceReadyConditionType(t *testing.T) {
 
 const nameVideoCalls = "video-calls"
 
-// blueprintNamePattern is the ADR 0001 decision 41 pattern. TestBlueprintNamePatternMatchesCRD proves that
+// blueprintNamePattern is the ServiceBlueprint name pattern. TestBlueprintNamePatternMatchesCRD proves that
 // the CRD rule uses this exact string.
 const blueprintNamePattern = `^[a-z][a-z0-9]*(-[a-z][a-z0-9]*)*$`
 
 var blueprintName = regexp.MustCompile(blueprintNamePattern)
 
-// nameFromServiceReadyCondition inverts ServiceReadyConditionType for names that match decision 41:
+// nameFromServiceReadyCondition inverts ServiceReadyConditionType for names that match that pattern:
 // drop the suffix, put '-' before every capital but the first, and lowercase.
 func nameFromServiceReadyCondition(conditionType string) string {
 	prefix := strings.TrimSuffix(conditionType, "ServiceReady")
@@ -124,7 +124,7 @@ func TestBlueprintNamePatternMatchesCRD(t *testing.T) {
 	t.Fatalf("no root rule %q in the ServiceBlueprint CRD", want)
 }
 
-// randomBlueprintName builds a name that matches decision 41 by construction, with 1 to 63 characters.
+// randomBlueprintName builds a name that matches the pattern by construction, with 1 to 63 characters.
 func randomBlueprintName(r *rand.Rand) string {
 	const letters = "abcdefghijklmnopqrstuvwxyz"
 	const alnum = letters + "0123456789"
@@ -172,7 +172,7 @@ func TestServiceReadyConditionType_Decision41(t *testing.T) {
 		multiSegment := 0
 		for _, name := range names {
 			if !blueprintName.MatchString(name) || len(name) > 63 {
-				t.Fatalf("generator produced %q, which decision 41 rejects", name)
+				t.Fatalf("generator produced %q, which the pattern rejects", name)
 			}
 			lengths[len(name)] = true
 			if strings.Contains(name, "-") {

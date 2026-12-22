@@ -401,8 +401,7 @@ spec:
         type: object
         x-kubernetes-validations:
         - message: metadata.name must be lowercase segments joined by single '-',
-            each starting with a letter, at most 63 characters (ADR 0001 decision
-            41)
+            each starting with a letter, at most 63 characters
           rule: self.metadata.name.size() <= 63 && self.metadata.name.matches('^[a-z][a-z0-9]*(-[a-z][a-z0-9]*)*$')
         - message: 'metadata.name is reserved: names starting with tlm-, default and
             otel-collector are already used by TLM and every tenant namespace'

@@ -90,7 +90,7 @@ func writeRelease(ns, name, manifest string) {
 	}, timeout, interval).Should(Succeed())
 }
 
-var _ = Describe("Tenant controller edges (milestone 10)", func() {
+var _ = Describe("Tenant controller edges", func() {
 	var (
 		tenant string
 		ns     string

@@ -13,10 +13,10 @@
 # limitations under the License.
 
 
-# The tenant operator reads this file once at startup (ADR 0001 decision 6), so a change needs a rollout.
+# The tenant operator reads this file once at startup, so a change needs a rollout.
 # hack/deploy-operator.sh replaces the rootDomain line when TLM_ROOT_DOMAIN is set.
 # readinessKinds lists the kinds, besides Deployment and StatefulSet, whose Ready condition counts
-# when they appear in a release (decision 34). Each needs a read-only grant, see rbac/readiness-kinds.yaml.
+# when they appear in a release. Each needs a read-only grant, see rbac/readiness-kinds.yaml.
 apiVersion: v1
 kind: ConfigMap
 metadata:
