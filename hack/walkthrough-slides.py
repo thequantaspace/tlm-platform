@@ -95,7 +95,29 @@ PHASES = [
                 ("messaging", "Stores the message (201) and returns it when the channel is read (200)."),
                 ("realtime-gateway", "Messaging hands the new message to realtime-gateway, which fans it out "
                  "through Redis to every open socket of the tenant.")]),
-    dict(step=7, name="Isolate",
+    dict(step=7, name="Observe",
+         headline="Every request leaves a trace",
+         story="Envoy starts a trace for every request, and each Nexus service adds its own span. The spans go "
+               "through the platform's OpenTelemetry Collector to Tempo, where we read the message's trace back.",
+         notes=[("tlm-gateway", "Envoy's spans: the request arriving at the gateway, and the route of this "
+                 "tenant's <code>messaging</code> service forwarding it."),
+                ("messaging", "The service's span, tagged with the tenant. Inside it, messaging asks "
+                 "<code>workspace</code> whether the channel exists and hands the message to "
+                 "<code>realtime-gateway</code>."),
+                ("One collector for all tenants", "Each tenant namespace has an <code>otel-collector</code> name "
+                 "that points at the platform's collector, which strips query strings before Tempo stores a "
+                 "trace.")]),
+    dict(step=7, image="docs/walkthrough/grafana-trace.png", name="Observe",
+         headline="The same trace in Grafana",
+         story="Grafana reads Tempo, so the trace ID printed in the terminal opens the same request as a "
+               "timeline.",
+         notes=[("A timeline of spans", "Each bar is a span. A nested bar is a call the service made while "
+                 "it handled the request."),
+                ("Tenant on every span", "The messaging span carries the tenant, the route and the status code, "
+                 "so one tenant's requests can be told from another's."),
+                ("Metrics in the same place", "Prometheus scrapes every service's <code>/metrics</code>, and "
+                 "Grafana also holds TLM's onboarding and deletion dashboards.")]),
+    dict(step=8, name="Isolate",
          headline="Tenants share a cluster, not data",
          story="We send the premium admin's token to nexus-free. It is refused, because nothing about one "
                "tenant is valid in another.",
@@ -104,7 +126,7 @@ PHASES = [
                 ("Separate networks", "Each tenant namespace denies traffic by default. Its policies admit "
                  "Envoy, Prometheus, the namespace itself and TLM's onboarding calls, never another tenant."),
                 ("Separate data", "Each tenant runs its own Postgres and Redis in its own namespace.")]),
-    dict(step=8, split="$ kubectl apply", name="Extend",
+    dict(step=9, split="$ kubectl apply", name="Extend",
          headline="The app grows without touching TLM",
          story="Nexus adds a search service. To offer it to tenants, it registers one more blueprint. TLM's "
                "code and configuration do not change.",
@@ -114,7 +136,7 @@ PHASES = [
                  "tenant runs it unless it turns it off."),
                 ("valueMapping, readiness, ingress", "Which tenant and plan values fill the service's settings, "
                  "which condition means it is ready, and the path it serves.")]),
-    dict(step=8, part=2, name="Extend",
+    dict(step=9, part=2, name="Extend",
          headline="Every tenant picks up the new service",
          story="Applying the blueprint is the whole rollout. The tenant operator watches the catalog, starts "
                "watching the new kind at run time, and reconciles every Tenant.",
@@ -124,27 +146,27 @@ PHASES = [
                  "already had."),
                 ("End to end", "Searching for <code>hello</code> finds the message posted earlier, answered by the "
                  "new search service.")]),
-    dict(step=9, name="Offboard",
+    dict(step=10, name="Offboard",
          headline="Removing a customer is one command",
          story="We delete both Tenants. TLM's cleanup finalizer keeps each one visible as Deleting until "
-               "everything TLM created for it is gone. Both were gone in 39 seconds.",
+               "everything TLM created for it is gone. Both were gone in 34 seconds.",
          notes=[("Namespace first", "TLM deletes the ExtendedNamespace in the foreground, so "
                  "<code>tenant-&lt;name&gt;</code> and everything in it are deleted."),
                 ("Apps clean up after themselves", "Each Helm operator uninstalls its release, and CloudNativePG "
                  "deletes the database. TLM never removes another controller's finalizer."),
                 ("Then the Tenant goes", "Only when the namespace is really gone does TLM remove its finalizer "
                  "and let the Tenant go.")]),
-    dict(step=10, name="Retire",
+    dict(step=11, name="Retire",
          headline="Services can leave the catalog too",
          story="Deleting the search blueprint takes search out of the catalog. The catalog is back to the 8 "
                "blueprints we started with.",
          notes=[("Pruned from tenants", "For any tenant still running it, TLM prunes the resource whose "
                  "blueprint no longer applies, and its Helm operator uninstalls the release."),
                 ("No restart", "Neither adding nor removing a blueprint needs a TLM rebuild or restart."),
-                ("The whole run", "From the first Tenant to the last cleanup, the walkthrough took 143 seconds.")]),
+                ("The whole run", "From the first Tenant to the last cleanup, the walkthrough took 168 seconds.")]),
 ]
 
-COVER_PHASES = ["Register", "Declare", "Provision", "Route", "Invite", "Use", "Isolate", "Extend", "Offboard", "Retire"]
+COVER_PHASES = ["Register", "Declare", "Provision", "Route", "Invite", "Use", "Observe", "Isolate", "Extend", "Offboard", "Retire"]
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
@@ -203,10 +225,9 @@ def render(agg, text, cols, png, work):
 LAYOUTS = {"stacked": (1192, 352), "side": (700, 448)}
 
 
-def pick_layout(size):
-    """The layout that draws the output largest, and that scale."""
+def pick_layout(size, cap):
+    """The layout that draws the image largest, and that scale. <cap> is the largest scale allowed."""
     w, h = size
-    cap = MAX_TEXT_PX / FONT_SIZE
     scales = {name: min(bw / w, bh / h, cap) for name, (bw, bh) in LAYOUTS.items()}
     name = max(scales, key=scales.get)
     return name, scales[name]
@@ -221,7 +242,7 @@ def tracker(current):
 
 
 def phase_slide(n, phase, png, size):
-    layout, scale = pick_layout(size)
+    layout, scale = pick_layout(size, 1.0 if "image" in phase else MAX_TEXT_PX / FONT_SIZE)
     number = COVER_PHASES.index(phase["name"]) + 1
     notes = "".join(f'<div class="note"><h4>{html.escape(t)}</h4><p>{body}</p></div>' for t, body in phase["notes"])
     return f"""<section class="slide phase {layout}">
@@ -316,7 +337,7 @@ footer { height: 40px; display: flex; justify-content: space-between; align-item
 .lede { font-size: 19px; line-height: 1.5; color: #d8d8d8; max-width: 1000px; margin: 0 0 12px; }
 .journey { list-style: none; padding: 0; margin: 34px 0 0; display: flex; gap: 8px; }
 .journey li { flex: 1; border-top: 3px solid #0086FF; padding-top: 10px; font-size: 15px; color: #fff; }
-.journey li:nth-child(n+8) { border-top-color: #D62293; }
+.journey li:nth-child(n+9) { border-top-color: #D62293; }
 .journey li b { display: block; font-size: 22px; color: #93EAFF; margin-bottom: 2px; }
 .counts { font-size: 19px; color: #d8d8d8; margin: 0 0 30px; }
 .counts b { color: #93EAFF; font-size: 26px; margin-right: 4px; }
@@ -337,8 +358,13 @@ def main():
         work = Path(tmp)
         pages = [COVER]
         for n, phase in enumerate(PHASES, 2):
-            png = work / f"slide-{n:02d}.png"
-            size = render(agg, slide_text(steps, phase), cols, png, work)
+            if "image" in phase:  # a screenshot we keep next to the cast, such as the trace in Grafana
+                png = ROOT / phase["image"]
+                with Image.open(png) as im:
+                    size = im.size
+            else:
+                png = work / f"slide-{n:02d}.png"
+                size = render(agg, slide_text(steps, phase), cols, png, work)
             pages.append(phase_slide(n, phase, png, size))
         pages.append(CLOSING)
         page = work / "slides.html"

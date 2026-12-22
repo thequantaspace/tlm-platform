@@ -209,7 +209,7 @@ cover-check: ## Check per-package statement coverage in cover.out against hack/c
 	hack/coverage-floor.sh cover.out hack/coverage-floors.txt
 
 .PHONY: walkthrough
-walkthrough: ## Run the walkthrough on a cluster with Nexus installed: a free and a subscription Tenant, the premium admin's sign-in and a message, tenant isolation, then the search service onboarded and removed.
+walkthrough: ## Run the walkthrough on a cluster with Nexus installed: a free and a subscription Tenant, the premium admin's sign-in and a message, its trace, tenant isolation, then the search service onboarded and removed.
 	hack/walkthrough.sh
 
 .PHONY: record-walkthrough

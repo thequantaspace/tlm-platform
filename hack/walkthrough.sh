@@ -14,10 +14,12 @@
 #   5. the premium admin signs in: the setup link from the welcome email (Mailpit), a generated secret, POST /setup
 #      and POST /login; the JWT stays in a private file and is shown only as $JWT
 #   6. the app: a channel, a websocket client, a message, the channel's history and the frame the socket received
-#   7. isolation: the premium JWT gets 401 on the free tenant's host
-#   8. the search blueprint registered: the premium Tenant gets search, and GET /search?q=hello finds the message
-#   9. both Tenants deleted and followed until they are gone
-#  10. the search blueprint removed again
+#   7. tracing: the message's trace, read from Tempo through the API server and drawn as a span tree, from the
+#      gateway through messaging to workspace and realtime-gateway
+#   8. isolation: the premium JWT gets 401 on the free tenant's host
+#   9. the search blueprint registered: the premium Tenant gets search, and GET /search?q=hello finds the message
+#  10. both Tenants deleted and followed until they are gone
+#  11. the search blueprint removed again
 #
 # Usage: hack/walkthrough.sh (or make walkthrough). It needs a running platform with Nexus installed (README
 # quickstart), Mailpit and the search operator, and it leaves the cluster as it found it: neither Tenant, no search
@@ -62,6 +64,8 @@ MAIL_NS=platform-mail
 MAIL_SVC=mailpit
 MAIL_UI_PORT=8025
 GATEWAY_NS=envoy-gateway-system
+TEMPO_API=/api/v1/namespaces/platform-observability/services/tempo:3200/proxy/api   # Tempo's HTTP API, proxied
+TRACE_SERVICES=4  # tlm-gateway, messaging, workspace and realtime-gateway: the trace is whole
 WILDCARD_CERT=tlm-gateway-wildcard
 SETUP_PATH=/setup
 WAIT=300          # the longest we wait for any one step
@@ -134,6 +138,41 @@ has_search() {
 # workspace_replicas <tenant> <want>: the workspace Deployment has <want> replicas, all ready.
 workspace_replicas() {
   [[ "$(k -n "tenant-$1" get deploy workspace -o jsonpath='{.spec.replicas}/{.status.readyReplicas}' 2>/dev/null)" == "$2/$2" ]]
+}
+
+# message_trace <since>: the ID of the newest trace of the premium tenant's POST /messages since <since> (epoch
+# seconds), once Tempo has spans from all TRACE_SERVICES services. The collector batches spans, so a trace arrives
+# in parts.
+message_trace() {
+  local q id
+  q="$(jq -rn --arg t "${PREMIUM}" '"{ resource.tenant = \"\($t)\" && name = \"POST /messages\" }" | @uri')"
+  # Tempo's start and end select storage blocks, not traces, so older traces can come back: keep the newest one
+  # that started at or after <since>.
+  id="$(k get --raw "${TEMPO_API}/search?q=${q}&start=$1&end=$(($(date +%s) + 60))&limit=50" 2>/dev/null |
+    jq -r --argjson since "$1" '[.traces[]? | select((.startTimeUnixNano | tonumber) >= $since * 1e9)]
+      | sort_by(.startTimeUnixNano | tonumber) | last | .traceID // empty')" && [[ -n "${id}" ]] || return 1
+  k get --raw "${TEMPO_API}/traces/${id}" >"${PRIV}/trace.json" 2>/dev/null || return 1
+  [[ "$(jq '[.batches[].resource.attributes[] | select(.key == "service.name") | .value.stringValue] | unique | length' \
+    "${PRIV}/trace.json")" -ge "${TRACE_SERVICES}" ]] || return 1
+  printf '%s' "${id}" >"${PRIV}/trace.id"
+}
+
+# span_tree <trace.json>: one line per span, as a tree in start order: service, span name, duration in ms.
+span_tree() {
+  jq -r '
+    [.batches[] | (.resource.attributes[] | select(.key == "service.name") | .value.stringValue) as $svc
+      | .scopeSpans[].spans[]
+      | {id: .spanId, p: (.parentSpanId // ""), svc: $svc, name: .name, t: (.startTimeUnixNano | tonumber),
+         ms: ((((.endTimeUnixNano | tonumber) - (.startTimeUnixNano | tonumber)) / 1e5 | round) / 10)}] as $all
+    | ($all | map(.id)) as $ids
+    | def line($s): "\($s.svc): \($s.name)  \($s.ms) ms";
+      def tree($id; $pre):
+        ([$all[] | select(.p == $id)] | sort_by(.t)) as $k
+        | range(0; $k | length) as $i | ($i == ($k | length) - 1) as $last
+        | "\($pre)\(if $last then "└─ " else "├─ " end)\(line($k[$i]))",
+          tree($k[$i].id; $pre + (if $last then "   " else "│  " end));
+      ($all | map(select(.p as $p | $ids | index($p) | not)) | sort_by(.t))[]
+      | "  \(line(.))", tree(.id; "  ")' "$1"
 }
 
 # follow <seconds> <since> <check> <tenant...>: one line per phase change of each Tenant, with the time since
@@ -385,6 +424,7 @@ $(tenant_doc "${PREMIUM}" "Nexus Premium" subscription Grace Hopper "${PREMIUM_A
   until_ok 10 grep -sqE '^HTTP/1\.1 101' "${PRIV}/ws.h" || die "the websocket was not upgraded"
   private "${PRIV}/msg.json"
   jq -cn --arg c "${cid}" --arg m "${MESSAGE}" '{channelId:$c,text:$m}' >"${PRIV}/msg.json"
+  posted_at=$(date +%s)
   show "curl -s -H \"Authorization: Bearer \$JWT\" --json '{\"channelId\":\"${cid}\",\"text\":\"${MESSAGE}\"}'${TLS_SHOWN} https://${HOST}/messages"
   call POST /messages "${PRIV}/msg.json" auth
   [[ "${GET_CODE}" == 201 ]] || die "POST /messages answered ${GET_CODE}"
@@ -405,14 +445,26 @@ $(tenant_doc "${PREMIUM}" "Nexus Premium" subscription Grace Hopper "${PREMIUM_A
   ok "the message is stored and was pushed to the open socket"
   pause
 
-  step "7. Tenants are isolated: the premium JWT means nothing on the free tenant"
+  step "7. Every request is traced: the message, from the gateway through three services"
+  show "TEMPO=${TEMPO_API}   # Tempo's API, through the API server"
+  show "kubectl get --raw \"\$TEMPO/search?q={ resource.tenant = \\\"${PREMIUM}\\\" && name = \\\"POST /messages\\\" }\""
+  until_ok 90 message_trace "$((posted_at - 5))" || die "Tempo had no whole trace of POST /messages within 90s"
+  trace_id="$(cat "${PRIV}/trace.id")"
+  printf '  trace %s\n' "${trace_id}"
+  show "kubectl get --raw \"\$TEMPO/traces/${trace_id}\"   # drawn as a span tree"
+  span_tree "${PRIV}/trace.json"
+  ok "one trace: Envoy, then messaging, which asked workspace about the channel and handed off to realtime-gateway"
+  say "(the same trace in Grafana: Explore, data source Tempo, trace ID ${trace_id})"
+  pause
+
+  step "8. Tenants are isolated: the premium JWT means nothing on the free tenant"
   at_tenant "${FREE}"
   say "(the same JWT, sent to ${HOST})"
   get_until /channels 401 workspace auth || die "the premium JWT was not refused by ${HOST}"
   at_tenant "${PREMIUM}"
   pause
 
-  step "8. Nexus adds a search service: one new blueprint, no TLM change"
+  step "9. Nexus adds a search service: one new blueprint, no TLM change"
   show "grep -v '^ *#' ${SEARCH_FILE_SHOWN}   # the blueprint, without its comments"
   grep -v '^ *#' "${SEARCH_FILE}"
   show "kubectl apply --server-side -f ${SEARCH_FILE_SHOWN}"
@@ -427,7 +479,7 @@ $(tenant_doc "${PREMIUM}" "Nexus Premium" subscription Grace Hopper "${PREMIUM_A
   say "(search reached through the tenant's new route, and it finds the message)"
   pause
 
-  step "9. Deleting the tenants removes everything TLM created for them"
+  step "10. Deleting the tenants removes everything TLM created for them"
   show "kubectl delete tenants ${FREE} ${PREMIUM} --wait=false"
   k delete tenant "${FREE}" "${PREMIUM}" --wait=false || die "kubectl delete failed"
   t2=${SECONDS}
@@ -438,7 +490,7 @@ $(tenant_doc "${PREMIUM}" "Nexus Premium" subscription Grace Hopper "${PREMIUM_A
   ok "both Tenants and their namespaces are gone after $((SECONDS - t2))s"
   pause
 
-  step "10. Removing the blueprint takes search away again"
+  step "11. Removing the blueprint takes search away again"
   show "kubectl delete -f ${SEARCH_FILE_SHOWN}"
   k delete -f "${SEARCH_FILE}" --wait=false || die "kubectl delete failed"
   until_ok "${WAIT}" no_search_anywhere || die "SearchService objects remain ${WAIT}s after the blueprint went"

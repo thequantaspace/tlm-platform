@@ -4,11 +4,11 @@ TLM is a Kubernetes platform that provisions isolated tenants and deploys apps i
 
 TLM is app-agnostic. [Nexus](https://github.com/thequantaspace/nexus), a multi-channel conversational chat application, is the reference app it deploys. An app plugs in by registering one ServiceBlueprint per service, so we add a service to every tenant without changing TLM.
 
-![The TLM walkthrough: the tenants nexus-free and nexus-premium created and followed to Ready, the premium admin signed in, posting a message, the premium token refused by nexus-free, the search blueprint registered and the message found through search, both tenants deleted](docs/walkthrough/tlm-walkthrough.gif)
+![The TLM walkthrough: the tenants nexus-free and nexus-premium created and followed to Ready, the premium admin signed in, posting a message, the message's trace read from Tempo, the premium token refused by nexus-free, the search blueprint registered and the message found through search, both tenants deleted](docs/walkthrough/tlm-walkthrough.gif)
 
 The walkthrough above is `hack/walkthrough.sh`, recorded with `hack/record-walkthrough.sh` ([cast](docs/walkthrough/tlm-walkthrough.cast)). We recorded it on a real domain with a public Let's Encrypt certificate ([Run on a real domain](#run-on-a-real-domain)).
 
-For a slower read, [How a tenant is onboarded with TLM](docs/walkthrough/tlm-walkthrough-slides.pdf) tells the same recording as a story: the ten phases a tenant goes through, from registering the app's services to retiring one, each with its terminal output and what TLM does in that phase. `make walkthrough-slides` rebuilds the slides from the cast.
+For a slower read, [How a tenant is onboarded with TLM](docs/walkthrough/tlm-walkthrough-slides.pdf) tells the same recording as a story: the eleven phases a tenant goes through, from registering the app's services to retiring one, each with its terminal output and what TLM does in that phase, and the message's trace as Grafana shows it. `make walkthrough-slides` rebuilds the slides from the cast.
 
 ## Prerequisites
 
@@ -58,7 +58,7 @@ We keep this repository and [Nexus](https://github.com/thequantaspace/nexus) sid
    curl --cacert platform-ca.crt -H "Authorization: Bearer $JWT" https://acme.127.0.0.1.nip.io/channels
    ```
 
-5. Run the walkthrough. It creates two tenants, `nexus-free` on the free plan and `nexus-premium` on the subscription plan. On `nexus-premium` it signs the admin in and posts a message, and then shows that the premium token gets 401 on `nexus-free`. It registers the search blueprint and finds the message through search. At the end it deletes both tenants and the blueprint, so it leaves the cluster as it found it. It takes about two minutes on a ready cluster.
+5. Run the walkthrough. It creates two tenants, `nexus-free` on the free plan and `nexus-premium` on the subscription plan. On `nexus-premium` it signs the admin in, posts a message and reads that request's trace from Tempo as a span tree, and then shows that the premium token gets 401 on `nexus-free`. It registers the search blueprint and finds the message through search. At the end it deletes both tenants and the blueprint, so it leaves the cluster as it found it. It takes about three minutes on a ready cluster.
 
    ```sh
    make walkthrough
