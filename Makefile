@@ -216,6 +216,10 @@ walkthrough: ## Run the walkthrough on a cluster with Nexus installed: a free an
 record-walkthrough: ## Record the walkthrough into docs/walkthrough/tlm-walkthrough.cast and .gif, then check their hygiene and size.
 	hack/record-walkthrough.sh
 
+.PHONY: walkthrough-slides
+walkthrough-slides: ## Build docs/walkthrough/tlm-walkthrough-slides.pdf, one slide per walkthrough step, from the recorded cast.
+	python3 -I hack/walkthrough-slides.py
+
 .PHONY: platform-down
 platform-down: ## Delete the kind cluster.
 	kind delete cluster --name $(CLUSTER_NAME)

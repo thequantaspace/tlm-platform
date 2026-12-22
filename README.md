@@ -2,11 +2,13 @@
 
 TLM is a Kubernetes platform that provisions isolated tenants and deploys apps into them. You declare a tenant as one `Tenant` custom resource. TLM gives it its own namespace, prerequisites, certificates and data stores, deploys every service registered for it through a `ServiceBlueprint`, and exposes it at its own subdomain. When you delete the `Tenant`, TLM removes everything it created for it.
 
-TLM is app-agnostic. [Nexus](https://github.com/thequantaspace/nexus), a Slack-like team chat app, is the reference app it deploys. An app plugs in by registering one ServiceBlueprint per service, so we add a service to every tenant without changing TLM.
+TLM is app-agnostic. [Nexus](https://github.com/thequantaspace/nexus), a multi-channel conversational chat application, is the reference app it deploys. An app plugs in by registering one ServiceBlueprint per service, so we add a service to every tenant without changing TLM.
 
 ![The TLM walkthrough: the tenants nexus-free and nexus-premium created and followed to Ready, the premium admin signed in, posting a message, the premium token refused by nexus-free, the search blueprint registered and the message found through search, both tenants deleted](docs/walkthrough/tlm-walkthrough.gif)
 
 The walkthrough above is `hack/walkthrough.sh`, recorded with `hack/record-walkthrough.sh` ([cast](docs/walkthrough/tlm-walkthrough.cast)). We recorded it on a real domain with a public Let's Encrypt certificate ([Run on a real domain](#run-on-a-real-domain)).
+
+For a slower read, [the walkthrough slides](docs/walkthrough/tlm-walkthrough-slides.pdf) take the same recording one step per slide. Each slide shows the step's terminal output and says what we run, what we expect and what happened. `make walkthrough-slides` rebuilds them from the cast.
 
 ## Prerequisites
 
