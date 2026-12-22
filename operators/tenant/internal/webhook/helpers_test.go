@@ -90,7 +90,7 @@ func selector(key string) func(*tlmv1alpha1.ServiceBlueprint) {
 //   - plain: optIn, no parameters.
 //   - basis: optOut; later (subscription only) and labeled (tier label) depend on it.
 //   - needsopt, needssub and needssel each apply only with their case label, and depend on optdep
-//     (optIn), subdep (subscription only) and seldep (seldep label) for the decision 43 causes.
+//     (optIn), subdep (subscription only) and seldep (seldep label) for the extra causes.
 func installCatalog() {
 	minCount, maxCount, zero, one := int64(2), int64(10), int64(0), int64(1)
 	for _, bp := range []*tlmv1alpha1.ServiceBlueprint{

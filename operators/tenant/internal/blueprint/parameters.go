@@ -44,7 +44,7 @@ const (
 var ParameterOrigins = []string{OriginNoParameters, OriginUnknownParameter, OriginNull, OriginType, OriginMinimum, OriginMaximum}
 
 // CheckParameters validates a Tenant's features.<bp>.parameters against bp.Spec.Parameters
-// (ADR 0001 decision 5). path is spec.features[<bp>].parameters. Omitted parameters are fine,
+// . path is spec.features[<bp>].parameters. Omitted parameters are fine,
 // because the operator applies the blueprint's default.
 func CheckParameters(path *field.Path, bp *tlmv1alpha1.ServiceBlueprint, params *apiextensionsv1.JSON) field.ErrorList {
 	if params == nil || len(params.Raw) == 0 {

@@ -1,7 +1,7 @@
 # Copyright 2026 The TLM Authors
 # SPDX-License-Identifier: Apache-2.0
 #
-# Test blueprint for AC 18: only the subscription plan is eligible, so a free Tenant gets no
+# Test blueprint for testblueprints 18: only the subscription plan is eligible, so a free Tenant gets no
 # <Blueprint>ServiceReady condition and no entry in its ExtendedNamespace's spec.services. The target
 # kind is made up and has no CRD, so nothing is ever installed. The e2e deletes it after the check.
 apiVersion: tlm.quantaspace.com/v1alpha1

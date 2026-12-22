@@ -26,7 +26,7 @@ import (
 	tlmv1alpha1 "github.com/thequantaspace/tlm-platform/api/v1alpha1"
 )
 
-// A15: the poll interval is clamp(age/10, 30s, 10m), age being the time since the last invitation,
+// The poll interval is clamp(age/10, 30s, 10m), age being the time since the last invitation,
 // so a resend long after the first invite polls at the minimum again. The age comes from persisted
 // status only, so a fresh process computes the same interval.
 func TestPollIntervalRestartsAtEachInvitation(t *testing.T) {

@@ -37,7 +37,7 @@ const (
 	ReasonBackendTLSPolicyNotAccepted = "BackendTLSPolicyNotAccepted"
 	// ReasonRouteConflict means an HTTPRoute or BackendTLSPolicy of our name has another owner.
 	ReasonRouteConflict = "RouteConflict"
-	// ReasonSubdomainConflict means an older Tenant holds the subdomain (ADR 0001 decision 42).
+	// ReasonSubdomainConflict means an older Tenant holds the subdomain.
 	ReasonSubdomainConflict = "SubdomainConflict"
 )
 

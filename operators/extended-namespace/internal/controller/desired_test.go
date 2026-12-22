@@ -153,7 +153,7 @@ func TestCertificateNamesForLongestTenant(t *testing.T) {
 	g.Expect(hasCN).To(BeFalse())
 }
 
-func TestPlanTableMatchesADR21And29(t *testing.T) {
+func TestPlanTableSizes(t *testing.T) {
 	g := NewWithT(t)
 	free, sub := planTable[tlmv1alpha1.PlanFree], planTable[tlmv1alpha1.PlanSubscription]
 

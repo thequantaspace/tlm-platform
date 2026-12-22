@@ -1,7 +1,7 @@
 # Copyright 2026 The TLM Authors
 # SPDX-License-Identifier: Apache-2.0
 #
-# Test blueprints for AC 29: two blueprints that depend on each other and apply to every Tenant.
+# Test blueprints for testblueprints 29: two blueprints that depend on each other and apply to every Tenant.
 # The Tenant must show DependencyCycle on both, naming both, with TenantReady False and no crash.
 # Deleting them removes the cycle and the Tenant recovers.
 apiVersion: tlm.quantaspace.com/v1alpha1

@@ -41,7 +41,7 @@ var (
 	recorded    = func(s *State) { s.NotSentRecorded = true }
 )
 
-// TestDecide covers every row of design brief sections 4.2 to 4.5.
+// TestDecide covers every row of the bootstrap decision table.
 func TestDecide(t *testing.T) {
 	tests := []struct {
 		name string

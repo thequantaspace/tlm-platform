@@ -13,7 +13,7 @@
 # limitations under the License.
 
 
-# Read-only access to the kinds listed in readinessKinds in operator-config.yaml (ADR 0001 decision 34).
+# Read-only access to the kinds listed in readinessKinds in operator-config.yaml.
 # CloudNativePG is platform infrastructure that platform-up installs. An adopter who adds a kind there
 # adds its read-only rule here, or in a ClusterRole of their own bound to the same ServiceAccount.
 apiVersion: rbac.authorization.k8s.io/v1

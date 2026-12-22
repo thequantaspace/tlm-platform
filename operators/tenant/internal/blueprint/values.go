@@ -81,7 +81,7 @@ func IsReference(v string) bool {
 	return false
 }
 
-// RefKind is the kind of a valueMapping reference (ADR 0001 decision 13).
+// RefKind is the kind of a valueMapping reference.
 type RefKind int
 
 const (
@@ -98,7 +98,7 @@ type Reference struct {
 	Key, Feature, Parameter string
 }
 
-// ParseReference parses ref, which IsReference accepts, by the decision 13 grammar.
+// ParseReference parses ref, which IsReference accepts, by the valueMapping grammar.
 func ParseReference(ref string) (Reference, error) {
 	parts := strings.Split(ref, ".")
 	if slices.Contains(parts, "") {

@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 // Package blueprint resolves the ServiceBlueprint catalog for a Tenant: which blueprints apply,
-// the child spec each valueMapping gives (ADR 0001 decision 13) and the dependsOn order.
+// the child spec each valueMapping gives and the dependsOn order.
 package blueprint
 
 import (

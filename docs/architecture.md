@@ -1,438 +1,688 @@
-# TLM: overview
+# TLM architecture
 
-This document describes the design of TLM (Tenant Lifecycle Management), a multi-tenant provisioning platform for a Slack-like chat product. The platform is built from Kubernetes operators. A tenant is declared as a single custom resource, and the platform reconciles it into an isolated namespace that runs the full set of application services, reachable at the tenant's own subdomain. The design follows the Tenant Lifecycle Management (TLM) pattern used in production multi-tenant SaaS platforms. Status: draft.
+TLM (Tenant Lifecycle Management) is a set of Kubernetes operators that turns one `Tenant` resource into an isolated, routed and observable copy of an app. This document explains how TLM works: the platform it runs on, the two operators it adds, what each one watches and creates, and how the pieces connect. Every claim names the file that implements it, so you can check it against the code.
 
-## Goal
+For field-by-field API detail, see the [API reference](api-reference.md). For what an app team ships, see [Bring your own app](bring-your-own-app.md).
 
-When a customer company signs up, an admin applies one `Tenant` custom resource. The operator then:
+## What TLM is
 
-1. Creates a dedicated namespace for the tenant.
-2. Creates the auth service CR first and waits until its status reports Ready.
-3. Creates the remaining service CRs in dependency order. The ServiceBlueprint catalog, the plan and the tenant's features decide which ones apply and with what Helm values.
-4. Exposes the tenant at `<subdomain>.<root-domain>`, for example `acme.example.com`, through HTTPRoutes on the shared Gateway, one per service that serves HTTP paths.
-5. Creates the workspace admin and sends a welcome invite with a single-use link where the admin sets their own password.
-6. Reports progress and the tenant URL in `status`.
-7. Cleans up everything when the Tenant is deleted, using a finalizer.
+A multi-tenant SaaS product gives each customer its own copy of the app, with its own namespace, data stores, certificates and subdomain. We want the platform to know nothing about the app. The app describes each of its services once, as a `ServiceBlueprint`, and TLM applies those descriptions to every Tenant that qualifies, keeps them converged, and removes them when the Tenant goes.
 
-## Architecture
+The system has three layers:
 
-The system has two layers of operators. The tenant operator is a Go operator built with Kubebuilder, in the style of TLM. It never creates Deployments itself.
-
-- **Tenant operator**: reconciles each `Tenant` CR into one CR per service, with the tenant-specific Helm values filled in, such as replicas, autoscaling, feature flags and the tenant URL. It watches those CRs and rolls their status up into the Tenant's status.
-- **Service operators (one per service kind)**: each service is packaged as a Helm chart with defaults in `values.yaml`. Each one has its own Helm-based operator, scaffolded with `operator-sdk init --plugins helm`, and its own CRD, such as `AuthService`. The CR's `spec` is merged over the chart defaults. The operator installs or upgrades the release, keeps it in the desired state, and reports the release status on the CR.
-
-The flow is Tenant CR, then the tenant operator, then the service CRs, then the Helm operators, then the Helm releases. Status flows back the other way.
-
-Service CRDs use the API group `nexus.quantaspace.com/v1alpha1`. The service kinds are `AuthService`, `WorkspaceService`, `MessagingService`, `RealtimeGateway`, `NotificationService` and `VideoService`, plus the optional `SearchService` (milestone 10), and the data stores add `PostgresInstance` and `RedisInstance`. Charts live under `/charts/<name>`, and the Helm operators live under `/operators/helm/<name>`.
+- **The platform** is installed once per cluster by `hack/platform-up.sh`: a kind cluster with Calico, cert-manager and the platform CA, Envoy Gateway, the observability stack, Mailpit and CloudNativePG.
+- **TLM** is three CRDs (`Tenant`, `ExtendedNamespace`, `ServiceBlueprint`, all in `tlm.quantaspace.com/v1alpha1`, all cluster-scoped) and two Go operators built with controller-runtime: the tenant operator and the ExtendedNamespace operator. Both run in `tlm-system`.
+- **The app** brings one Helm chart and one Helm-based operator per service kind, and a catalog of ServiceBlueprints. Our reference app is [Nexus](https://github.com/thequantaspace/nexus), a team chat app. TLM's Go code never names it.
 
 ```mermaid
 flowchart TB
-  subgraph cluster["Cluster scope"]
-    catalog["ServiceBlueprint catalog"]
-    tenant["Tenant CR"]
-    top["Tenant operator (Kubebuilder, Go)"]
-    ens["Extended namespace operator"]
-    helm["Helm operators (one per service kind)"]
+  subgraph platform["Platform, installed once by platform-up"]
+    pki["cert-manager and the platform-ca ClusterIssuer"]
+    gw["Envoy Gateway and the shared Gateway tlm-gateway"]
+    obs["Prometheus, OpenTelemetry Collector, Tempo, Grafana"]
+    mail["Mailpit in platform-mail"]
+    cnpg["CloudNativePG operator"]
   end
-  subgraph ns["Namespace tenant-name"]
-    crs["Service CRs (one per applicable blueprint)"]
-    rel["Helm releases: Deployments, Services, HPAs, PDBs"]
-    pre["Prerequisites: service accounts, network policies, connections"]
+  subgraph tlm["TLM, in tlm-system"]
+    top["Tenant operator"]
+    ens["ExtendedNamespace operator"]
   end
-  top -- reads --> catalog
-  top -- watches --> tenant
-  top -- creates --> ens
-  top -- creates --> crs
-  crs -. status .-> top
-  ens -- creates --> pre
-  helm -- watches --> crs
-  helm -- installs, upgrades --> rel
+  subgraph app["App, in nexus-system"]
+    helm["Helm operators, one per service kind"]
+  end
+  catalog["ServiceBlueprint catalog, cluster-scoped"]
+  subgraph tns["Namespace tenant-acme"]
+    pre["Prerequisites: ServiceAccounts, Certificates, NetworkPolicies, quota"]
+    crs["Child CRs, one per applicable blueprint"]
+    rel["Helm releases: Deployments, StatefulSets, Services"]
+    routes["HTTPRoutes and BackendTLSPolicies"]
+  end
+  tenant["Tenant acme"]
+  tenant --> top
+  catalog --> top
+  top --> ens
+  ens --> pre
+  pki --> pre
+  top --> crs
+  top --> routes
+  crs --> helm
+  helm --> rel
+  gw --> routes
+  routes --> rel
 ```
 
-The tenant operator watches the cluster-scoped Tenant CR. It asks the extended namespace operator for the tenant namespace and its prerequisites, then creates the service CRs in that namespace. The Helm operators turn those CRs into releases, and the status flows back up to the Tenant.
+The main flow is Tenant, then the tenant operator, then child CRs, then the app's Helm operators, then Helm releases. Status flows back the same way: each Helm operator writes its release status on the child CR, and the tenant operator rolls the child CRs up into the Tenant's status.
 
-## Extended namespace operator
+We use these terms throughout:
 
-Every tenant runs in its own namespace, `tenant-<name>`. Kubernetes already has a built-in `Namespace` kind, so this operator owns a separate kind called `ExtendedNamespace`. It's cluster-scoped and lives in the API group `tlm.quantaspace.com/v1alpha1`.
-
-- The tenant operator creates one `ExtendedNamespace` CR per Tenant, owned by that Tenant.
-- The extended namespace operator creates the namespace, plus every prerequisite the services need in it: service accounts, network policies and service connections.
-- It reports Ready in its status. The tenant operator creates the service CRs only after that.
-- When the CR is deleted, the namespace and everything in it are deleted too. The tenant operator deletes it with foreground propagation, so it stays, with the `foregroundDeletion` finalizer, until `tenant-<name>` is gone. The operator adds no finalizer of its own. While the CR is deleting, it applies and prunes nothing, and reports `Ready=False` with reason `Terminating`. The message says what the namespace still waits for: the messages of its True `NamespaceFinalizersRemaining`, `NamespaceContentRemaining` and deletion-failure conditions, in that order so the cap never cuts the blocking finalizer's name, for example `Some content in the namespace has finalizers remaining: helm.sdk.operatorframework.io/uninstall-release in 1 resource instances`, capped at 1024 characters. Once the namespace is gone, it says `namespace tenant-<name> is gone`; for a namespace it doesn't control, `namespace tenant-<name> is not controlled by this ExtendedNamespace`.
-
-### Prerequisites per tenant namespace
-
-| Resource | What it does |
+| Term | Meaning |
 | --- | --- |
-| Namespace | `tenant-<name>`, labelled `tlm.quantaspace.com/tenant: <name>` and `tlm.quantaspace.com/plan: <plan>`. Pod Security Admission is set to `restricted`. The shared Gateway accepts HTTPRoutes only from namespaces that carry the tenant label. |
-| ServiceAccounts | One per service, so each service runs with its own identity. |
-| RBAC | A minimal Role and RoleBinding for each service account. |
-| NetworkPolicies | Deny all by default. Then allow traffic within the namespace, from the Envoy Gateway proxy pods in `envoy-gateway-system` and from Prometheus, and egress to the OpenTelemetry Collector and cluster DNS. The pods that send mail may also reach the SMTP port of the shared Mailpit in `platform-mail`, and nothing else in that namespace (ADR 0001 decision 44). When a blueprint declares onboarding hooks, `allow-from-tenant-operator` admits the tenant operator's pods from `tlm-system`, only to those blueprints' pods and only on the hook ports (ADR 0001 decision 45). Services request certificates through the Kubernetes API, so no rule opens a path to `platform-pki`. |
-| Certificates | One cert-manager Certificate per service from `platform-ca`. Its Secret holds the service's certificate, key and `ca.crt`, the root CA certificate the service uses to verify peers. |
-| Service connections | An `ExternalName` Service that points to the Collector. |
-| ResourceQuota and LimitRange | Sized by plan, so a free tenant can't exhaust cluster capacity. |
+| Platform | The cluster services that `hack/platform-up.sh` installs before any Tenant exists. |
+| Tenant | One customer. A cluster-scoped CR with a subdomain, a plan, an admin and feature settings. |
+| ServiceBlueprint | One service of the app: the CR kind to create, its dependencies, eligibility, value mapping, readiness condition, routes and onboarding hooks. |
+| ExtendedNamespace | The tenant's namespace and its prerequisites. The tenant operator writes it, and the ExtendedNamespace operator reconciles it. |
+| Child CR | The CR the tenant operator creates in `tenant-<name>` for one applicable blueprint, such as an `AuthService` named `auth`. |
+| Plan | `free` or `subscription`. It picks plan values for the child CRs and the namespace quota. |
 
-The service list comes from the blueprints that apply to the tenant. A new blueprint service gets its service account, RBAC and certificate with no change to this operator.
+## The platform
 
-## Shared PKI
+`make platform-up` runs `hack/platform-up.sh`, which installs the platform in a fixed order and then runs `hack/platform-check.sh`. Every step is safe to rerun. The diagram shows the order as `main()` runs it. Steps 10 and 11 are one function, `install_operators`, which installs CloudNativePG before the TLM operators.
 
-All traffic between services is encrypted with mutual TLS. A shared PKI, built on cert-manager, runs in its own namespace, `platform-pki`, and issues and verifies certificates for every tenant.
-
-- **Issuer**: cert-manager runs in `platform-pki` with a root CA. That CA backs a cluster-wide `ClusterIssuer` called `platform-ca`.
-- **Per-tenant certificates**: the extended namespace operator creates a cert-manager `Certificate` for each service in `tenant-<name>`, issued by `platform-ca`. cert-manager stores them as Secrets and rotates them before they expire.
-- **Trust**: every service mounts its own certificate Secret and verifies peers against the `ca.crt` in it, which is the root CA certificate. The root CA isn't rotated; see ADR 0001 decisions 16 and 17.
-- **Gateway to services**: the shared Envoy proxy presents a client certificate from `platform-ca` to tenant services, and each routed tenant Service has a `BackendTLSPolicy`, so Envoy verifies the backend's certificate against the root CA and the Service's DNS name. The policy reads the root CA from the `ca.crt` in the service's own `<blueprint>-tls` Secret, so no CA ConfigMap is needed. Services keep requiring client certificates on 8443. See ADR 0001 decision 35.
-- **Public certificate (optional)**: on a real domain, the shared Gateway's wildcard certificate comes from an optional ACME `ClusterIssuer` that uses Cloudflare's DNS-01 solver. `platform-up` can create the Cloudflare API token Secret from GCP Secret Manager, or the person operating the cluster creates it. The repository holds no token or email, and its default domain stays `127.0.0.1.nip.io`. `platform-ca` still issues every internal certificate. See ADR 0001 decisions 23, 37 and 85.
-- **No network path to the PKI**: cert-manager works through the Kubernetes API, and no service connects to it. Tenant namespaces get no `ExternalName` Service for the PKI and no egress rule to `platform-pki`, so nothing in a tenant can reach the namespace that holds the root CA key. See ADR 0001 decision 18.
-
-The shared PKI is installed once per cluster, before any tenant is created. It lives under `deploy/platform/pki`.
-
-## Extensibility: ServiceBlueprint
-
-The tenant operator has no hardcoded knowledge of individual services. Services are registered through a cluster-scoped catalog CRD, `ServiceBlueprint` (`tlm.quantaspace.com/v1alpha1`), and the operator reconciles every Tenant against that catalog. Adding a service needs a container image, a Helm operator for its kind, a ClusterRole that grants the tenant operator that kind, and one ServiceBlueprint. It needs no change to the tenant operator or to the Tenant CRD: milestone 10 added Nexus's `search` service this way (`docs/bring-your-own-app.md`, Worked example 2).
-
-A blueprint declares:
-
-- **target**: the CR kind and API group to create, for example `VideoService` in `nexus.quantaspace.com/v1alpha1`.
-- **dependsOn**: the blueprints that must be Ready first. The operator orders creation by this graph instead of hardcoding auth first.
-- **eligibility**: the plans the service is allowed on, plus an optional `tenantSelector` (a label selector on Tenant objects).
-- **defaultEnablement**: `optIn`, which is off unless the tenant enables it, or `optOut`, which is on for every eligible tenant unless the tenant disables it.
-- **valueMapping**: how Tenant fields map to the child CR's Helm values, such as the plan to replicas and autoscaling, or a feature parameter to a chart value.
-- **ingress**: optional HTTP paths the service serves, each with `path`, `pathType` (`Exact`, `PathPrefix` or `RegularExpression`) and `servicePort`. The tenant operator builds one HTTPRoute per blueprint from them, all on the tenant's host (ADR 0001 decision 39).
-- **readiness**: the status condition on the child CR that means Ready, used for the Tenant status roll-up.
-- **onboarding**: optional hooks on the blueprint's own Service that TLM calls to bootstrap the tenant's first admin: `provisionAdmin`, `inviteAdmin` and `adminStatus`. At most one applicable blueprint may declare each hook. See Onboarding below.
-- **generatedSecrets**: optional `{name, key}` pairs. The tenant operator creates each Secret in the tenant namespace with a random value before it creates the blueprint's child CR, and never overwrites it.
-- **platformEgress**: optional platform endpoints the blueprint's pods may reach. Today the only value is `mail`.
-
-A blueprint that uses `onboarding` or `platformEgress` puts the label `tlm.quantaspace.com/service: <blueprint>` on its pods, so the NetworkPolicies can select them. TLM reserves some names: a blueprint can't be named `default` or `otel-collector` or start with `tlm-`, and a generated Secret can't start with `tlm-` or end in `-tls` (ADR 0001 decision 50). `docs/bring-your-own-app.md` walks an app team through all of this.
-
-This is the real blueprint of Nexus's seventh service, `search`, which milestone 10 added with no TLM change (`nexus/blueprints/extra/search.yaml`, ADR 0001 decisions 68, 69 and 79):
-
-```yaml
-apiVersion: tlm.quantaspace.com/v1alpha1
-kind: ServiceBlueprint
-metadata:
-  name: search
-spec:
-  target:
-    apiVersion: nexus.quantaspace.com/v1alpha1
-    kind: SearchService
-  dependsOn: [auth, messaging]   # the auth-jwt key, and the messages it searches; search keeps no data
-  eligibility:
-    plans: [free, subscription]
-  defaultEnablement: optOut
-  valueMapping:
-    tenantName: tenant.name
-    replicaCount: plan.replicas
-    autoscaling: plan.autoscaling
-    podDisruptionBudget: plan.pdb
-    podAntiAffinity: plan.pdb
-  readiness:
-    condition: Deployed
-  ingress:
-    - {path: /search, pathType: Exact, servicePort: 8443}
+```mermaid
+flowchart LR
+  kind["1 kind cluster"] --> calico["2 Calico"]
+  calico --> dns["3 CoreDNS localdomain block"]
+  dns --> eg["4 Envoy Gateway chart"]
+  eg --> pki["5 cert-manager, platform CA, optional ACME issuer"]
+  pki --> obs["6 Prometheus, Tempo, Collector, dashboards"]
+  obs --> mail["7 Mailpit"]
+  mail --> gwobj["8 GatewayClass, Gateway, certificates"]
+  gwobj --> crds["9 TLM CRDs"]
+  crds --> cnpg["10 CloudNativePG"]
+  cnpg --> ops["11 TLM operators"]
+  ops --> check["12 platform-check"]
 ```
 
-To limit a service to a group of tenants, a blueprint adds `eligibility.tenantSelector`, for example `matchLabels: {beta: "true"}`.
+Each step comes after the steps it needs:
 
-We prove that a route reaches the right service with a response header, not a status code. Every Nexus response on 8443 carries `X-Nexus-Service: <service>`, including its 401s and its router's 404, and Envoy's own answers don't. So a 401 with `x-nexus-service: search` came from search, and a 404 without the header never left the Gateway (ADR 0001 decision 78). An app that wants the same proof adds one header in its own code; TLM needs nothing for it.
+- The Envoy Gateway chart installs the controller and the Gateway API CRDs. The Gateway objects that use them come later.
+- Observability comes before the Gateway objects. The `EnvoyProxy` sends traces to the Collector Service, and Envoy Gateway marks the Gateway `Accepted=False` while that Service has no ready endpoints.
+- The Gateway objects need `platform-ca` for the wildcard and the Envoy client certificate.
+- The tenant operator comes last. Its webhook certificates need cert-manager's cainjector, and its ServiceMonitor needs the Prometheus CRDs. `hack/deploy-operator.sh tenant` returns only when the API server reaches its webhooks.
 
-The app installs its operator, and so its CRD, before it registers the blueprint. A blueprint whose kind isn't served yet reports `<Blueprint>ServiceReady=False` with reason `TargetKindNotServed`, and every Tenant it applies to goes Degraded. The tenant operator re-reads API discovery on each pass and starts the new kind's watch with no restart, but nothing triggers a pass when the CRD arrives: we don't watch CRDs, and the failing pass waits on the workqueue backoff, which doubles from 5 ms up to 1000 s. If the blueprint came first, change it once the CRD is installed, for example by adding a label (ADR 0001 decision 71).
+TLM's platform does not install the app. The app installs its own operators and blueprints afterwards, for Nexus with `make install-operators install-blueprints` in the nexus repository.
 
-### Per-tenant control
+### kind and Calico
 
-Whether a service runs for a tenant is decided in this order:
+We run one kind node, named `tlm` by default (`deploy/kind/cluster.yaml`).
 
-1. The tenant's plan must be listed in `eligibility.plans`.
-2. If `tenantSelector` is set, the Tenant's labels must match it.
-3. The Tenant's own `spec.features.<name>.enabled` wins if it's set.
-4. Otherwise, `defaultEnablement` applies.
+- `disableDefaultCNI: true` replaces kindnet with Calico (`install_calico`), because kindnet does not enforce NetworkPolicy, and tenant isolation depends on it.
+- Host ports 80 and 443 map to the node ports 30080 and 30443 of the Envoy proxy Service.
+- A `KubeletConfiguration` patch sets `maxPods: 250`. The full end-to-end run keeps about 130 pods on the one node, more than the default 110.
 
-For example, to roll search out to every tenant except a few, set the blueprint to `optOut` and set `features.search.enabled: false` on those tenants. To roll it out to a group, label those Tenants and set `tenantSelector` to match.
+### CoreDNS
 
-`spec.features` on the Tenant is a generic map keyed by blueprint name, so a new service's flag and parameters need no schema change. The validating webhook checks each key against the registered blueprints.
+kind copies the host's search domain, `localdomain`, into every pod's `resolv.conf`. With `ndots:5`, a relative name such as `postgres-db-rw` tries that domain last, and CoreDNS forwarded it upstream, where it could wait several seconds. `configure_coredns` adds the server block in `deploy/kind/coredns-localdomain.conf`, which answers every query in `localdomain` with NXDOMAIN. It replaces the block between its marker comments instead of appending, and restarts nothing when the Corefile already matches. `platform-check` asserts that a `.localdomain` name gets NXDOMAIN and a relative name resolves, each within 1 second.
 
-### valueMapping syntax
+### cert-manager and the platform CA
 
-Each key in `valueMapping` is a dotted path into the child CR's spec. A value that starts with `tenant.`, `plan.` or `features.` is a reference, and any other value is a literal string, for example `auth.existingSecret: redis-auth`. We resolve references as follows:
+cert-manager runs in `platform-pki` (`install_pki`, values in `deploy/platform/pki/cert-manager-values.yaml`). `clusterResourceNamespace: platform-pki` makes ClusterIssuers read their Secrets there, and `crds.keep: true` keeps every Certificate if the release is uninstalled.
 
-- `features.<x>.enabled` resolves to the tenant's own setting if it has one, and otherwise to the blueprint's `defaultEnablement`.
-- `features.<x>.parameters.<p>` falls back to the blueprint's parameter `default`.
-- References keep their type, so `plan.autoscaling` is an object and `plan.replicas` is a number.
+`deploy/platform/pki/platform-ca.yaml` builds one private CA:
 
-The field is a `map[string]string`, so the syntax needs no change to the API.
+1. The self-signed Issuer `platform-pki-bootstrap` signs
+2. the Certificate `platform-root-ca`, an ECDSA P-256 CA valid for 10 years, whose key lives in the Secret `platform-root-ca`, which backs
+3. the ClusterIssuer `platform-ca`. It signs every internal certificate directly with the root.
 
-## Onboarding: the admin bootstrap
+Trust is simple because one root signs everything. cert-manager writes `tls.crt`, `tls.key` and `ca.crt` into every Secret it issues, and `ca.crt` is the root. A service mounts its own `<blueprint>-tls` Secret and has everything mutual TLS needs. We install no trust-manager bundle and copy no CA into tenant namespaces. The cost is that the root does not rotate. cert-manager renews every leaf before it expires, but replacing the root needs a trust bundle that holds both roots, which we haven't built.
 
-Once a Tenant is Ready, we create its first admin in the app and send them a single-use setup link. TLM names no app service, endpoint or Secret for this. The app declares hooks in its blueprints, and TLM calls them through one generic HTTP contract, version 1, which `docs/bring-your-own-app.md` specifies (ADR 0001 decisions 45 to 50).
+Nothing reaches `platform-pki` over the network. cert-manager reads `Certificate` objects through the API server and writes Secrets. No tenant namespace gets an egress rule or an `ExternalName` Service for the PKI, so no tenant pod can reach the namespace that holds the root key.
 
-A separate controller in the tenant operator, `tenant-onboarding`, runs the bootstrap. It writes only the onboarding status fields, the AdminProvisioned condition and one Secret, always as field owner `tlm-tenant-onboarding`. It never writes `phase`, TenantReady or any other condition, so a failing bootstrap leaves the Tenant Ready. It acts one step at a time from persisted state: the Tenant status, the Secret `tlm-admin-invite` and the admin record in the app.
+### The ACME option for a real domain
 
-### Order of steps
+By default the root domain is `127.0.0.1.nip.io`, and `platform-ca` issues the Gateway's wildcard. On a domain in Cloudflare, `platform-up` can issue a public Let's Encrypt wildcard instead (`install_acme_issuer`):
 
-1. **Wait** for TenantReady=True in the stored status.
-2. **smoke_check**: `GET https://<subdomain>.<rootDomain><setupPath>` through the shared Gateway, with no client certificate. Only a 200 passes. We repeat it on every pass until `adminProvisioned` is true, and never after.
-3. **provisionAdmin** creates the admin as a pending account and returns a setup token. We store the token and the setup link `https://<host><setupPath>?token=<token>` in the Secret `tlm-admin-invite` before we record `adminProvisioned`.
-4. **inviteAdmin** sends the link. We address it to the admin stored in the Secret, not to the live `spec.admin`. Once `invitationSent` is recorded, we delete the Secret.
-5. **adminStatus** polling: we poll until the app reports the admin `active`, then set `adminActivated`, which never goes back to false. The interval is the time since the last invitation divided by 10, clamped between 30 seconds and 10 minutes. We measure that time from `status.invitationSentAt`, so a restarted operator polls a fresh resend at 30 seconds, as the operator that sent it would. For a Tenant invited before that field existed, we measure from the AdminProvisioned condition's `lastTransitionTime`; when both are set, the later one counts.
+- The ClusterIssuer `tlm-acme-cloudflare` (`deploy/platform/pki/acme/cloudflare-clusterissuer.yaml`) uses the DNS-01 solver with Cloudflare. We use DNS-01 because only DNS-01 issues wildcards, and a laptop cluster can't answer HTTP-01. It needs only outbound HTTPS.
+- The Cloudflare API token reaches the Secret `cloudflare-api-token` in `platform-pki` through a pipe from `gcloud secrets versions access` when `TLM_CLOUDFLARE_TOKEN_GCP_SECRET` is set. It never sits in an argument, a file, a log or a shell variable. The ACME email comes from `TLM_ACME_EMAIL_GCP_SECRET` the same way, or from `TLM_ACME_EMAIL`. `hack/platform-up.sh --render-only` prints the email as `<redacted>`.
+- With ACME on, cert-manager gets `--dns01-recursive-nameservers-only` and `--dns01-recursive-nameservers=1.1.1.1:53,8.8.8.8:53`, because the kind resolver chain can cache a negative answer for the TXT record.
+- `TLM_ACME_SERVER` selects the ACME directory. We issue from Let's Encrypt staging first, because production allows 5 duplicate certificates a week. When the server changes between runs, `platform-up` deletes `tlm-gateway-wildcard-tls` so cert-manager reissues it.
+- Each tenant host gets its own A record, not a wildcard record, so a mistyped subdomain does not resolve.
 
-If no applicable blueprint declares `provisionAdmin`, we make no call at all. Without `inviteAdmin`, the setup link stays in the Secret for an operator to deliver by hand, and an event on the Tenant names the Secret, never the link. Without `adminStatus`, we don't poll, and the condition message says activation isn't observable. A failed call is retried with a per-Tenant backoff from 2 seconds up to 5 minutes. `inviteAdmin` is delivered at least once: a crash or timeout after the app accepted the invite sends it again with the same idempotency key and the same link (decision 46).
+`platform-ca` keeps issuing every internal certificate in both modes. The repository holds no token, no email and no real domain. Scripts read the domain from `TLM_ROOT_DOMAIN` at run time.
 
-### Status and conditions
+### Envoy Gateway and the shared Gateway
 
-- `status.adminProvisioned`, `status.invitationSent` and `status.adminActivated`, booleans.
-- `status.inviteResendHandled`, the last resend annotation value we acted on.
-- `status.invitationSentAt`, when the app last accepted an invitation, the first one or a resend. We write it in the same status patch that sets `invitationSent: true`, so neither is ever recorded without the other. We keep it afterwards: a resend's `invitationSent: false` leaves the previous time in place until the new invitation overwrites it, and activation leaves it as a record of the last invitation. Nothing else writes it.
-- The `AdminProvisioned` condition. It is False with reason `WaitingForTenantReady`, `NoProvisionHook`, `OnboardingHookConflict`, `SmokeCheckFailed`, `ProvisionFailed` (5xx or transport failure) or `ProvisionRejected` (4xx, with the app's error code). It is True with reason `InvitationPending`, `InvitationFailed`, `InvitationSent`, `InvitationNotSent` (no `inviteAdmin` hook) or `AdminActivated`. `SecretConflict` means a `tlm-admin-invite` Secret exists that this Tenant doesn't control.
-- Events `InvitationNotSent` and `ResendIgnored`. Messages and events name Secrets and blueprints, never the admin's email, names or token.
+Envoy Gateway v1.10.1 runs in `envoy-gateway-system` (`install_envoy_gateway`). `install_gateway` applies `deploy/platform/gateway/`:
 
-`spec.admin` is frozen once `status.adminProvisioned` is true, by a CEL transition rule on the Tenant CRD and by the validating webhook (decisions 48 and 50).
+- The `EnvoyProxy` `tlm-proxy` makes the proxy Service a NodePort on 30080 and 30443. Its `backendTLS` presents the client certificate `tlm-gateway-client-tls` to backends, with TLS 1.3 as the minimum. It traces every request (`samplingRate: 100`) to the Collector over OTLP gRPC on port 4317. Its JSON access log writes the path with `%REQ_WITHOUT_QUERY(...)%`, so the single-use token in a setup link never reaches the log.
+- The `GatewayClass` `tlm` points at that `EnvoyProxy`.
+- The `Gateway` `tlm-gateway` has an `http` listener on 80 and an `https` listener on 443, both for `*.<root-domain>`. The HTTPS listener terminates TLS with `tlm-gateway-wildcard-tls`. Both listeners accept routes only from namespaces that carry the label `tlm.quantaspace.com/tenant`, which the ExtendedNamespace operator sets on each tenant namespace. Tenant routes attach to the `https` listener only.
+- The Certificate `tlm-gateway-client` (SAN `tlm-gateway`, `client auth` only, 90 days) and the Certificate `tlm-gateway-wildcard` both come from `platform-ca`, unless the ACME issuer issues the wildcard.
 
-### Resend
+We chose Envoy Gateway and the Gateway API over ingress-nginx. The Gateway API gives us a per-namespace route object that the Gateway admits by label, and Envoy Gateway supports `BackendTLSPolicy` with a Secret as the CA reference. That is how Envoy authenticates to tenant services with mutual TLS.
 
-Setting the annotation `tlm.quantaspace.com/resend-invite` to any value that differs from `status.inviteResendHandled` asks for one new invitation. We call `provisionAdmin` with `reissueSetupToken: true`, which invalidates the old token, store the new token in the Secret, and record `invitationSent: false` and the handled value in one status write. The invitation then goes out with a new idempotency key. If the admin is already active, or isn't provisioned yet, we record the value and emit `ResendIgnored`. Re-applying the same value does nothing, and TLM never edits the Tenant's spec or metadata.
+### Observability
 
-### The `tlm-admin-invite` Secret
+One shared stack runs in `platform-observability` (`install_observability`). A stack per tenant would multiply cost for no benefit.
 
-It lives in `tenant-<name>`, is controlled by the Tenant, and holds `token`, `setupURL`, `expiresAt` and the provisioned admin's `email`, `firstName` and `lastName`. It exists only while something needs the token: until the invitation is recorded, or, without `inviteAdmin`, until the admin is active. If someone deletes it before the invitation is sent, we reissue the token and write it again. The tenant operator has no cluster-wide Secret access: a ClusterRole, `tlm-tenant-operator-tenant-secrets`, with `get`, `create`, `patch` and `delete` and no `list` or `watch`, is bound only inside tenant namespaces (decision 45).
+- **kube-prometheus-stack** (`kube-prometheus-stack-values.yaml`) runs Prometheus with 2 days of retention and Grafana. Alertmanager and the default rules are off, because alerting is out of scope. Prometheus selects every ServiceMonitor and PodMonitor in the cluster, so an app's chart brings its own ServiceMonitor.
+- **Tempo** (`tempo-values.yaml`) receives OTLP and keeps traces for 24 hours.
+- **The OpenTelemetry Collector** (`opentelemetry-collector-values.yaml`) receives OTLP from services and Envoy and exports to Tempo. Its `transform/strip-url-query` processor removes the query string from `http.url`, `url.full`, `url.original` and `http.target`, and deletes `url.query`, so a setup token in a URL never reaches Tempo. `make collector-redaction-test` proves it.
+- **PodMonitors** scrape the Envoy proxy, with a `tenant` label taken from the route's cluster name (`envoy-proxy-podmonitor.yaml`), and every CloudNativePG instance, with the pod's `tlm.quantaspace.com/tenant` label (`cnpg-podmonitor.yaml`).
+- **Dashboards** `tlm-onboarding` and `tlm-deletion` load into Grafana as ConfigMaps (`deploy/platform/observability/dashboards/`).
 
-### Identity and timeouts
+Charts label every metric and span with `tenant`, from the `tenantName` value that every blueprint maps.
 
-The tenant operator calls hooks at `https://<blueprint>.tenant-<name>.svc:<servicePort><path>` over mutual TLS 1.3. Its client certificate, `tlm-tenant-operator-client` in `tlm-system`, comes from `platform-ca` with the `client auth` usage only, and carries the DNS SAN `tlm-tenant-operator.tlm-system.svc`. A tenant service certificate can never carry that SAN, because blueprint names have no dots (decision 50). The operator verifies the hook's server certificate against the platform root and reloads its own key pair on renewal without a restart. Each call has 3 seconds to dial and 10 seconds in total, follows no redirects, and reads at most 64 KiB of response.
+### Mailpit
 
-## Deletion
+One Mailpit (`deploy/platform/mail/`) catches every tenant's mail in `platform-mail`. It delivers nothing onward, so no real mail leaves the cluster. It keeps up to 500 messages on a 256 MiB volume. The namespace denies all traffic by default and admits SMTP on port 1025 only from namespaces labelled `tlm.quantaspace.com/tenant`. On the tenant side, only the pods of blueprints that declare `platformEgress: [mail]` get an egress rule to it. Its web UI on 8025 has no route. We reach it only through `kubectl port-forward`, because it shows every tenant's live setup links, and we treat access to it like access to the cluster. A real deployment points the app's SMTP settings at a real provider instead.
 
-Deleting a Tenant removes everything TLM created for it, and the Tenant stays visible until its namespace is really gone. The tenant operator's finalizer, `tlm.quantaspace.com/cleanup`, does it; `docs/proposals/tenant-crd-and-controller.md` (Deletion) has the steps.
+### TLM CRDs, CloudNativePG and the operators
 
-1. `kubectl delete tenant <name>` sets the `deletionTimestamp`. The Tenant shows `phase: Deleting`, and TenantReady is False with reason `Deleting` and a message that says what it waits for. We emit the event `DeletionStarted`.
-2. The finalizer deletes the ExtendedNamespace with foreground propagation. The garbage collector deletes `tenant-<name>`, and the namespace controller deletes its contents: child CRs, HTTPRoutes, BackendTLSPolicies and Secrets. Each Helm operator runs its uninstall finalizer, and CloudNativePG runs `deleteDatabase`. We don't order the children ourselves, because a second, ordered walk would add a second place for a stuck child to block.
-3. Once `tenant-<name>` and the ExtendedNamespace are gone, the finalizer goes (at once when neither is ours, for example a namespace that reported NamespaceConflict), with the event `DeletionCompleted`, and the Tenant is removed. On kind this takes seconds. If another finalizer still holds the Tenant, TenantReady says `deleting: cleanup complete; waiting for finalizers <names>`.
+`install_crds` applies `config/crd/bases/`, the three TLM CRDs. `install_cnpg` installs CloudNativePG 1.31.0 into `cnpg-system`. It is platform infrastructure because an app's data-store operator creates its `Cluster` objects. `install_operators` builds the two operator images, loads them into kind and applies `config/extended-namespace` and `config/tenant` (`hack/deploy-operator.sh`). For the tenant operator it also writes `TLM_ROOT_DOMAIN` into the operator's ConfigMap and fills `--gateway-address` with the Envoy proxy Service. The manifest leaves that flag empty, and then the onboarding smoke check dials the tenant host itself.
 
-`kubectl delete tenant <name> --cascade=orphan` keeps the ExtendedNamespace and `tenant-<name>`: while the Tenant carries the `orphan` finalizer, we delete nothing, and TenantReady says `deleting: waiting for the garbage collector to orphan ExtendedNamespace <name>`. The garbage collector then removes our owner reference, our cleanup is done, and the Tenant goes. The orphaned ExtendedNamespace stays, and a new Tenant of the same name reports NamespaceConflict until someone deletes it.
+`hack/platform-check.sh` is read-only. It checks every step above, including a real HTTP request through the Gateway that must get Envoy's 404, the wildcard and client certificates, the webhook CA bundles, denied and admitted dry-run probes against the webhooks, Mailpit's policies and an SMTP probe, and the CoreDNS block.
 
-The onboarding controller calls no hook once the `deletionTimestamp` is set, and drops the Tenant's `tlm_onboarding_steps_total` series once the Tenant is gone. There's no deprovision hook: every piece of app state lives in the tenant namespace, so the namespace delete removes it.
+## What TLM adds and what the app brings
 
-A subdomain stays with a Tenant until it is gone, so the next claimant gets the host only after the holder's namespace is gone, and two tenants never route one host.
+| Piece | Owner | Where | What it does |
+| --- | --- | --- | --- |
+| `Tenant`, `ServiceBlueprint`, `ExtendedNamespace` CRDs | TLM | `api/v1alpha1`, `config/crd/bases` | The API. |
+| ExtendedNamespace operator | TLM | `operators/extended-namespace`, `config/extended-namespace` | Builds `tenant-<name>` and its prerequisites. |
+| Tenant operator | TLM | `operators/tenant`, `config/tenant` | Reconciles Tenants, validates Tenants and blueprints, runs onboarding and cleanup. |
+| Service images | App | `nexus/services/<name>` | Serve mutual TLS on 8443, and health and metrics on 9090. |
+| Helm charts | App | `nexus/charts/<name>` | One per service, plus `postgres` and `redis`. |
+| Helm operators | App | `nexus/operators/helm/<name>` | One per kind, scaffolded with the Operator SDK Helm plugin, running in `nexus-system`. |
+| ServiceBlueprints | App | `nexus/blueprints/*.yaml` and `blueprints/extra/` | The catalog: eight default blueprints and the optional `search`. |
+| Tenant operator grant | App | `nexus/deploy/tlm/tenant-operator-rbac.yaml` | A ClusterRole that lets the tenant operator manage the app's kinds. |
 
-### Metrics
+Each Nexus Helm operator watches one kind in `nexus.quantaspace.com/v1alpha1`, such as `AuthService`, and installs `helm-charts/<name>` with the CR's `spec` merged over the chart's `values.yaml` (`nexus/operators/helm/auth/watches.yaml`). It reports the release on the CR: the `Deployed` condition, `Irreconcilable` when the values can't render, and `status.deployedRelease.manifest`, which the tenant operator reads to find the release's workloads. It adds the finalizer `helm.sdk.operatorframework.io/uninstall-release`, so deleting the CR uninstalls the release.
 
-- `tlm_tenant_deletion_duration_seconds`: a histogram with no labels, buckets from 5 s to 1 h, observed once per completed cleanup, from the `deletionTimestamp` to the finalizer's removal.
-- `tlm_tenants_deleting{state="in_progress"|"blocked"}`: a gauge of the Tenants being deleted that still carry our finalizer, computed at scrape time from the stored TenantReady reasons, so it is right after a restart. A deleting Tenant joins the gauge with our first status write after the `deletionTimestamp`, so while the tenant operator is down it isn't counted. A Tenant whose cleanup is done but that another finalizer still holds isn't counted. If the Tenants can't be listed, we log it and leave the gauge out of that scrape rather than fail the whole scrape.
+The Nexus catalog has these blueprints:
 
-The Grafana dashboard `tlm-deletion` shows both.
+| Blueprint | Kind | dependsOn | Enablement | Routed paths |
+| --- | --- | --- | --- | --- |
+| `postgres` | `PostgresInstance` | none | optOut | none |
+| `redis` | `RedisInstance` | none | optOut | none |
+| `auth` | `AuthService` | postgres | optOut | `/login`, `/setup` |
+| `workspace` | `WorkspaceService` | auth, postgres | optOut | `/channels`, `/channels/[^/]+/members`, `/members` |
+| `messaging` | `MessagingService` | auth, workspace, postgres, redis | optOut | `/messages`, `/channels/[^/]+/messages` |
+| `realtime-gateway` | `RealtimeGateway` | auth, messaging, redis | optOut | `/ws` |
+| `notification` | `NotificationService` | auth, redis | optOut | none |
+| `video-calls` | `VideoService` | auth, redis | optIn | `/rooms` and below |
+| `search` (in `extra/`) | `SearchService` | auth, messaging | optOut | `/search` |
 
-### Stuck deletion
+The `postgres` blueprint's Helm operator renders one CloudNativePG `Cluster` per tenant, with one database, role and credentials Secret per app (`pg-auth-app`, `pg-workspace-app`, `pg-messaging-app`). The `redis` blueprint runs one primary with asynchronous replicas and no automatic failover. Only browser and public API endpoints get a route. Internal endpoints, such as the onboarding hooks, stay reachable only inside the tenant namespace over mutual TLS.
 
-We never remove another controller's finalizer. A child's finalizer that never clears, for example while a Helm operator or CloudNativePG is down, keeps `tenant-<name>` Terminating. After `--deletion-blocked-after` (default 10m) on the tenant operator, TenantReady turns to `DeletionBlocked` with the namespace's own condition text, we emit one Warning event `DeletionBlocked`, and `tlm_tenants_deleting{state="blocked"}` goes up. To recover:
+## The ExtendedNamespace operator
+
+Kubernetes already has a `Namespace` kind, so TLM's namespace with its prerequisites is a separate kind, `ExtendedNamespace`. The tenant operator writes one per Tenant, named after the Tenant and owned by it. The ExtendedNamespace operator turns it into `tenant-<tenantName>`.
+
+- **Where it runs:** the Deployment `tlm-extended-namespace-operator` in `tlm-system` (`config/extended-namespace/manager.yaml`), one replica, metrics off.
+- **What it watches:** `For(ExtendedNamespace)`, and `Owns` Namespace, ServiceAccount, Service, ResourceQuota, LimitRange, Role, RoleBinding, NetworkPolicy and cert-manager Certificate (`extendednamespace_controller.go`, `SetupWithManager`). It also watches the EndpointSlice `default/kubernetes` and requeues every ExtendedNamespace when the API server's addresses change (`apiserver.go`).
+- **What it reads:** the spec's `tenantName`, `plan`, `services`, `mailEgress` and `operatorAccess` (`api/v1alpha1/extendednamespace_types.go`).
+- **How it writes:** server-side apply with the field owner `tlm-extended-namespace-operator`. Every object has a controller owner reference to the ExtendedNamespace with `blockOwnerDeletion`.
+
+It creates these objects (`desired.go`, sizes in `plans.go`):
+
+| Object | Name | Content |
+| --- | --- | --- |
+| Namespace | `tenant-<tenantName>` | Labels `tlm.quantaspace.com/tenant`, `tlm.quantaspace.com/plan`, and Pod Security Admission `restricted` at `v1.37`. |
+| ServiceAccount, Role, RoleBinding | `<service>` | One set per service. The Role has no rules. See Least privilege in the [security model](#security-model) for why. |
+| Certificate | `<service>`, Secret `<service>-tls` | From `platform-ca`, 90 days, renewed 30 days before expiry, `server auth` and `client auth`, SANs `<service>`, `<service>.tenant-<t>.svc`, `<service>.tenant-<t>.svc.cluster.local`. |
+| RoleBinding | `tlm-tenant-operator` | Binds the ClusterRole `tlm-tenant-operator-tenant-secrets` to the tenant operator's ServiceAccount, in this namespace only. |
+| Service | `otel-collector` | `ExternalName` for `otel-collector.platform-observability.svc.cluster.local`, ports 4317 and 4318. |
+| ResourceQuota | `tenant-quota` | See the plan table below. |
+| LimitRange | `tenant-limits` | Container default request, default limit and max, by plan. |
+| NetworkPolicies | see below | Default deny, then narrow allows. |
+
+| Plan | requests cpu, memory | limits cpu, memory | pods | PVCs, storage | LimitRange default limit | LimitRange max |
+| --- | --- | --- | --- | --- | --- | --- |
+| free | 1, 1536Mi | 3, 3Gi | 16 | 1, 2560Mi | 250m, 128Mi | 500m, 512Mi |
+| subscription | 2, 4Gi | 6, 8Gi | 30 | 3, 10Gi | 500m, 256Mi | 1, 1Gi |
+
+Both plans allow no LoadBalancer or NodePort Services. We sized them for one small kind node.
+
+The NetworkPolicies are:
+
+| Policy | Selects | Allows |
+| --- | --- | --- |
+| `default-deny` | all pods | nothing, ingress and egress |
+| `allow-same-namespace` | all pods | ingress from and egress to pods in the same namespace |
+| `allow-from-envoy-gateway` | all pods | ingress from the Envoy proxy pods in `envoy-gateway-system` |
+| `allow-from-prometheus` | all pods | ingress from Prometheus in `platform-observability` |
+| `allow-egress-otel-collector` | all pods | egress to the Collector on 4317 and 4318 |
+| `allow-egress-dns` | all pods | egress to kube-dns on 53, UDP and TCP |
+| `allow-from-cnpg-operator` | pods with `cnpg.io/cluster` | ingress from the CloudNativePG operator on 8000 and 5432 |
+| `allow-egress-kube-apiserver-cnpg` | pods with `cnpg.io/cluster` | egress to the API server's addresses from `default/kubernetes` |
+| `allow-from-tenant-operator` | pods of blueprints with onboarding hooks | ingress from the tenant operator's pods, on the hook ports only |
+| `allow-egress-platform-mail` | pods of blueprints with `platformEgress: [mail]` | egress to Mailpit on 1025 |
+
+The last two exist only when their spec list is non-empty. They select pods by the label `tlm.quantaspace.com/service: <blueprint>`, which the app's chart must set. No rule opens a path between tenant namespaces, so tenants can't reach each other. Only CloudNativePG's instance pods reach the API server. App pods have no path to it.
+
+Readiness is the `Ready` condition. It is True with reason `Ready` once the namespace is `Active` and every service certificate is Ready. It is False with one of these reasons: `NamespaceConflict` (a namespace of that name exists and is not controlled by this ExtendedNamespace), `NamespaceNotReady`, `CertificatesNotReady`, `ApplyFailed`, `APIServerEndpointsUnavailable`, `ReservedServiceName` or `Terminating` (`status.go`, `apiserver.go`).
+
+Two guards protect identities. The CRD requires each service name to be a DNS label and makes `tenantName` immutable, because repointing it would orphan one namespace and adopt another. The operator also drops reserved service names (`default`, `otel-collector` and anything starting with `tlm-`) from every list and reports `ReservedServiceName`, so an ExtendedNamespace written by hand can't get a certificate with a TLM identity (`withoutReservedServices`).
+
+Prune deletes the per-service objects of services no longer in the spec, and the optional policies whose lists are empty (`prune.go`).
+
+**Deletion.** The operator adds no finalizer of its own. When an ExtendedNamespace has a `deletionTimestamp`, it applies and prunes nothing. It writes `Ready=False` with reason `Terminating` and a message that says what the namespace still waits for, taken from the namespace's own `NamespaceFinalizersRemaining`, `NamespaceContentRemaining` and deletion-failure conditions, capped at 1024 characters. Once the namespace is gone, the message is `namespace tenant-<name> is gone`.
+
+## The tenant operator
+
+The tenant operator is one binary, `operators/tenant/main.go`, deployed as `tlm-tenant-operator` in `tlm-system` (`config/tenant/manager.yaml`). It runs one replica without leader election. It holds four parts that share one manager and one cache:
+
+1. the tenant controller, which converges each Tenant,
+2. the validating webhooks for Tenant and ServiceBlueprint,
+3. the onboarding controller `tenant-onboarding`, with its own workqueue,
+4. the cleanup finalizer, which runs inside the tenant controller, and its metrics.
+
+### The tenant controller
+
+The tenant controller is `operators/tenant/internal/controller`.
+
+**What it watches** (`watches.go`, `SetupWithManager`):
+
+| Source | Event filter | Enqueues |
+| --- | --- | --- |
+| `Tenant` (For) | generation or label change | that Tenant |
+| `ExtendedNamespace`, `HTTPRoute`, `BackendTLSPolicy` (Owns) | all | the controlling Tenant |
+| `ServiceBlueprint` | all | every Tenant |
+| `Tenant` | create and delete only | the other Tenants with the same subdomain |
+| `Deployment`, `StatefulSet` | all | Tenant `<t>` for an object in `tenant-<t>` |
+| Each child kind, started at run time | all | the controlling Tenant |
+| Each `readinessKinds` kind found in a release, started at run time | all | Tenant `<t>` for an object in `tenant-<t>` |
+
+Child kinds are not known at compile time. On each pass, the controller resolves every applicable blueprint's `target` through the manager's RESTMapper and starts a watch the first time a kind resolves (`resolveTargets`, `watchSet.Ensure`). A new kind needs no rebuild and no restart. Watches are never removed. A deleted blueprint's informer lives until the operator restarts.
+
+It reads the Tenant live through the API reader on every pass, because its own last status write decides what may happen next, and the cache can lag behind it. It runs up to 4 Tenants at once. A settled Tenant is reconciled again every 5 minutes. A pass that turns a dependency ready requeues after 100 ms, so its dependents start soon. A configuration fault returns an error, so the workqueue backs off and a Tenant or blueprint event retries at once.
+
+**What it creates and owns**, all with a controller owner reference to the Tenant:
+
+- the ExtendedNamespace `<name>`, with the applicable blueprints as `services`, the blueprints with `platformEgress: [mail]` as `mailEgress`, the blueprints with hooks and their ports as `operatorAccess`, and the annotation `tlm.quantaspace.com/child-kinds` that records every child kind it may have created, so a restarted operator can still prune a kind whose blueprint is gone (`namespace.go`);
+- one child CR per applicable blueprint, named after the blueprint, in `tenant-<name>`, by server-side apply with strict field validation and the field owner `tlm-tenant-operator` (`children.go`);
+- each blueprint's `generatedSecrets`, created before that blueprint's child CR with 32 random bytes encoded as base64url, and never overwritten (`secrets.go`);
+- one HTTPRoute and one BackendTLSPolicy per routed blueprint, both named after the blueprint (`ingress.go`, `internal/ingress/route.go`).
+
+**The reconcile pass.** This sequence shows a new Tenant on the free plan going Ready.
+
+```mermaid
+sequenceDiagram
+  participant U as kubectl
+  participant API as API server
+  participant WH as Tenant webhook
+  participant TC as Tenant controller
+  participant EO as ExtendedNamespace operator
+  participant CM as cert-manager
+  participant HO as Helm operator
+  participant GW as Envoy Gateway
+  U->>API: create Tenant acme
+  API->>WH: validate against the catalog
+  WH-->>API: allowed
+  TC->>API: add finalizer tlm.quantaspace.com/cleanup
+  TC->>API: apply ExtendedNamespace acme
+  EO->>API: apply namespace tenant-acme and prerequisites
+  CM->>API: issue one certificate Secret per service
+  EO->>API: ExtendedNamespace Ready
+  TC->>API: status NamespaceReady True
+  TC->>API: apply child CRs with no unready dependency
+  TC->>API: apply HTTPRoutes and BackendTLSPolicies
+  HO->>API: install Helm release, set Deployed
+  TC->>API: status ServiceReady True for each ready blueprint
+  TC->>API: apply dependents and their routes, repeat until every blueprint is ready
+  GW->>API: routes and policies Accepted
+  TC->>API: status TenantReady True, phase Ready, url
+```
+
+In detail, one pass does this (`tenant_controller.go`):
+
+1. **Finalizer.** Add `tlm.quantaspace.com/cleanup` with a merge patch under an optimistic lock, before writing anything else. A Tenant with a `deletionTimestamp` runs the cleanup instead of the steps below.
+2. **Resolve the catalog.** List every ServiceBlueprint. A blueprint applies when the Tenant's plan is in `eligibility.plans`, the Tenant's labels match `eligibility.tenantSelector` if it is set, and the feature is enabled, by the Tenant's own `spec.features.<name>.enabled` or else by `defaultEnablement` (`internal/blueprint/resolve.go`, `applies.go`).
+3. **Resolve targets** through the RESTMapper. An unserved kind gives `TargetKindNotServed`.
+4. **Apply the ExtendedNamespace** and read its `Ready` condition into NamespaceReady.
+5. **Walk the blueprints** in `dependsOn` order (`internal/blueprint/graph.go`). For each one, it checks, in order: an invalid selector (`BlueprintInvalid`), a cycle (`DependencyCycle`), a dependency that does not apply (`DependencyNotApplicable`), the value mapping (`ValueMappingFailed`), the target kind, an object of that name that another owner controls (`ChildConflict`), and the parameters against the blueprint's schema (`ParameterInvalid`). It then creates the generated Secrets. It applies the child CR only when NamespaceReady and every dependency's `<Blueprint>ServiceReady` are True, both in this pass and in the stored status. Otherwise the child waits with `DependenciesNotReady`. Last, it evaluates the child's readiness.
+6. **Prune** child CRs that this Tenant controls and whose blueprint no longer applies, or now targets another kind (`prune.go`). Their Helm operators uninstall the releases. A child whose target didn't resolve in this pass is kept, so a typo never deletes a release.
+7. **Route** the tenant, or give the host up if an older Tenant holds the subdomain.
+8. **Write status** with a merge patch under an optimistic lock, only when it changed.
+
+**Value mapping.** Each `valueMapping` key is a dotted path into the child CR's spec. A value that starts with `tenant.`, `plan.` or `features.` is a reference, and keeps its type. Any other value is a literal string. `plan.*` resolves against the plan table in the operator's ConfigMap (`config/tenant/operator-config.yaml`), which the operator reads at startup:
+
+| Plan value | free | subscription |
+| --- | --- | --- |
+| `plan.replicas` | 1 | 2 |
+| `plan.autoscaling` | `enabled: false` | `enabled: true`, min 2, max 10, 70% CPU |
+| `plan.pdb` | `enabled: false` | `enabled: true` |
+| `plan.postgresInstances` | 1 | 3 |
+| `plan.redisReplicas` | 1 | 3 |
+
+Every Nexus service blueprint maps `plan.pdb` to both its PodDisruptionBudget and its preferred pod anti-affinity by hostname, so each subscription service gets both. `features.<x>.enabled` falls back to the blueprint's `defaultEnablement`, and `features.<x>.parameters.<p>` to the parameter's `default` (`internal/blueprint/values.go`).
+
+**Readiness.** A Helm operator sets `Deployed` before the release's pods are ready, and keeps it True when a later change can't render. So a blueprint's service is ready only when all three hold (`internal/readiness/evaluate.go`):
+
+- the child CR's `readiness.condition` is True;
+- the child CR has no `Irreconcilable=True`;
+- every Deployment and StatefulSet in `status.deployedRelease.manifest` has observed its current generation and has its replicas, ready replicas and updated replicas at the desired count, a StatefulSet also has `currentRevision` equal to `updateRevision`, and every object of a `readinessKinds` kind has `Ready=True`. The code default for `readinessKinds` is empty. The shipped ConfigMap sets it to the CloudNativePG `Cluster`.
+
+The controller finds the workloads from the release manifest, so it names no app object. Only then does `<Blueprint>ServiceReady` turn True, and only then are the dependents created.
+
+**Ingress.** For each applicable blueprint with `spec.ingress` whose child CR exists, the controller applies an HTTPRoute `tenant-<name>/<blueprint>` for the host `<subdomain>.<rootDomain>`, attached to `envoy-gateway-system/tlm-gateway`, listener `https`, with that blueprint's paths sent to its Service. It also applies a BackendTLSPolicy for the Service, which verifies the backend against the `ca.crt` in `<blueprint>-tls` and the hostname `<blueprint>.tenant-<name>.svc.cluster.local`. Two blueprints that declare the same path give `PathConflict`, and the first by name keeps it. IngressReady rolls up every route and policy: `RouteAccepted` when all are accepted, `RoutePending` and `BackendTLSPolicyPending` while the Gateway hasn't processed the current generation, and `RouteNotAccepted` or `BackendTLSPolicyNotAccepted` otherwise (`internal/ingress/status.go`).
+
+We emit one HTTPRoute per blueprint, not one per tenant. Envoy Gateway names upstream clusters by route and rule index. In one shared route, adding a service shifted the clusters of the services after it, and Envoy briefly paired them with the wrong backend TLS context, so the first requests to unrelated paths got 503. With one route per blueprint, enabling a feature on a live tenant doesn't disturb its other services.
+
+**Subdomains.** The webhook rejects a subdomain another Tenant already uses, but two Tenants created at the same moment can both pass it. So the controller also gives the host only to the oldest claimant, by `creationTimestamp` and then by name. Every other claimant removes its routes, keeps its namespace and child CRs, and shows `IngressReady=False` with reason `SubdomainConflict` and an empty `url`. A deleting holder still holds the host. The next claimant takes it over when the holder Tenant is gone, which the Tenant delete event triggers.
+
+**Status roll-up** (`internal/rollup`). The controller writes `status.services[]` (ready and desired replicas per blueprint), `url`, `observedGeneration`, and these conditions: NamespaceReady, one `<Blueprint>ServiceReady` per applicable blueprint, IngressReady and TenantReady. TenantReady is True only when all the others are True. The phase follows this state diagram.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Pending
+  Pending --> Provisioning: NamespaceReady True
+  Pending --> Degraded: failure reason
+  Provisioning --> Ready: TenantReady True
+  Ready --> Provisioning: rollout in progress
+  Ready --> Degraded: failure, or not ready with nothing in progress
+  Provisioning --> Degraded: failure reason
+  Degraded --> Ready: TenantReady True
+  Degraded --> Provisioning: new generation in progress
+  Pending --> Deleting: deletionTimestamp set
+  Provisioning --> Deleting: deletionTimestamp set
+  Ready --> Deleting: deletionTimestamp set
+  Degraded --> Deleting: deletionTimestamp set
+  Deleting --> Deleting: DeletionBlocked after the timeout
+  Deleting --> [*]: namespace gone, finalizer removed
+```
+
+Degraded means something needs a fix: a condition is False with a failure reason, such as `TargetKindNotServed`, `ParameterInvalid` or `SubdomainConflict`, or a Ready tenant lost readiness at the same generation while nothing is in progress. We read "in progress" from each object's own persisted status, so a restarted operator reaches the same phase. A Deployment is in progress while its `observedGeneration` lags or its `Progressing` reason isn't `NewReplicaSetAvailable`. A StatefulSet is in progress while its `updateRevision` differs from its `currentRevision`. A plan change therefore shows Provisioning while it rolls out, and a crashing pod on a settled release shows Degraded.
+
+### The validating webhooks
+
+`config/tenant/webhook/manifests.yaml` registers two validating webhooks, `vtenant.tlm.quantaspace.com` and `vserviceblueprint.tlm.quantaspace.com`, for CREATE and UPDATE. There is no defaulting webhook. The CRD itself defaults `plan` to `free`. Both use `failurePolicy: Fail` and a 5-second timeout, and both skip objects that are being deleted (`matchConditions`), so a deletion never needs the webhook.
+
+The webhook server listens on 9443 with TLS 1.3. Its serving certificate comes from its own CA, not from `platform-ca` (`config/tenant/webhook/certificates.yaml`): a self-signed Issuer signs `tlm-tenant-operator-ca`, which issues `tlm-tenant-operator-tls`, and cert-manager's cainjector writes that CA into the webhook configuration. The operator reports ready only once the webhook server runs and its cache has synced.
+
+The rules live in `operators/tenant/internal/admission` and call the same `internal/blueprint` functions as the reconciler, so admission and reconciliation can't disagree. Each rule has an ID that labels the denial counter `tlm_webhook_denials_total`.
+
+| ID | Tenant rule |
+| --- | --- |
+| `T-email` | `spec.admin.email` is a plain `local@domain` address. |
+| `T-feature-unknown` | Every `spec.features` key names a registered blueprint. |
+| `T-feature-plan`, `T-feature-selector` | An enabled feature is eligible on the Tenant's plan and labels. |
+| `T-param-*` | Parameters match the blueprint's schema: declared, not null, of the right type, within `minimum` and `maximum`. |
+| `T-dependency` | No applicable blueprint depends on one that won't apply to this Tenant: disabled, optIn and not enabled, not eligible on the plan, or not matching the labels. |
+| `T-subdomain-unique` | On create, no other Tenant uses the subdomain, including one being deleted. |
+| `T-admin-frozen` | `spec.admin` can't change once `status.adminProvisioned` is true. |
+
+On update, the Tenant webhook ratchets: it denies only violations the old object didn't already have, so a catalog change doesn't freeze the Tenants it broke. The reconciler reports those instead, for example as `ParameterInvalid`.
+
+| ID | ServiceBlueprint rule |
+| --- | --- |
+| `B-reserved-name`, `B-generated-secret-name` | Repeats the CRD's reserved-name rules, in case the CRD was applied without them. |
+| `B-onboarding-setup-path` | `provisionAdmin.setupPath` is one of the blueprint's `Exact` ingress paths. |
+| `B-selector` | `tenantSelector` parses. |
+| `B-vm-*` | `valueMapping` keys are valid paths that don't collide, and references are well formed and name declared parameters. |
+| `B-param-default-needed`, `B-param-default` | A parameter that `valueMapping` reads has a default, and every default fits its type and bounds. |
+| `B-path`, `B-path-regex` | Paths follow the Gateway API rules, and regular expressions compile as RE2. |
+
+The blueprint webhook never looks at Tenants, so a catalog change that breaks a Tenant is accepted, and the reconciler reports it. A plan key that no plan defines, or a feature that names no blueprint, gives a warning, not a denial. Other rules live in the CRD schema as CEL, so they hold without the webhook: the 56-character Tenant name, the immutable subdomain, the `spec.admin` freeze, the blueprint name pattern, the reserved names and the reserved `provisionAdmin.fields` keys. The [API reference](api-reference.md#admission-rules) lists them all with their messages.
+
+### The onboarding controller
+
+Once a Tenant is Ready, we create its first admin in the app and send a single-use setup link. TLM names no app service for this. The app declares hooks on its blueprints, and the controller `tenant-onboarding` calls them through one HTTP contract, which [Bring your own app](bring-your-own-app.md#the-onboarding-contract-version-1) specifies.
+
+- **What it watches** (`internal/onboarding/setup.go`): Tenants, on create, delete and updates that change the generation, TenantReady, the resend annotation or an onboarding field, and every ServiceBlueprint, which requeues every Tenant because a hook can appear later.
+- **What it writes:** only `adminProvisioned`, `invitationSent`, `invitationSentAt`, `adminActivated`, `inviteResendHandled`, the `AdminProvisioned` condition and the Secret `tlm-admin-invite`, always as field owner `tlm-tenant-onboarding`. It never writes `phase` or TenantReady, so a failing bootstrap leaves the Tenant Ready.
+- **How it runs:** up to 4 Tenants at once, with its own backoff from 2 seconds up to 5 minutes. It reads the Tenant and the Secret live, and keeps no onboarding state in memory, so a restart changes nothing.
+
+```mermaid
+sequenceDiagram
+  participant OC as Onboarding controller
+  participant GW as Shared Gateway
+  participant P as provisionAdmin hook
+  participant S as Secret tlm-admin-invite
+  participant I as inviteAdmin hook
+  participant M as Mailpit
+  participant A as adminStatus hook
+  OC->>OC: wait for TenantReady True
+  OC->>GW: GET setupPath on the tenant host
+  GW-->>OC: 200
+  OC->>P: POST with Idempotency-Key tlm-admin-UID
+  P-->>OC: 201 with setup token
+  OC->>S: store token, setup URL and admin snapshot
+  OC->>OC: status adminProvisioned true
+  OC->>I: POST setup link with Idempotency-Key
+  I->>M: send welcome email over SMTP
+  I-->>OC: 202
+  OC->>OC: status invitationSent true and invitationSentAt
+  OC->>S: delete
+  loop until active
+    OC->>A: GET adminStatus
+    A-->>OC: pending or active
+  end
+  OC->>OC: status adminActivated true
+```
+
+The steps run one at a time from persisted state (`internal/onboarding/reconciler.go`, `decide.go`):
+
+1. **Smoke check.** `GET https://<subdomain>.<rootDomain><setupPath>` through the shared Gateway, with no client certificate. Only a 200 passes. It runs on every pass until `adminProvisioned` is true. The controller dials `--gateway-address`, the Envoy proxy Service, and trusts the system roots plus the platform root. With the flag empty, it dials the tenant host itself.
+2. **provisionAdmin** creates the admin as a pending account and returns a setup token. The controller stores the token, the setup link `https://<host><setupPath>?token=<token>` and the admin it provisioned in `tlm-admin-invite` before it records `adminProvisioned`.
+3. **inviteAdmin** sends the link to the admin stored in the Secret, not to the live `spec.admin`. Once `invitationSent` is recorded, the controller deletes the Secret.
+4. **adminStatus** is polled until the app reports `active`. The interval is the time since the last invitation divided by 10, clamped between 30 seconds and 10 minutes, measured from `status.invitationSentAt`.
+
+Without a `provisionAdmin` hook, no hook is called. Without `inviteAdmin`, the setup link stays in the Secret for a person to deliver, and an event names the Secret, never the link. Without `adminStatus`, activation is not observable. Two applicable blueprints that declare the same hook give `OnboardingHookConflict`, and no hook is called.
+
+The welcome email is delivered at least once. If the operator stops after `inviteAdmin` succeeds and before it records `invitationSent`, the retry sends it again with the same idempotency key and the same link, because the token waits in the Secret. We prefer a rare duplicate of one link to a lost invitation. The annotation `tlm.quantaspace.com/resend-invite`, set to a new value, asks for one new token and invitation.
+
+**Identity.** The controller calls `https://<blueprint>.tenant-<name>.svc:<servicePort><path>` over mutual TLS 1.3 with the client certificate `tlm-tenant-operator-client` (`config/tenant/client-certificate.yaml`). It comes from `platform-ca` with `client auth` only and the DNS SAN `tlm-tenant-operator.tlm-system.svc`. No tenant certificate can carry that SAN, because blueprint names have no dots. The controller reloads its key pair on renewal without a restart (`httpclient.go`). Each call has 3 seconds to dial and 10 seconds in total, follows no redirects and reads at most 64 KiB. It exports `tlm_onboarding_steps_total` and `tlm_onboarding_step_duration_seconds`.
+
+### The cleanup finalizer
+
+Deleting a Tenant removes everything TLM created for it, and the Tenant stays visible until its namespace is really gone. The finalizer `tlm.quantaspace.com/cleanup` runs inside the tenant controller (`finalize.go`). Each pass reads persisted state only, so a restarted operator resumes at the right step.
+
+1. Read the ExtendedNamespace live. If this Tenant controls it and it isn't deleting yet, delete it with `propagationPolicy: Foreground` and a UID precondition. Because the Namespace's owner reference has `blockOwnerDeletion`, the ExtendedNamespace stays, with the `foregroundDeletion` finalizer, until `tenant-<name>` is gone.
+2. The garbage collector deletes `tenant-<name>`, and the namespace controller deletes its contents in one sweep: child CRs, routes, policies and Secrets. Each Helm operator runs its uninstall finalizer, and CloudNativePG runs `cnpg.io/deleteDatabase`. We don't order the children ourselves, because an ordered walk would add a second place for a stuck child to block.
+3. Once the ExtendedNamespace is gone, read `tenant-<name>` live through `get` on namespaces, and wait while it is still owned by an ExtendedNamespace of that name.
+4. Remove the finalizer with a merge patch under an optimistic lock, observe the deletion duration, and emit `DeletionCompleted`.
+
+While it waits, the Tenant shows `phase: Deleting`, TenantReady False with reason `Deleting` and a message `deleting: waiting for <what>`, and NamespaceReady False with the ExtendedNamespace's `Terminating` message. It requeues every 10 seconds. After `--deletion-blocked-after` (default 10m) the reason becomes `DeletionBlocked`, and it emits one Warning event `DeletionBlocked`. `DeletionStarted`, `DeletionBlocked` and `DeletionCompleted` each fire on a persisted transition only, so a restart repeats none.
+
+We never remove another controller's finalizer, not even after the timeout. Removing an app's finalizer would skip its uninstall step and could hide a leak TLM can't see. A stuck child holds the Tenant in `DeletionBlocked` until a person fixes its operator. To recover:
 
 1. Read the blocking finalizer and kind from the message: `kubectl get tenant <name> -o jsonpath='{.status.conditions[?(@.type=="TenantReady")].message}'`.
 2. Fix the controller that owns that finalizer, for example scale its operator back up. The deletion then completes on its own.
-3. Only if that controller is gone for good, remove its finalizer by hand from each blocking object, knowing that its cleanup step, such as a Helm uninstall, is skipped: `kubectl -n tenant-<name> patch <kind>/<object> --type=merge -p '{"metadata":{"finalizers":null}}'`.
+3. Only if that controller is gone for good, remove its finalizer from each blocking object, knowing that its cleanup step is skipped: `kubectl -n tenant-<name> patch <kind>/<object> --type=merge -p '{"metadata":{"finalizers":null}}'`.
 
-Removing TLM while Tenants exist hangs on our finalizer, because no operator is left to remove it. Delete the Tenants first. If the tenant operator is already gone, remove `tlm.quantaspace.com/cleanup` by hand, but only once `tenant-<name>` is gone. The webhook skips objects being deleted, so a deletion needs no webhook.
+`kubectl delete tenant <name> --cascade=orphan` adds the `orphan` finalizer. While it is present, we delete nothing. The garbage collector removes our owner reference from the ExtendedNamespace, which is then no longer ours, so the cleanup is done and the Tenant goes. The ExtendedNamespace and `tenant-<name>` stay, and a new Tenant of the same name reports `NamespaceConflict` until someone deletes them.
 
-### What deletion leaves behind
+The deletion metrics are `tlm_tenant_deletion_duration_seconds`, a histogram with no labels and buckets from 5 s to 1 h, observed once per completed cleanup, and `tlm_tenants_deleting{state="in_progress"|"blocked"}`, a gauge computed at scrape time from the stored TenantReady reasons, so it is right after a restart (`metrics.go`). The Grafana dashboard `tlm-deletion` shows both. Once a Tenant is gone, the onboarding controller drops its `tlm_onboarding_steps_total` series.
 
-- **PersistentVolumes** behind the tenant's PVCs go by the StorageClass reclaim policy, not by us. On kind, `standard` uses `Delete`, so they go shortly after the namespace. We don't wait for them: a `Retain` class keeps data by design and would otherwise hold a Tenant forever.
-- **Mailpit messages**: the admin's welcome email, with their name and address, stays in the shared Mailpit in `platform-mail` until Mailpit evicts it (it keeps up to 500 messages). The setup link in it is dead by then. Mailpit is the local mail catcher, so we accept this as a known limitation.
-- **Tenant events** live in `default`, because the Tenant is cluster-scoped, and expire with the API server's event TTL, 1 h by default.
-- **Prometheus series and Tempo traces** labelled `tenant=<name>` expire with their retention.
+### Configuration, flags, metrics and RBAC
 
-## Observability
+The ConfigMap `tlm-tenant-operator` (`config/tenant/operator-config.yaml`) holds `rootDomain`, `readinessKinds` and the plan table. The flag `--root-domain` or the environment variable `TLM_ROOT_DOMAIN` overrides `rootDomain` (`internal/config/config.go`). Other flags include `--config-file`, `--gateway-namespace`, `--gateway-name`, `--gateway-listener`, `--client-cert-dir`, `--gateway-address`, `--deletion-blocked-after`, `--webhook-port`, `--webhook-cert-dir`, `--health-probe-bind-address`, `--metrics-bind-address` and `--leader-elect` (`main.go`).
 
-Metrics and traces go to one shared stack in the `platform-observability` namespace. A stack per tenant would multiply cost and operational load without a matching benefit.
+Metrics serve on 8443 over TLS 1.3, and every scrape is authenticated with a TokenReview and authorized with a SubjectAccessReview. A ServiceMonitor in `config/tenant/monitoring` scrapes them.
 
-- **Metrics**: Prometheus, installed through kube-prometheus-stack, scrapes every service. Each service chart ships a `ServiceMonitor`, so a new blueprint service is picked up automatically.
-- **Tracing**: services are instrumented with OpenTelemetry and send traces over OTLP to a shared OpenTelemetry Collector. The Collector forwards them to Grafana Tempo.
-- **Dashboards**: Grafana reads from Prometheus and Tempo. Dashboards filter on the `tenant` label.
-- **Tenant labelling**: every metric and span carries a `tenant` label or attribute, set by the chart from `tenantName`.
-- **Network policy**: the extended namespace operator allows ingress from Prometheus into the tenant namespace, and egress from the tenant's services to the Collector.
-- **Per-tenant access (later)**: tenant admins can be given a Grafana org or folder scoped to their `tenant` label.
+The ClusterRole `tlm-tenant-operator` (`config/tenant/rbac/role.yaml`, generated from the `+kubebuilder:rbac` markers) grants:
 
-The stack lives under `deploy/platform/observability`.
+- `get`, `list`, `watch` and `patch` on `tenants`, `get` and `patch` on `tenants/status`, and `update` on `tenants/finalizers`;
+- `get`, `list` and `watch` on `serviceblueprints`;
+- `get`, `list`, `watch`, `create`, `patch` and `delete` on `extendednamespaces`, `httproutes` and `backendtlspolicies`;
+- `get`, `list` and `watch` on Deployments and StatefulSets, and `get` only on namespaces, so no namespace informer starts;
+- events, TokenReviews and SubjectAccessReviews.
 
-## Platform readiness
+It grants nothing on Secrets cluster-wide, because that would reach the root CA key in `platform-pki`. The ClusterRole `tlm-tenant-operator-tenant-secrets` grants `get`, `create`, `patch` and `delete` on Secrets, with no `list` or `watch`, and the ExtendedNamespace operator binds it inside each tenant namespace only. The ExtendedNamespace operator holds `bind` on that one ClusterRole and no Secret permission itself. The ClusterRole `tlm-tenant-operator-readiness` grants read access to CloudNativePG Clusters, for `readinessKinds`. TLM's roles name no app kind. The app grants its own kinds to the ServiceAccount `tlm-tenant-operator`.
 
-The platform is installed once per cluster, in this order, before the first Tenant is created:
+## How the pieces connect
 
-1. **Cluster**: a kind cluster with a CNI that enforces NetworkPolicy (Calico), plus Envoy Gateway, one shared `GatewayClass` and one shared `Gateway` that every tenant's HTTPRoutes attach to. The Gateway listens on HTTP (80) and HTTPS (443), and the HTTPS listener serves a wildcard certificate from `platform-ca`, or from the optional Cloudflare DNS-01 issuer on a real domain. On kind, CoreDNS answers the host's `localdomain` search domain itself with NXDOMAIN, so a relative service name never waits on an upstream lookup (ADR 0001 decision 58). The kind node's kubelet allows 250 pods instead of the default 110, because the full e2e run keeps about 130 pods on the one node (`deploy/kind/cluster.yaml`, ADR 0001 decision 75).
-2. **Shared PKI**: cert-manager, the root CA and the `platform-ca` ClusterIssuer.
-3. **Observability and mail**: kube-prometheus-stack, the OpenTelemetry Collector and Tempo, then one shared Mailpit in `platform-mail`, the SMTP server that catches every tenant's email on the local platform. Its web UI has no route and is reached only through `kubectl port-forward` (ADR 0001 decision 44).
-4. **CRDs**: Tenant, ExtendedNamespace, ServiceBlueprint and the service kinds.
-5. **Operators**: the CloudNativePG operator, the extended namespace operator, the Helm operators, then the tenant operator with its webhooks.
-6. **Catalog**: the default ServiceBlueprints.
-7. **Readiness check**: `hack/platform-check.sh` confirms that every step is healthy. The cluster is ready for tenants only when it passes.
+### Ownership and watches
 
-`make platform-up` runs all seven steps. We apply the shared Gateway after the shared PKI, because its HTTPS listener needs a certificate from `platform-ca`.
+Solid edges are owner references, which also drive garbage collection. Dashed edges are watches that only enqueue. The ExtendedNamespace operator also watches the API server's EndpointSlice, so it can update `allow-egress-kube-apiserver-cnpg` when the addresses change.
 
-On a real domain, we keep the Cloudflare API token (Zone DNS edit and Zone read on one zone) and the ACME email in GCP Secret Manager, then run `TLM_ROOT_DOMAIN=<domain> TLM_CLOUDFLARE_TOKEN_GCP_SECRET=projects/<project>/secrets/<name> TLM_ACME_EMAIL_GCP_SECRET=projects/<project>/secrets/<name> make platform-up`. `platform-up` pipes the token into the Secret `cloudflare-api-token` in `platform-pki`, under the key `api-token`, when that Secret is missing, and never prints it or the email. It then applies the ClusterIssuer `tlm-acme-cloudflare` from `deploy/platform/pki/acme/` and issues the Gateway's `*.<domain>` wildcard from it, while `platform-ca` keeps issuing every internal certificate. With the issuer enabled, cert-manager checks DNS-01 propagation against `1.1.1.1:53` and `8.8.8.8:53` only. We issue from the Let's Encrypt staging server first, by setting `TLM_ACME_SERVER`, and `platform-up` reissues the wildcard when the server changes. A person who creates the token Secret by hand sets `TLM_ACME_EMAIL` and `TLM_CLOUDFLARE_TOKEN_SECRET` instead. Setting both `TLM_ACME_EMAIL` and `TLM_ACME_EMAIL_GCP_SECRET` is an error. `hack/platform-up.sh --render-only` shows the manifests before anything is applied, with the email redacted. The full e2e trusts `platform-ca`, so it runs only on the default setup. See ADR 0001 decisions 37 and 85.
-
-## Data stores
-
-Every tenant gets its own Postgres and Redis, running inside its own namespace from day one. Both are registered as ServiceBlueprints, so TLM provisions them like any other service, before the services that depend on them.
-
-- **Postgres**: a `postgres` blueprint creates a Postgres `Cluster` in the tenant namespace. Free tenants get one instance, and subscription tenants get three, with automatic failover. Auth, workspace and messaging each get their own database and credentials Secret.
-- **Redis**: a `redis` blueprint deploys Redis through a Helm operator in the tenant namespace. It backs realtime fan-out between gateway replicas (messaging hands each new message to the gateway, which publishes it on one channel that every replica subscribes to), video room state and notification's welcome-email claims, which stop two replicas from sending the same invite (ADR 0001 decisions 56 and 81). Messaging itself doesn't use Redis.
-- **Storage interfaces**: every service talks to storage only through interfaces, such as `UserStore`, `WorkspaceStore`, `MessageStore`, `PubSub` and `RoomStore`. Business logic never imports a concrete client.
-- **Swappable backends**: Postgres and Redis are the production implementations. An in-memory implementation of each interface exists for unit tests. The backend is chosen at startup through config, for example `STORE_BACKEND=postgres|memory`, so a swap needs no change to business logic.
-- **Contract tests**: one shared test suite runs against every implementation of an interface, so every backend behaves the same way.
-
-### Credentials
-
-Credentials for both data stores live only in Kubernetes Secrets in the tenant's own namespace. They never leave it, and they never appear in the Tenant spec or in Helm values.
-
-- **Postgres**: CloudNativePG generates a Secret for each application database: `pg-auth-app`, `pg-workspace-app` and `pg-messaging-app`. Each holds the host, port, database, username and password.
-- **Redis**: the Redis Helm operator generates a random password at install and stores it in the Secret `redis-auth`, along with the host and port.
-- **Consumption**: each service's Helm chart mounts only the Secrets it needs, as environment variables or volumes. The kubelet mounts them, so service accounts need no Secret permissions, and the extended namespace operator gives each one an empty Role (ADR 0001 decision 20).
-- **Readiness**: a data store blueprint reports Ready only once its Secret exists, so dependent services never start without credentials.
-- **App keys**: an app's own keys come from a blueprint's `generatedSecrets`. Nexus's auth blueprint declares `auth-jwt`, auth signs HS256 tokens with it, and every other Nexus service mounts it to verify them, so each tenant has its own signing key and a token from one tenant fails on every other. TLM never overwrites the Secret, so the key doesn't rotate (ADR 0001 decision 77).
-
-### Default blueprints
-
-```yaml
-apiVersion: tlm.quantaspace.com/v1alpha1
-kind: ServiceBlueprint
-metadata:
-  name: postgres
-spec:
-  target:
-    apiVersion: nexus.quantaspace.com/v1alpha1
-    kind: PostgresInstance
-  dependsOn: []
-  eligibility:
-    plans: [free, subscription]
-  defaultEnablement: optOut
-  valueMapping:
-    tenantName: tenant.name
-    instances: plan.postgresInstances   # free: 1, subscription: 3
-  readiness:
-    condition: Deployed
----
-apiVersion: tlm.quantaspace.com/v1alpha1
-kind: ServiceBlueprint
-metadata:
-  name: redis
-spec:
-  target:
-    apiVersion: nexus.quantaspace.com/v1alpha1
-    kind: RedisInstance
-  dependsOn: []
-  eligibility:
-    plans: [free, subscription]
-  defaultEnablement: optOut
-  valueMapping:
-    tenantName: tenant.name
-    replicas: plan.redisReplicas        # free: 1, subscription: 3
-    auth.existingSecret: redis-auth
-  readiness:
-    condition: Deployed
+```mermaid
+flowchart TB
+  tenant["Tenant acme"]
+  bp["ServiceBlueprints"]
+  en["ExtendedNamespace acme"]
+  ns["Namespace tenant-acme"]
+  pre["ServiceAccounts, Roles, RoleBindings, Certificates, NetworkPolicies, quota, Collector Service"]
+  child["Child CRs such as AuthService auth"]
+  rel["Helm release objects"]
+  route["HTTPRoutes and BackendTLSPolicies"]
+  secret["Generated Secrets and tlm-admin-invite"]
+  tc["Tenant controller"]
+  oc["Onboarding controller"]
+  eo["ExtendedNamespace operator"]
+  ho["Helm operator"]
+  tenant --> en
+  tenant --> child
+  tenant --> route
+  tenant --> secret
+  en --> ns
+  en --> pre
+  child --> rel
+  tenant -.-> tc
+  bp -.-> tc
+  bp -.-> oc
+  tenant -.-> oc
+  en -.-> tc
+  child -.-> tc
+  route -.-> tc
+  rel -.-> tc
+  en -.-> eo
+  ns -.-> eo
+  pre -.-> eo
+  kapi["EndpointSlice default/kubernetes"] -.-> eo
+  child -.-> ho
+  rel -.-> ho
 ```
 
-The postgres blueprint targets a `PostgresInstance`, whose Helm operator in the nexus repo, at `operators/helm/postgres`, renders the CloudNativePG `Cluster` and the per-application databases, roles and Secrets (ADR 0001 decision 27). The redis blueprint uses a Helm operator in the nexus repo, at `operators/helm/redis`. Redis runs one primary and asynchronous replicas, without automatic failover (decision 31).
+Because every object has a controller owner reference, deleting the ExtendedNamespace removes the namespace, and deleting the namespace removes everything in it. The tenant controller learns about rollout progress from the Deployment and StatefulSet watches, mapped by namespace, and about Helm release status from the child kind watches.
 
-The CloudNativePG operator is installed once per cluster as part of platform readiness.
+### The request path and isolation
 
-## Components
+```mermaid
+flowchart LR
+  client["Client"] --> dns["DNS: acme.ROOT to the cluster"]
+  dns --> envoy["Envoy proxy, wildcard certificate, TLS termination"]
+  envoy --> route["HTTPRoute tenant-acme/workspace, host acme.ROOT"]
+  route --> btp["BackendTLSPolicy: verify the backend against ca.crt in workspace-tls"]
+  btp --> svc["Service workspace:8443, mutual TLS with client certificate tlm-gateway"]
+  svc --> pod["workspace pod, NetworkPolicy allow-from-envoy-gateway"]
+  pod -.-> otel["Collector, traces with query strings stripped"]
+  otel -.-> tempo["Tempo"]
+  envoy -.-> otel
+  prom["Prometheus"] -.-> pod
+  other["Pod in tenant-other"] -.->|"denied by default-deny"| pod
+```
 
-| Component | Doc | Language | Default blueprint |
-| --- | --- | --- | --- |
-| Tenant CRD and controller | TLM: Tenant CRD and controller | Go | n/a |
-| Postgres | Data stores (this doc) | n/a | optOut, no dependencies |
-| Redis | Data stores (this doc) | n/a | optOut, no dependencies |
-| Auth service | Nexus: auth service | Go | optOut, depends on postgres, can't be disabled |
-| Workspace service | Nexus: workspace service | Python | optOut, depends on auth and postgres |
-| Messaging service | Nexus: messaging service | Go | optOut, depends on auth, workspace, postgres and redis |
-| Realtime gateway | Nexus: realtime gateway | Rust | optOut, depends on auth, messaging and redis |
-| Notification service | Nexus: notification service | Python | optOut, depends on auth and redis |
-| Video service | Nexus: video service | Rust | optIn as video-calls, depends on auth and redis |
-| Search service | Nexus: search service | Go | Not in the default catalog; registered on demand from `blueprints/extra/`. optOut on free and subscription, depends on auth and messaging; keeps no data and queries messaging (ADR 0001 decisions 68, 69 and 79) |
+A request for `https://acme.<root>/channels` reaches the Envoy proxy through the host's port 443, which kind maps to node port 30443. Envoy terminates TLS with the wildcard certificate, matches the host and path against the tenant's HTTPRoutes, and opens a new TLS 1.3 connection to the Service on 8443. It presents `tlm-gateway-client-tls` and verifies the backend against the platform root and its DNS name. The service requires that client certificate. Traffic is encrypted, and both ends are authenticated, all the way to the pod.
 
-The six default services make up Nexus, the reference chat app that TLM deploys, and search is its optional seventh. Since milestone 10 they answer real requests: a user signs in at auth and gets a JWT, creates channels in workspace, posts messages, receives them live on the realtime gateway's websocket, finds them through search, and creates video rooms. One Tenant is one workspace, and its channels are public inside it (ADR 0001 decisions 76 to 81). Adopters can replace Nexus with their own services.
+Kubelet probes and Prometheus can't present client certificates, so each Nexus service also serves `/healthz`, `/readyz` and `/metrics` on 9090 over plain HTTP, which the NetworkPolicies limit to Prometheus and the namespace itself. A pod in another tenant's namespace has no rule that admits it.
 
-## Plans
+### The certificates
 
-- **free**: 1 replica per service, no HPA, no HA.
-- **subscription**: multiple replicas, a HorizontalPodAutoscaler per service, PodDisruptionBudgets, and pod anti-affinity for HA.
+```mermaid
+flowchart TB
+  boot["Issuer platform-pki-bootstrap, self-signed"] --> root["Certificate platform-root-ca, 10 years"]
+  root --> ca["ClusterIssuer platform-ca"]
+  ca --> wild["tlm-gateway-wildcard, default root domain"]
+  ca --> gwc["tlm-gateway-client, SAN tlm-gateway"]
+  ca --> svc["One SERVICE-tls per service per tenant"]
+  ca --> opc["tlm-tenant-operator-client, SAN tlm-tenant-operator.tlm-system.svc"]
+  acme["ClusterIssuer tlm-acme-cloudflare, optional"] --> wild
+  acme -->|"orders from"| le["Let's Encrypt via Cloudflare DNS-01"]
+  wboot["Issuer tlm-tenant-operator-selfsigned"] --> wca["tlm-tenant-operator-ca"]
+  wca --> wserve["tlm-tenant-operator-tls, webhook and metrics serving"]
+```
 
-## Feature flags
+Leaf certificates last 90 days and renew 30 days before they expire. The webhook CA is separate from `platform-ca`, so the API server's trust in the webhook does not depend on the platform root.
 
-Features are entries in the Tenant's `spec.features` map, keyed by ServiceBlueprint name. TLM defines no platform features, and tenants stay fully isolated from each other (ADR 0001 decision 36). The built-in opt-in feature is:
+## Security model
 
-- **video-calls**: the opt-in `video-calls` blueprint, which deploys the video service. It takes the parameter `maxParticipants`, which defaults to 50. A higher cap is set by raising the parameter on the Tenant.
+- **Identities.** Every service has its own ServiceAccount and its own certificate. Internal callers are identified by an exact DNS SAN on a `platform-ca` certificate with the `clientAuth` usage. The tenant operator's SAN, `tlm-tenant-operator.tlm-system.svc`, and the Gateway's SAN, `tlm-gateway`, can't appear on a tenant certificate, because blueprint names have no dots and the reserved names can't be blueprints.
+- **Reserved names.** A blueprint can't be named `default` or `otel-collector`, or start with `tlm-`. A generated Secret can't start with `tlm-` or end in `-tls`. The CRD, the webhook and the ExtendedNamespace operator each enforce this.
+- **Mutual TLS on every service port.** Envoy to services, services to each other, and the tenant operator to onboarding hooks. Only health and metrics on 9090 are plain HTTP, and the NetworkPolicies limit them to Prometheus and the namespace.
+- **Secrets never in specs or values.** Data-store credentials and generated keys live only in Secrets in the tenant's namespace, and charts mount them by name. No Secret value appears in a Tenant, a blueprint or Helm values.
+- **Least privilege.** App ServiceAccounts have empty Roles, and charts set `automountServiceAccountToken: false`. Kubernetes lets a component grant only the permissions it holds. To give a service read access to its own TLS Secret, the ExtendedNamespace operator would need read access to every Secret, the root CA key included. The kubelet mounts Secrets into pods without any ServiceAccount permission, so the services need no such grant. The tenant operator gets Secrets by name in tenant namespaces only, with no `list` or `watch`. Its client does not cache Secrets (`ClientOptions`).
+- **Network isolation.** Default deny in every tenant namespace, no path between tenants, no path to `platform-pki`, and no path to the API server except for CloudNativePG's instance pods.
+- **Pod Security.** Tenant namespaces and `platform-mail` enforce the `restricted` profile. The TLM operators run as non-root with a read-only root filesystem and all capabilities dropped.
+- **Tokens stay out of logs and traces.** Envoy's access log drops query strings, and the Collector strips them from span URLs. Events and conditions name Secrets and blueprints, never an email, a name or a token.
+- **The root CA key.** No TLM component reads `platform-root-ca`, and no TLM role grants Secret access cluster-wide. The app's Helm operators can read Secrets cluster-wide, because Helm stores releases as Secrets (see [Limitations](#limitations)).
 
-A feature's key is the blueprint's name. Blueprint names are DNS labels made of lowercase letters, digits and single hyphens, where every segment starts with a letter, so these keys are too, as in `video-calls` (ADR 0001 decision 41).
+## Design choices and why
 
-Adopters add features by registering new blueprints. See Extensibility: ServiceBlueprint.
+- **Blueprints, not code.** The tenant operator has no knowledge of any service. Dependencies, eligibility, values, readiness, routes, generated Secrets, mail egress and onboarding hooks are all blueprint data. A rule such as "auth can't be disabled" is expressed as `dependsOn`, which the webhook enforces, instead of a `required` field.
+- **Feature keys are blueprint names.** `spec.features` is a map keyed by blueprint name, so a new service's flag needs no schema change. Blueprint names are DNS labels whose segments start with a letter, so the PascalCase condition name maps back to exactly one blueprint.
+- **Plan values in config.** The plan table is a ConfigMap read at startup, so a plan change needs no rebuild. Parameter bounds apply to every plan, and per-plan bounds wait until a tenant needs them.
+- **One host per tenant.** Services share `<subdomain>.<root>`, routed by path, because one `*.<root>` wildcard covers one DNS level. A host per service would need a certificate and a listener per tenant.
+- **Ready means rolled out**, and Degraded is read from persisted status, so a restart gives the same phase.
+- **One HTTPRoute per blueprint**, because Envoy's cluster indexes shift within one shared route.
+- **Two layers for subdomains.** The webhook gives an immediate answer, and the operator, which sees every Tenant that exists, settles races by age.
+- **Dependencies are checked at admission.** A Tenant the API admits can converge. Catalog faults, such as a missing dependency or a cycle, stay with the reconciler.
+- **The finalizer waits and never forces.** A deletion reports what it waits for and never skips an app's cleanup.
+- **No CRD watch.** The app installs its operator, and so its CRD, before its blueprint. A CRD watch would add a cluster-wide watch and RBAC for an install-order mistake that the app's own install avoids.
+- **Optional blueprints outside the default catalog.** Nexus keeps `search` in `blueprints/extra/`, which `make install-blueprints` doesn't apply, so registering it is a deliberate act.
+- **No cross-tenant communication.** Tenants are fully isolated. Cross-tenant discoverability would need its own design.
+- **Coverage floors.** `make cover-check` holds each package to a statement-coverage floor in `hack/coverage-floors.txt`, and we only raise floors.
 
-## Tech stack
+## Limitations
 
-- Go, Kubebuilder (controller-runtime), API group `tlm.quantaspace.com`, version `v1alpha1`, kind `Tenant`, cluster-scoped.
-- Microservices: small HTTP services in any language (Go, Python or Rust), each with `/healthz` and `/readyz`, each built into its own container image from the nexus repo. TLM depends only on the images, never on the language.
-- Ingress: Envoy Gateway and the Gateway API locally, with one shared Gateway, an HTTPRoute per routed blueprint in each tenant, and wildcard DNS such as `*.127.0.0.1.nip.io` on a local cluster. A deployment on a real domain adds one A record per tenant that points at the cluster, not a wildcard record, and gets the Gateway's certificate from a public ACME CA through Cloudflare's DNS-01 challenge (ADR 0001 decisions 23, 37 and 85).
-- Email: one shared Mailpit in `platform-mail` for the walkthrough and the tests. It delivers nothing onward, so no real mail leaves the cluster. A real deployment points the same SMTP settings at a real mail provider (ADR 0001 decision 44).
-- Tests: envtest for controller tests, plus an e2e script on kind.
+These are known and accepted today.
 
-## Repo layout
+**Platform and certificates**
 
-The project is split into two repositories. `tlm-platform` is the platform and knows nothing about any specific app. `nexus` is the reference chat app, and it doubles as the worked example of plugging an app into TLM.
+- The root CA isn't rotated, and neither is the webhook CA. cert-manager renews every leaf, but replacing a root needs a trust bundle we haven't built.
+- We have run TLM only on one kind node. On that node, slow etcd writes during the install can briefly stall the control plane, and leader-elected components restart once and recover.
+- `maxPods: 250` applies only when kind creates the node.
+- CoreDNS answers only `localdomain` locally. A host with another search domain would still stall relative names. The CoreDNS probe in `platform-check` can miss its 1-second limit on a busy node.
+- Every Helm operator can read Secrets cluster-wide, because Helm stores its release records as Secrets.
+- While the Collector is down, the shared Gateway reports `Accepted=False`, because Envoy Gateway validates the tracing backend's endpoints. Traffic and new routes keep working.
+- Envoy Gateway sends gateway traces across namespaces only because its telemetry references are permissive. A ReferenceGrant didn't satisfy it, so we recheck tracing on every Envoy Gateway upgrade.
+- Precedence across a tenant's HTTPRoutes relies on Envoy Gateway's ordering of regular-expression matches. Another Gateway implementation needs rechecking, and may need a ConfigMap instead of a Secret as the BackendTLSPolicy CA.
+- Envoy's stream idle timeout (5 minutes by default) can close a quiet websocket.
+- Turning the ACME option off doesn't delete a `tlm-acme-cloudflare` ClusterIssuer that's already applied.
+- The full e2e, `hack/tenant-e2e.sh`, trusts `platform-ca`, so it doesn't run under the ACME issuer.
+- Let's Encrypt staging certificates aren't trusted by browsers. Production certificates are rate limited, and every issuance of a wildcard is public in Certificate Transparency logs.
+- We haven't run the DNS-over-HTTPS fallback for a network that blocks UDP 53 to `1.1.1.1` and `8.8.8.8`.
+- On a host without Docker buildx, `hack/deploy-operator.sh` flattens an operator image before it loads it into kind, because the legacy builder's images can't be exported whole.
+- When the host sleeps, the wall-clock waits in the `hack/` scripts can fail falsely, though never pass falsely.
+
+**Tenant operator**
+
+- It runs one replica, and its webhooks use `failurePolicy: Fail`, so Tenant and ServiceBlueprint writes fail for a few seconds while it restarts.
+- A blueprint registered before its CRD waits. Its Tenants show `TargetKindNotServed` until a pass runs, which the workqueue backoff can put up to 1000 s away. Change the blueprint once the CRD is there.
+- `status.services[]` shows postgres at 0/0 replicas, because CloudNativePG creates its pods itself, not through a Deployment or StatefulSet.
+- A Deployment that hangs mid-rollout turns the tenant Degraded only at its progress deadline, 600 s by default.
+- A CloudNativePG Cluster that goes not-Ready after a change only to its child CR shows Degraded, not Provisioning, because we know rollout progress only for Deployments and StatefulSets.
+- It doesn't prune a generated Secret whose blueprint no longer applies. A deleted generated Secret comes back only at the next 5-minute resync.
+- It can read any Secret in a tenant namespace by name.
+- `kubectl` prints a webhook denial without naming the webhook, and `kubectl apply` drops explicit nulls before the webhook sees them.
+
+**Onboarding**
+
+- The welcome email is at least once in one crash window: the invite succeeds, and the operator stops before it records `invitationSent`. The repeat carries the same link.
+- With Nexus, a Redis restart drops notification's welcome claims, because the tenant's Redis keeps no persistence. A Tenant can't disable `redis` while `notification` is enabled, because notification keeps its claims there.
+
+**Deletion**
+
+- A stuck deletion waits for a person, and holds the subdomain until then.
+- Uninstalling TLM while Tenants exist hangs on the finalizer. Delete the Tenants first, or remove `tlm.quantaspace.com/cleanup` by hand once `tenant-<name>` is gone.
+- PersistentVolumes go by their StorageClass reclaim policy. A `Retain` class keeps them after the Tenant.
+- Mailpit keeps the admin's welcome email, with their name and address, until it evicts the message.
+- Tenant events stay in `default` for the API server's event TTL, 1 h by default, because the Tenant is cluster-scoped. Prometheus series and Tempo traces expire with their retention.
+- A clean teardown assumes that CloudNativePG's `cnpg.io/deleteDatabase` clears while its Cluster is deleted in the same sweep. It does on kind, but TLM doesn't enforce that order.
+
+**The reference app**
+
+- Nexus has one workspace per Tenant, public channels and no direct messages. Its JWT lasts an hour with no refresh or revocation, and the signing key never rotates, because TLM never overwrites a generated Secret.
+- Search has no index of its own. It queries messaging, so it searches messages only.
+- Realtime delivery is best effort. A disconnected client misses the frame and reads the history.
+- Redis has no automatic failover. The Rust services use a small hand-written RESP2 client that supports only the commands Nexus uses.
+- The TLM contract fixtures copy only `nexus/blueprints/*.yaml`, so optional blueprints are covered by the e2e, not by the contract tests.
+
+## Repository layout
 
 ```
 tlm-platform/
-├── README.md
-├── Makefile
-├── api/v1alpha1/               # Tenant, ExtendedNamespace, ServiceBlueprint types
+├── api/v1alpha1/               # Tenant, ExtendedNamespace and ServiceBlueprint types
 ├── operators/
-│   ├── tenant/                 # Go, Kubebuilder
-│   └── extended-namespace/     # Go, Kubebuilder
-├── config/                     # CRDs, RBAC, webhooks (kustomize)
+│   ├── tenant/                 # tenant controller, webhooks, onboarding, finalizer
+│   └── extended-namespace/     # the ExtendedNamespace operator
+├── config/                     # CRDs, RBAC, webhooks and Deployments (kustomize)
 ├── deploy/
-│   ├── kind/                   # local cluster config
+│   ├── kind/                   # kind cluster and the CoreDNS block
 │   ├── platform/
-│   │   ├── pki/                # cert-manager, root CA, platform-ca ClusterIssuer
-│   │   ├── observability/      # kube-prometheus-stack, OTel Collector, Tempo
-│   │   └── mail/               # Mailpit for local invites
-│   └── samples/                # example Tenant CRs (free, subscription)
+│   │   ├── pki/                # cert-manager values, the platform CA, the ACME issuer
+│   │   ├── gateway/            # EnvoyProxy, GatewayClass, Gateway and their certificates
+│   │   ├── observability/      # Prometheus, Tempo and Collector values, PodMonitors, dashboards
+│   │   └── mail/               # Mailpit
+│   └── samples/                # example Tenants and ServiceBlueprints
 ├── docs/
 │   ├── architecture.md
-│   ├── proposals/
-│   ├── adr/
-│   ├── bring-your-own-app.md   # how an app plugs in: blueprints, generated Secrets, onboarding hooks
+│   ├── api-reference.md
+│   ├── bring-your-own-app.md
 │   ├── tlm-platform/           # the project write-up
-│   └── walkthrough/            # tlm-walkthrough.cast and tlm-walkthrough.gif, from make record-walkthrough
-└── hack/                       # platform-up, platform-check, the e2e, walkthrough.sh, record-walkthrough.sh, coverage-floor.sh
-
-nexus/
-├── README.md
-├── Makefile
-├── services/                   # one folder per service; any language (Go, Python, Rust)
-│   ├── auth/
-│   ├── workspace/
-│   ├── messaging/
-│   ├── realtime-gateway/
-│   ├── notification/
-│   ├── video/
-│   └── search/                 # the optional seventh service (milestone 10)
-├── charts/                     # one Helm chart per service, plus redis and postgres
-├── operators/                  # one Operator SDK Helm operator per service kind, plus redis and postgres
-├── blueprints/                 # the eight default ServiceBlueprint objects
-│   └── extra/                  # optional blueprints, registered on demand: search.yaml
-└── docs/                       # one design doc per service
+│   └── walkthrough/            # the recorded walkthrough, cast and GIF
+└── hack/                       # platform-up, platform-check, deploy-operator, the e2e, the walkthrough
 ```
 
-The ServiceBlueprint CRD is defined in `tlm-platform`, and the blueprint objects that use it live in `nexus`. The `tlm-platform` quick start installs the platform, then installs `nexus` as the example app.
-
-## Milestones
-
-Milestones 1 to 11 are done. `docs/progress.md` tracks the status and the verification of each one.
-
-1. Scaffold the repo, plus the Tenant, ExtendedNamespace and ServiceBlueprint APIs.
-2. Install the shared PKI: cert-manager, the root CA and the `platform-ca` ClusterIssuer.
-3. Build the extended namespace operator: the namespace, service accounts, network policies, the PKI connection and certificates.
-4. Write the six stub services, their Dockerfiles and their Helm charts.
-5. Build one Helm operator per service kind, plus the default ServiceBlueprints.
-6. Build the tenant reconciler: the ExtendedNamespace, blueprint resolution, ordering by dependsOn, the child CRs, the tenant's HTTPRoute and the status roll-up.
-7. Add the validating and defaulting webhooks.
-8. Add the admin bootstrap and the welcome email (done: onboarding through blueprint hooks; see Onboarding).
-9. Add finalizer cleanup (done: the Tenant finalizer `tlm.quantaspace.com/cleanup`; see Deletion).
-10. Write envtest tests and a kind e2e demo that registers a seventh service through a blueprint. Then the README, a demo GIF and the project write-up (done: the optional Nexus `search` service onboarded with no TLM change, the Nexus services made real with a per-tenant JWT, envtest specs with coverage floors, a recorded walkthrough and its GIF, and `docs/tlm-platform/index.md`; see `docs/progress.md`).
-11. Serve TLM on a real domain with a public Let's Encrypt wildcard, and record the walkthrough with real tenant names (done: the tenants `nexus-free` and `nexus-premium` served on the owner's domain behind a Let's Encrypt wildcard from Cloudflare DNS-01, the Cloudflare token piped from GCP Secret Manager, the repository default still `127.0.0.1.nip.io`, and the walkthrough re-recorded; ADR 0001 decision 85; see `docs/progress.md`).
+The ServiceBlueprint CRD lives in this repository, and the blueprint objects live in the app's repository. The quickstart in the [README](../README.md) installs the platform first and Nexus second.

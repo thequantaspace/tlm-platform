@@ -17,33 +17,33 @@
 # Usage: hack/deploy-operator.sh <name>      (extended-namespace or tenant)
 # The image tag is the first 12 hex digits of the image ID, so an unchanged build deploys
 # nothing new. Safe to rerun.
-# When config/<name> renders a ValidatingWebhookConfiguration (the tenant operator, milestone 7),
+# When config/<name> renders a ValidatingWebhookConfiguration (the tenant operator),
 # we return only once the API server reaches the webhooks: see wait_for_tenant_webhooks.
 # Env: TLM_ROOT_DOMAIN, for tenant only: replaces the default rootDomain in its ConfigMap.
 # For tenant, we also fill --gateway-address with the shared Envoy Service, which the onboarding smoke
-# check dials (milestone 8 brief section 3.5): on kind, a tenant host resolves to 127.0.0.1 inside the pod.
+# check dials: on kind, a tenant host resolves to 127.0.0.1 inside the pod.
 set -euo pipefail
 
 CLUSTER_NAME="${CLUSTER_NAME:-tlm}"
 WAIT_TIMEOUT="${WAIT_TIMEOUT:-300s}"
-# Default host: the Docker bridge resolver on this VM refuses Go's DNS queries, so "go mod download" fails on the bridge.
+# Default host: on some hosts the Docker bridge resolver refuses Go's DNS queries, so "go mod download" fails on the bridge.
 DOCKER_BUILD_NETWORK="${DOCKER_BUILD_NETWORK:-host}"
 OPERATOR_NAMESPACE="tlm-system"
 DEFAULT_ROOT_DOMAIN="127.0.0.1.nip.io"
 CONFIG_HASH_ANNOTATION="tlm.quantaspace.com/config-hash"
-# The tenant operator's webhook objects (milestone 7 brief, sections 1.2 and 2.1).
+# The tenant operator's webhook objects.
 WEBHOOK_CONFIG="tlm-tenant-operator"
 WEBHOOK_SERVICE="tlm-tenant-operator"
 WEBHOOK_PORT="9443"
 WEBHOOK_CERTIFICATES=(tlm-tenant-operator-ca tlm-tenant-operator-serving)
-# The tenant operator's client identity for the onboarding hooks (milestone 8 brief section 3.1).
+# The tenant operator's client identity for the onboarding hooks.
 CLIENT_CERTIFICATE="tlm-tenant-operator-client"
 GATEWAY_NAMESPACE="envoy-gateway-system"
 GATEWAY_NAME="tlm-gateway"
 GATEWAY_ADDRESS_ARG="- --gateway-address="
 TENANT_WEBHOOK="vtenant.tlm.quantaspace.com"
 BLUEPRINT_WEBHOOK="vserviceblueprint.tlm.quantaspace.com"
-# The denials the probes below must get: brief section 4 T-feature-unknown and section 5.3 B-vm-ref.
+# The denials the probes below must get: an unknown feature and an unknown valueMapping reference.
 TENANT_PROBE_DENIAL='spec.features[tlm-webhook-probe-unknown]: Invalid value: "tlm-webhook-probe-unknown": no ServiceBlueprint has this name'
 BLUEPRINT_PROBE_DENIAL='spec.valueMapping[x]: Invalid value: "tenant.nope": unknown reference "tenant.nope"'
 
@@ -174,7 +174,7 @@ check_webhook_manifests() {
     "cert-manager.io/inject-ca-from: ${OPERATOR_NAMESPACE}/tlm-tenant-operator-serving" \
     "${WEBHOOK_CERTIFICATES[@]/#/name: }"; do
     grep -qF "${object}" <<<"${rendered}" ||
-      die "config/${name} has no '${object}'; the webhook wait expects the milestone 7 names"
+      die "config/${name} has no '${object}'; the webhook wait expects these object names"
   done
 }
 
@@ -182,7 +182,7 @@ apply_manifests() {
   k apply --server-side --force-conflicts -f - <<<"$1"
 }
 
-# An operator that reads its ConfigMap once at startup (the tenant operator, decision 6) must
+# An operator that reads its ConfigMap once at startup (the tenant operator) must
 # restart when the ConfigMap changes. We stamp a hash of the applied data on the pod template:
 # an unchanged ConfigMap patches the same value, which rolls nothing.
 roll_on_config_change() {
@@ -298,7 +298,7 @@ webhooks_answer() {
     probe_admitted
 }
 
-# The API server trusts the webhook's CA, reaches a ready pod and gets a full answer (brief 2.2).
+# The API server trusts the webhook's CA, reaches a ready pod and gets a full answer.
 # Tenant and ServiceBlueprint writes wait on this; nothing before it writes either kind.
 wait_for_tenant_webhooks() {
   log "waiting for the tenant operator's webhooks"

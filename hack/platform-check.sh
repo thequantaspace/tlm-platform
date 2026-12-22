@@ -35,7 +35,7 @@ CRD_NAMES=(
 GATEWAY_NAMESPACE="envoy-gateway-system"
 PKI_NAMESPACE="platform-pki"
 OBSERVABILITY_NAMESPACE="platform-observability"
-# The shared demo Mailpit (decision 44, milestone 8 brief section 7).
+# The shared Mailpit.
 MAIL_NAMESPACE="platform-mail"
 MAIL_PROBE_FROM="platform-check@example.com"
 MAIL_PROBE_TO="probe@example.com"
@@ -52,16 +52,16 @@ if [[ "${TLM_ACME_ENABLED:-}" == 1 ]] ||
   [[ "${TLM_ACME_SERVER:-}" != *staging* ]] || ACME_STAGING=1
 fi
 OPERATOR_NAMESPACE="tlm-system"
-# The tenant operator's webhook objects (milestone 7 brief, sections 1.2, 2.1 and 2.2).
+# The tenant operator's webhook objects.
 WEBHOOK_CONFIG="tlm-tenant-operator"
 WEBHOOK_SERVICE="tlm-tenant-operator"
 WEBHOOK_PORT="9443"
 TENANT_WEBHOOK="vtenant.tlm.quantaspace.com"
 BLUEPRINT_WEBHOOK="vserviceblueprint.tlm.quantaspace.com"
-# The denials the probes below must get: brief section 4 T-feature-unknown and section 5.3 B-vm-ref.
+# The denials the probes below must get: an unknown feature and an unknown valueMapping reference.
 TENANT_PROBE_DENIAL='spec.features[tlm-webhook-probe-unknown]: Invalid value: "tlm-webhook-probe-unknown": no ServiceBlueprint has this name'
 BLUEPRINT_PROBE_DENIAL='spec.valueMapping[x]: Invalid value: "tenant.nope": unknown reference "tenant.nope"'
-# Milestone 8b H3: CoreDNS answers kind's host search domain (localdomain) itself. The probe pod
+# CoreDNS answers kind's host search domain (localdomain) itself. The probe pod
 # runs in default, which holds no NetworkPolicy, from the Mailpit image the node already has.
 DNS_PROBE_NAMESPACE="default"
 DNS_PROBE_POD="tlm-platform-check-dns"
@@ -89,7 +89,7 @@ run_check() {
 
 # Retries a check until it passes or CHECK_WAIT_SECONDS of polling have gone by. On a busy
 # single-node kind, etcd stalls can make a controller lose its lease and restart, so a Deployment
-# is briefly unavailable (milestone 7 evidence 85). We count polls instead of reading a clock,
+# is briefly unavailable. We count polls instead of reading a clock,
 # because SECONDS and date follow the wall clock, which jumps across a VM suspend. The wait is
 # therefore at least polls x CHECK_POLL_SECONDS, plus the time the kubectl calls took.
 wait_for() {
@@ -213,7 +213,7 @@ check_served_acme_certificate() {
   fi
 }
 
-# The wildcard names *.<root domain> and comes from the expected issuer (decisions 23 and 37).
+# The wildcard names *.<root domain> and comes from the expected issuer.
 check_wildcard_certificate() {
   local out names issuer
   out="$(jsonpath -n "${GATEWAY_NAMESPACE}" get certificate/tlm-gateway-wildcard -o 'jsonpath={.spec.dnsNames[*]}|{.spec.issuerRef.name}')" || { echo "${out}"; return 1; }
@@ -222,7 +222,7 @@ check_wildcard_certificate() {
   [[ "${issuer}" == "${WILDCARD_ISSUER}" ]] || { echo "issuer ${issuer}, want ${WILDCARD_ISSUER}"; return 1; }
 }
 
-# The Envoy client certificate (decision 35) is for client auth and comes from platform-ca.
+# The Envoy client certificate is for client auth and comes from platform-ca.
 check_gateway_client_certificate() {
   local out usages issuer
   out="$(jsonpath -n "${GATEWAY_NAMESPACE}" get certificate/tlm-gateway-client -o 'jsonpath={.spec.usages[*]}|{.spec.issuerRef.name}')" || { echo "${out}"; return 1; }
@@ -292,7 +292,7 @@ check_prometheus_target_up() {
     { echo "no up result for otel-collector"; return 1; }
 }
 
-# The Envoy proxy PodMonitor target (DevOps, envoy-proxy-podmonitor.yaml). One query, no retry.
+# The Envoy proxy PodMonitor target (deploy/platform/observability/envoy-proxy-podmonitor.yaml).
 check_prometheus_envoy_target_up() {
   local q body
   q='up%7Bjob%3D%22platform-observability%2Fenvoy-proxy%22%7D%20%3D%3D%201'
@@ -395,7 +395,7 @@ check_mailpit_policies() {
   [[ " ${out} " == *" default-deny "* && " ${out} " == *" allow-smtp-from-tenants "* ]] || { echo "policies: ${out:-none}"; return 1; }
 }
 
-# No HTTPRoute or Ingress may lead to Mailpit: its UI shows every tenant's setup links (decision 44).
+# No HTTPRoute or Ingress may lead to Mailpit: its UI shows every tenant's setup links.
 check_mailpit_unrouted() {
   local routes ingresses
   routes="$(jsonpath get httproute -A -o 'jsonpath={range .items[*]}{range .spec.rules[*].backendRefs[*]}{.namespace}/{.name} {end}{end}')" || { echo "${routes}"; return 1; }
@@ -530,8 +530,8 @@ main() {
   run_ready_check "Prometheus kps-prometheus available" check_condition prometheus/kps-prometheus Available "${OBSERVABILITY_NAMESPACE}"
   run_ready_check "Tempo ready" check_statefulset_ready "${OBSERVABILITY_NAMESPACE}" tempo
   run_ready_check "otel-collector available" check_deployment_available "${OBSERVABILITY_NAMESPACE}" otel-collector
-  run_check "Prometheus target otel-collector up" check_prometheus_target_up
-  run_check "Prometheus target envoy-proxy up" check_prometheus_envoy_target_up
+  run_ready_check "Prometheus target otel-collector up" check_prometheus_target_up
+  run_ready_check "Prometheus target envoy-proxy up" check_prometheus_envoy_target_up
   run_ready_check "mailpit available" check_deployment_available "${MAIL_NAMESPACE}" mailpit
   run_check "Service mailpit exposes smtp 1025 and http 8025" check_mailpit_service_ports
   run_check "NetworkPolicies default-deny and allow-smtp-from-tenants in ${MAIL_NAMESPACE}" check_mailpit_policies

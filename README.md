@@ -56,7 +56,7 @@ We keep this repository and [Nexus](https://github.com/thequantaspace/nexus) sid
    curl --cacert platform-ca.crt -H "Authorization: Bearer $JWT" https://acme.127.0.0.1.nip.io/channels
    ```
 
-5. Run the walkthrough. It creates two tenants, `nexus-free` on the free plan and `nexus-premium` on the subscription plan. On `nexus-premium` it signs the admin in and posts a message, and then shows that the premium token gets 401 on `nexus-free`. It registers the search blueprint and finds the message through search. At the end it deletes both tenants and the blueprint, so it leaves the cluster as it found it. It took 118 s and 130 s on a ready cluster in the milestone 11 gate.
+5. Run the walkthrough. It creates two tenants, `nexus-free` on the free plan and `nexus-premium` on the subscription plan. On `nexus-premium` it signs the admin in and posts a message, and then shows that the premium token gets 401 on `nexus-free`. It registers the search blueprint and finds the message through search. At the end it deletes both tenants and the blueprint, so it leaves the cluster as it found it. It takes about two minutes on a ready cluster.
 
    ```sh
    make walkthrough
@@ -66,7 +66,7 @@ We keep this repository and [Nexus](https://github.com/thequantaspace/nexus) sid
 
 ## Run on a real domain
 
-By default, tenants are served under `127.0.0.1.nip.io` with a wildcard certificate from the platform CA. On a domain that you control in Cloudflare, `make platform-up` can get a public Let's Encrypt wildcard for `*.<your-domain>` through the DNS-01 challenge instead. The kind cluster needs only outbound HTTPS for that. ADR 0001 decision 85 has the design.
+By default, tenants are served under `127.0.0.1.nip.io` with a wildcard certificate from the platform CA. On a domain that you control in Cloudflare, `make platform-up` can get a public Let's Encrypt wildcard for `*.<your-domain>` through the DNS-01 challenge instead. The kind cluster needs only outbound HTTPS for that. [The architecture](docs/architecture.md#the-acme-option-for-a-real-domain) explains the design.
 
 1. In Cloudflare, create a custom API token with the permissions **Zone / DNS / Edit** and **Zone / Zone / Read**, for one specific zone: `<your-domain>`.
 2. Run `gcloud auth login`. Store the token in GCP Secret Manager, in a project that `gcloud` can read, with no trailing newline. Use the console, so the token stays out of your shell history. Store the ACME account email there as a second secret, also with no trailing newline.
@@ -92,16 +92,10 @@ TLM deploys any app that ships a Helm chart, a Helm-based operator and one Servi
 
 ## Docs
 
-- [Architecture](docs/architecture.md): the full design, platform readiness, repository layout and milestones.
+- [Architecture](docs/architecture.md): the platform, the two operators, what each one watches and creates, the security model and the known limitations.
+- [API reference](docs/api-reference.md): the Tenant, ServiceBlueprint and ExtendedNamespace fields, status conditions, admission rules and RBAC.
 - [Bring your own app](docs/bring-your-own-app.md): what an app provides, the ServiceBlueprint fields and the onboarding contract.
-- [Tenant CRD and controller](docs/proposals/tenant-crd-and-controller.md): the Tenant API and how the tenant operator reconciles it.
-- [ADR 0001: design clarifications](docs/adr/0001-design-clarifications.md): the decisions we made along the way.
-- [Progress](docs/progress.md): what each milestone built and how we verified it.
 - [The TLM write-up](docs/tlm-platform/index.md): the project as a whole, and what we learned building it.
-
-## Status
-
-Milestones 1 to 11 are done: the APIs, the shared PKI, the ExtendedNamespace operator, the Nexus stub services and their Helm operators, the tenant reconciler, the webhooks, the admin bootstrap, finalizer cleanup, the envtest suite with a kind e2e that onboards a seventh service through one blueprint, and a real domain with a public Let's Encrypt certificate. [Progress](docs/progress.md) records each one.
 
 ## License
 

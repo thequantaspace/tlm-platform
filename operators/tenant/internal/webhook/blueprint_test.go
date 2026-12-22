@@ -122,7 +122,7 @@ var _ = Describe("ServiceBlueprint webhook", func() {
 		}, `spec.valueMapping[autoscaling.enabled]: Invalid value: "autoscaling.enabled": collides with key "autoscaling"`)
 	})
 
-	DescribeTable("B-vm-ref denies references outside the decision 13 grammar",
+	DescribeTable("B-vm-ref denies references outside the valueMapping reference grammar",
 		func(ref, detail string) {
 			expectBlueprintDeniedEverywhere(setMapping("x", ref), `spec.valueMapping[x]: Invalid value: "`+ref+`": `+detail)
 		},
@@ -130,8 +130,8 @@ var _ = Describe("ServiceBlueprint webhook", func() {
 		Entry("plan.", "plan.", `unknown reference "plan."`),
 		Entry("features.<x> alone", "features.widget", `unknown reference "features.widget"`),
 		Entry("params instead of parameters", "features.widget.params.count", `unknown reference "features.widget.params.count"`),
-		Entry("a feature name outside decision 41", "features.video.calls.enabled", `unknown reference "features.video.calls.enabled"`),
-		Entry("an uppercase feature name", "features.Widget.enabled", "Widget is not a ServiceBlueprint name (ADR 0001 decision 41)"),
+		Entry("a feature name outside the name pattern", "features.video.calls.enabled", `unknown reference "features.video.calls.enabled"`),
+		Entry("an uppercase feature name", "features.Widget.enabled", "Widget is not a ServiceBlueprint name"),
 	)
 
 	It("B-vm-own-param denies a reference to an undeclared own parameter", func() {

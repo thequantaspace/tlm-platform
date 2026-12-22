@@ -1,4 +1,4 @@
-# The client certificate the shared Envoy proxy presents to tenant Services (decision 35).
+# The client certificate the shared Envoy proxy presents to tenant Services.
 # platform-ca signs it, so every service trusts it. Services record the first SAN as
 # tls.client.san, so traffic from the Gateway shows as "tlm-gateway".
 apiVersion: cert-manager.io/v1

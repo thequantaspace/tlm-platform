@@ -1,4 +1,4 @@
-# ADR 0001 decision 33, written by hand: the rules the default catalog must produce. Each blueprint
+# Written by hand: the rules the default catalog must produce. Each blueprint
 # gets its own HTTPRoute, holding its rows in this order.
 # The blueprints come from ../blueprint/testdata/contract/blueprints (hack/sync-contract-fixtures.sh).
 cases:

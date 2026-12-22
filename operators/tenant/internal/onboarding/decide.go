@@ -79,7 +79,7 @@ var endsPass = map[Action]bool{
 	ActPoll: true, ActDone: true, ActIdle: true,
 }
 
-// Decide returns the next step. It is the whole bootstrap order of design brief section 4.2.
+// Decide returns the next step. It is the whole bootstrap order.
 func Decide(s State) Action {
 	switch {
 	case s.HookConflict:

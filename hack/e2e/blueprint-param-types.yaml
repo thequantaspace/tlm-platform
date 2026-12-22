@@ -1,7 +1,7 @@
 # Copyright 2026 The TLM Authors
 # SPDX-License-Identifier: Apache-2.0
 #
-# Test blueprint for milestone 7 AC 20: one number (bounds 0 to 1), one string and one boolean parameter.
+# Test blueprint for webhooks 20: one number (bounds 0 to 1), one string and one boolean parameter.
 # optIn and a made-up kind with no CRD, so it never applies unless a Tenant enables it.
 apiVersion: tlm.quantaspace.com/v1alpha1
 kind: ServiceBlueprint

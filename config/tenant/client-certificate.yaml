@@ -13,7 +13,7 @@
 # limitations under the License.
 
 # The tenant operator's client identity for onboarding hooks on tenant Services. Tenant services
-# trust only platform-ca client certificates (ADR 0001 decision 24), so this one comes from it, for
+# trust only platform-ca client certificates, so this one comes from it, for
 # client auth only. Admission trust stays on the operator's own CA (webhook/certificates.yaml). The
 # kubelet mounts the Secret, so the operator needs no Secret permission in tlm-system.
 # The DNS SAN is tlmv1alpha1.TenantOperatorClientIdentity, the name apps list as an internal client.

@@ -358,8 +358,8 @@ func (p *pass) poll(ctx context.Context) (ctrl.Result, error) {
 	return ctrl.Result{RequeueAfter: after}, nil
 }
 
-// pollInterval is clamp(age/10, PollMin, PollMax), age being the time since the last invitation
-// (A15): the later of status.invitationSentAt and the AdminProvisioned condition's last transition.
+// pollInterval is clamp(age/10, PollMin, PollMax), age being the time since the last invitation,
+// the later of status.invitationSentAt and the AdminProvisioned condition's last transition.
 // The condition stands in for Tenants invited before invitationSentAt existed.
 func (p *pass) pollInterval() time.Duration {
 	lo, hi := p.r.PollMin, p.r.PollMax

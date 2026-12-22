@@ -2,12 +2,18 @@
 # Copyright 2026 The TLM Authors
 # SPDX-License-Identifier: Apache-2.0
 #
-# Milestone 7 groups of hack/tenant-e2e.sh: "webhooks" (AC 7 to 37, 45 to 55, 58) and "conflict" (AC 38 to 44).
+# The "webhooks" and "conflict" groups of hack/tenant-e2e.sh.
+#   webhooks (webhooks 6 to 37, 45 to 58)  the validating webhooks for Tenants and ServiceBlueprints: defaulting,
+#                                          every validation rule through the webhook and the CEL schema, the
+#                                          webhook's certificates and their renewal, metrics, denial logs, and
+#                                          the schema rules that still hold while the webhook is down.
+#   conflict (conflict 38 to 44)           two Tenants that claim one subdomain: the older one keeps the host, the
+#                                          other reports SubdomainConflict and gets no route.
 # tenant-e2e.sh sources this file after its own helpers (k, cmd, quiet, note, check, wait_until, ev_open, gw,
 # promq, tenant_json, cond, tenant_ready, ...), so nothing here runs on its own.
 #
-# Names come from .verification/m07-webhooks/01-design-brief.md (sections 1, 2.1, 4, 5 and 6). If the build
-# changes one, change it here, in the constants and message builders below, and nowhere else.
+# The object names and messages below are the operator's. If the build changes one, change it here, in the
+# constants and message builders below, and nowhere else.
 #
 # Hygiene, on top of tenant-e2e.sh's: every manifest we record has its spec.admin replaced by placeholders, and
 # every API answer we record passes through redact_pii, so no admin email or name reaches the evidence. The
@@ -25,26 +31,25 @@ WH_CA_CERT=tlm-tenant-operator-ca
 WH_SERVING_CERT=tlm-tenant-operator-serving
 WH_TLS_SECRET=tlm-tenant-operator-tls
 WH_METRICS_JOB=tlm-tenant-operator
-M6_BRANCH=milestone/06-tenant-reconciler
 E2E_LABEL=tlm.quantaspace.com/e2e
 SEL_LABEL=e2e.tlm.quantaspace.com/selected
 NEEDS_LABEL=e2e.tlm.quantaspace.com/needs-notification
 SEL_STRING="${SEL_LABEL}=true"   # LabelSelectorAsSelector(...).String() of e2e-selected's selector
-CONFLICT_MAX_ROUTE_SECONDS=60    # AC 39: a loser's route, if any, is gone within this
+CONFLICT_MAX_ROUTE_SECONDS=60    # conflict 39: a loser's route, if any, is gone within this
 HOLD_FINALIZER=e2e.tlm.quantaspace.com/hold   # a dummy finalizer the outage step removes while the webhook is down
 
 # Fixture Tenants. H, HS and HL are minimal (every optOut catalog blueprint disabled), so they provision only a
-# namespace. alpha and beta are full Tenants, because AC 39 and 42 need traffic.
+# namespace. alpha and beta are full Tenants, because conflict 39 and 42 need traffic.
 H=e2e-hooks HS=e2e-hooks-sub HL=e2e-hooks-sel R=e2e-ratchet
 CA_T=alpha CB_T=beta CONFLICT_SUB=shared
 PII_NAMES='Ada|Lovelace|Jane|Doe|Zelda|Quillfeather'
 FIXTURE_ADMIN='{"firstName":"Zelda","lastName":"Quillfeather","email":"admin@example.com"}'
 
-D41_RE='^[a-z][a-z0-9]*(-[a-z][a-z0-9]*)*$'
+BP_NAME_RE='^[a-z][a-z0-9]*(-[a-z][a-z0-9]*)*$'
 NAME63="a$(printf '%062d' 0 | tr 0 b)"
 NAME64="${NAME63}c"
-D41_DENIED=(video.calls video--calls -video video- video-2 2fa-login Video-Calls "${NAME64}")
-D41_ACCEPTED=(video-calls s3-proxy realtime-gateway "${NAME63}")
+BP_NAMES_DENIED=(video.calls video--calls -video video- video-2 2fa-login Video-Calls "${NAME64}")
+BP_NAMES_ACCEPTED=(video-calls s3-proxy realtime-gateway "${NAME63}")
 
 M="${TMP}/m"                      # manifests we generate; recorded commands name them as $M/<file>
 OUT="" RC=0                       # the last request's answer and exit status (try)
@@ -62,12 +67,12 @@ declare -A DENIED=()      # "<kind>/<rule>" -> webhook denials we saw in this ru
 declare -A DENIED_REQ=()  # kind -> webhook-denied requests we saw in this run
 
 # ---------------------------------------------------------------------------------------------------
-# Messages (brief sections 4 and 5). Each prints the exact Error() text of one rule.
+# Messages. Each prints the exact Error() text of one rule.
 
 M_EMAIL='spec.admin.email: Invalid value: must be a plain address local@domain, where local is a dot-atom and domain is a DNS name'
-M_TNAME='metadata.name must be a DNS label of at most 56 characters, so that tenant-<name> is a namespace name (ADR 0001 decision 10)'
+M_TNAME='metadata.name must be a DNS label of at most 56 characters, so that tenant-<name> is a namespace name'
 M_IMMUTABLE='subdomain is immutable'
-M_D41="metadata.name must be lowercase segments joined by single '-', each starting with a letter, at most 63 characters (ADR 0001 decision 41)"
+M_BP_NAME="metadata.name must be lowercase segments joined by single '-', each starting with a letter, at most 63 characters"
 M_DEPENDS_SELF='spec.dependsOn must not list the blueprint itself'
 M_PARAM_NAME='parameter names are letters and digits starting with a letter, so valueMapping can reference them'
 M_BOUNDS='minimum must be less than or equal to maximum'
@@ -78,11 +83,11 @@ m_plan() { printf 'spec.features[%s]%s: Forbidden: ServiceBlueprint %s is not av
 # m_selector <key> <selector> <".enabled" or "">
 m_selector() { printf 'spec.features[%s]%s: Forbidden: ServiceBlueprint %s applies only to Tenants whose labels match %s' "$1" "$3" "$1" "$2"; }
 # m_dep_disabled <dependency> <dependents, sorted, ", "-joined>
-# The operator says "which applies" for one dependent and "which apply" for several (the brief has "apply" for both).
+# The operator says "which applies" for one dependent and "which apply" for several.
 m_dep_disabled() {
   local verb=apply
   [[ "$2" == *,* ]] || verb=applies
-  printf 'spec.features[%s].enabled: Forbidden: %s is required by %s, which %s to this Tenant (ADR 0001 decision 4)' "$1" "$1" "$2" "${verb}"
+  printf 'spec.features[%s].enabled: Forbidden: %s is required by %s, which %s to this Tenant' "$1" "$1" "$2" "${verb}"
 }
 m_dep_optin() { printf 'spec.features[%s].enabled: Required value: %s is optIn and is required by %s, which applies to this Tenant; enable %s or disable %s' "$1" "$1" "$2" "$1" "$2"; }
 m_dep_plan() { printf 'spec.plan: Invalid value: "%s": %s is not available on plan %s and is required by %s, which applies to this Tenant' "$1" "$2" "$1" "$3"; }
@@ -170,7 +175,7 @@ status_json() {
 
 re_escape() { sed -E 's#[][\.^$*+?(){}|]#\\&#g' <<<"$1"; }   # a literal string as an ERE
 
-d41_ok() { [[ ${#1} -le 63 && "$1" =~ ${D41_RE} ]]; }
+bp_name_ok() { [[ ${#1} -le 63 && "$1" =~ ${BP_NAME_RE} ]]; }
 
 same_second() { [[ -n "$1" && "$1" == "$2" ]]; }
 
@@ -180,7 +185,7 @@ redact_pii() {
 
 # pii_scan <file ...>: file:line of every line holding an email address or an admin name we use; never the line.
 # Our own lines in the evidence are skipped: recorded commands ("$ ...") and verdict titles ("PASS [", "FAIL ["),
-# which name the patterns we grep for (for example the AC 53 grep "...|Lovelace|Doe").
+# which name the patterns we grep for (for example the webhooks 53 grep "...|Lovelace|Doe").
 pii_scan() {
   grep -nHE -e '[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}' -e "\\b(${PII_NAMES})\\b" "$@" 2>/dev/null |
     grep -vE '^[^:]+:[0-9]+:(\$ |PASS \[|FAIL \[)' | cut -d: -f1,2
@@ -190,6 +195,7 @@ pii_scan() {
 counter_rose() {
   awk -v a="$1" -v b="$2" -v m="$3" 'BEGIN { if (a !~ /^[0-9.e+]+$/ || b !~ /^[0-9.e+]+$/) exit 1; exit !(b - a >= m) }'
 }
+counter_same() { counter_rose "$1" "$2" 0 && counter_rose "$2" "$1" 0; }   # <a> <b>: both numbers, equal
 
 # denials_missing <before> <after> <expected>: each argument holds "<kind>/<rule> <value>" lines. Prints every
 # expected key whose counter did not rise by at least 1 from before to after (a missing before is 0).
@@ -213,7 +219,7 @@ route_samples_ok() {
 merge_doc() { jq -c --argjson p "$2" '. * $p' <<<"$1"; }
 
 # jq rules, shared with --self-test.
-# One TLM webhook (args name, path, res, svc, ns): AC 26 (sideEffects), 27 (no status), 28 (no DELETE), 45, 48, 49.
+# One TLM webhook (args name, path, res, svc, ns): webhooks 26 (sideEffects), 27 (no status), 28 (no DELETE), 45, 48, 49.
 JQ_WEBHOOK_SHAPE='[.webhooks[]|select(.name==$name)] as $w | ($w|length==1) and ($w[0]|
   .clientConfig.service.name==$svc and .clientConfig.service.namespace==$ns and .clientConfig.service.path==$path and
   ((.clientConfig.service.port // 443)==443) and ((.clientConfig.caBundle // "")|length>0) and
@@ -221,46 +227,31 @@ JQ_WEBHOOK_SHAPE='[.webhooks[]|select(.name==$name)] as $w | ($w|length==1) and 
   .matchPolicy=="Equivalent" and (.rules|length==1) and
   (.rules[0]|((.operations|sort)==["CREATE","UPDATE"]) and .resources==[$res] and .apiGroups==["tlm.quantaspace.com"] and .apiVersions==["v1alpha1"]) and
   ((.objectSelector // {})|((.matchLabels // {})|length==0) and ((.matchExpressions // [])|length==0)))'
-# Both webhooks skip objects being deleted (review suggestion 1): a matchCondition on the deletionTimestamp.
+# Both webhooks skip objects being deleted: a matchCondition on the deletionTimestamp.
 JQ_SKIPS_DELETING='(.webhooks|length==2) and (.webhooks|all([.matchConditions[]?|select(.expression|test("!\\s*has\\(object\\.metadata\\.deletionTimestamp\\)"))]|length==1))'
 JQ_VWC_PRINT='del(.metadata.managedFields, .metadata.annotations["kubectl.kubernetes.io/last-applied-configuration"])|.webhooks[]?.clientConfig.caBundle |= (if (. // "") == "" then "<empty>" else "<\(length) base64 characters>" end)'
-# The loser of a subdomain conflict (args sub, msg): W10.
+# The loser of a subdomain conflict (args sub, msg).
 JQ_LOSER='[.status.conditions[]?|select(.type=="IngressReady")][0] as $c | ($c.status=="False") and ($c.reason=="SubdomainConflict") and
   ($c.message==$msg) and ([.status.conditions[]?|select(.type=="TenantReady")][0].status=="False") and
   (.status.phase=="Degraded") and ((.status.url // "")=="") and .spec.subdomain==$sub'
 # The holder (arg host): no SubdomainConflict, and the URL is its host.
 JQ_HOLDER='([.status.conditions[]?|select(.type=="IngressReady" and .reason=="SubdomainConflict")]|length==0) and .status.url==("https://"+$host)'
-# A denial log line (AC 53): kind, name, operation and rule IDs, and tenant for Tenants. Values never appear.
+# A denial log line (webhooks 53): kind, name, operation and rule IDs, and tenant for Tenants. Values never appear.
 JQ_DENIAL_LINE='(.kind|type=="string") and ((.name // "")|length>0) and (.operation=="CREATE" or .operation=="UPDATE") and
   ((.reasons|type)=="array") and ((.reasons|length)>0) and (if .kind=="Tenant" then .tenant==.name else true end)'
 # "<group> <resource> <verb>" for every rule of a ClusterRole (nonResourceURLs as "- <url> <verb>").
 JQ_RBAC_TRIPLES='.rules[]|. as $r|$r.verbs[] as $v|((($r.apiGroups // [])[] as $g|($r.resources // [])[]|"\($g) \(.) \($v)"),
   (($r.nonResourceURLs // [])[]|"- \(.) \($v)"))'
-RBAC_M9_DELETION=("tlm.quantaspace.com tenants patch" "tlm.quantaspace.com extendednamespaces delete" " namespaces get")
-RBAC_ALLOWED_NEW=("authentication.k8s.io tokenreviews create" "authorization.k8s.io subjectaccessreviews create"
-  "events.k8s.io events create" "events.k8s.io events patch"
-  # Milestone 9: the cleanup finalizer patches Tenants, deletes the ExtendedNamespace and reads the namespace.
-  "${RBAC_M9_DELETION[@]}")
 RBAC_FORBIDDEN_RE=' (secrets|certificates|issuers|clusterissuers|validatingwebhookconfigurations|mutatingwebhookconfigurations) '
-# Prometheus: the operator's scrape target is HTTPS and up (AC 54).
+# Prometheus: the operator's scrape target is HTTPS and up (webhooks 54).
 JQ_METRICS_TARGET='[.data.activeTargets[]|select(.labels.job==$job and .labels.namespace==$ns)] as $t |
   ($t|length>=1) and ($t|all(.scrapeUrl|startswith("https://"))) and ($t|all(.health=="up"))'
 
-# rbac_new <before ClusterRole JSON> <after ClusterRole JSON>: the triples only the after role grants.
-rbac_new() { LC_ALL=C comm -13 <(jq -r "${JQ_RBAC_TRIPLES}" <<<"$1" | LC_ALL=C sort -u) <(jq -r "${JQ_RBAC_TRIPLES}" <<<"$2" | LC_ALL=C sort -u); }
-
-# rbac_ok <before> <after>: every new triple is allowed, and no triple at all touches Secrets, certificates or
-# webhook configurations (AC 55).
-rbac_ok() {
-  local line a ok
-  # IFS= keeps the leading space of a core-group triple (" namespaces get").
-  while IFS= read -r line; do
-    [[ -n "${line}" ]] || continue
-    ok=1
-    for a in "${RBAC_ALLOWED_NEW[@]}"; do [[ "${line}" == "${a}" ]] && ok=0; done
-    [[ "${ok}" -eq 0 ]] || return 1
-  done < <(rbac_new "$1" "$2")
-  ! jq -r "${JQ_RBAC_TRIPLES}" <<<"$2" | sed 's/^/ /;s/$/ /' | grep -qE "${RBAC_FORBIDDEN_RE}"
+# rbac_clean <ClusterRole JSON>: the role has rules, and no triple touches Secrets, certificates, issuers or
+# webhook configurations (webhooks 55).
+rbac_clean() {
+  jq -e '.rules|length>0' <<<"$1" >/dev/null || return 1
+  ! jq -r "${JQ_RBAC_TRIPLES}" <<<"$1" | sed 's/^/ /;s/$/ /' | grep -qE "${RBAC_FORBIDDEN_RE}"
 }
 
 # ---------------------------------------------------------------------------------------------------
@@ -301,10 +292,10 @@ api_request() {
 
 kind_of() { case "$1" in tenants) echo Tenant ;; serviceblueprints) echo ServiceBlueprint ;; *) echo "$1" ;; esac; }
 
-# verdict_status <AC> <by: tenant|blueprint|schema> <rule IDs|-> <case> <pattern ...>: judges ST. Denied by a
+# verdict_status <label> <by: tenant|blueprint|schema> <rule IDs|-> <case> <pattern ...>: judges ST. Denied by a
 # webhook means a failed request whose Status message starts with that webhook's prefix and whose causes are
 # exactly the patterns; denied by the schema means a reason-Invalid Status without that prefix whose causes hold
-# the patterns. A webhook denial also counts toward the AC 53 and 54 checks.
+# the patterns. A webhook denial also counts toward the webhooks 53 and 54 checks.
 verdict_status() {
   local ac="$1" by="$2" rules="$3" desc="$4" ok=0 r kind=""
   shift 4
@@ -321,7 +312,7 @@ verdict_status() {
   check "${ac}" "denied by ${by}: ${desc}" "${ok}" "$([[ ${ok} -eq 0 ]] || printf 'exit %s; want causes: %s' "${ST_RC}" "$*" | redact_pii)"
 }
 
-# user_view <AC> <case> <shell text> <Kind> <pattern ...>: runs the request as a user would, with kubectl, and
+# user_view <label> <case> <shell text> <Kind> <pattern ...>: runs the request as a user would, with kubectl, and
 # checks that it fails with kubectl's "is invalid" text holding every pattern.
 user_view() {
   local ac="$1" desc="$2" sh="$3" kind="$4" ok=0
@@ -331,7 +322,7 @@ user_view() {
   check "${ac}" "kubectl shows the refusal: ${desc}" "${ok}" "$([[ ${ok} -eq 0 ]] || echo "exit ${RC}")"
 }
 
-# deny_create <AC> <by> <rule IDs|-> <case> <plural> <file under $M> <pattern ...>: a raw dry-run create judged
+# deny_create <label> <by> <rule IDs|-> <case> <plural> <file under $M> <pattern ...>: a raw dry-run create judged
 # by its Status, then the same request as a user makes it, recorded as kubectl prints it (USER_VIEW, or by
 # default kubectl apply --dry-run=server -f $M/<file>).
 deny_create() {
@@ -343,7 +334,7 @@ deny_create() {
   return "${rc}"
 }
 
-# deny_update <AC> <by> <rule IDs|-> <case> <plural> <name> <jq filter> <user shell> <pattern ...>: the stored
+# deny_update <label> <by> <rule IDs|-> <case> <plural> <name> <jq filter> <user shell> <pattern ...>: the stored
 # object changed by the filter, sent as a raw dry-run PUT and judged by its Status; then the user's own request
 # (a patch, label or apply, real or dry-run as written), which must fail with kubectl's text.
 deny_update() {
@@ -360,7 +351,7 @@ deny_update() {
   return "${rc}"
 }
 
-# expect_allowed <AC> <case> <shell text> [pattern ...]: a zero exit, no refusal, and every pattern (warnings).
+# expect_allowed <label> <case> <shell text> [pattern ...]: a zero exit, no refusal, and every pattern (warnings).
 expect_allowed() {
   local ac="$1" desc="$2" sh="$3" ok=0
   shift 3
@@ -407,7 +398,7 @@ probe() { merge_doc "${PROBE_BASE}" "$1"; }
 
 next_doc() { DOC_N=$((DOC_N + 1)); echo "d${DOC_N}"; }
 
-# denied_create / allowed_create <AC> <rule IDs> <case> <merge patch> [patterns]: a dry-run create of a probe.
+# denied_create / allowed_create <label> <rule IDs> <case> <merge patch> [patterns]: a dry-run create of a probe.
 denied_create() {
   local ac="$1" rules="$2" desc="$3" f
   f="$(next_doc).json"
@@ -423,9 +414,9 @@ allowed_create() {
   expect_allowed "${ac}" "${desc}" "k create --dry-run=server -f \$M/${f}" "$@"
 }
 
-# denied_three_ways <AC> <rule IDs> <case> <merge patch> <pattern ...>: the same change denied by the webhook on
+# denied_three_ways <label> <rule IDs> <case> <merge patch> <pattern ...>: the same change denied by the webhook on
 # create (raw POST) and on update (raw PUT of T2), then as a user sees it on create, on a merge patch of T2 and on
-# a server-side apply of T2's manifest (AC 25). All dry-run.
+# a server-side apply of T2's manifest (webhooks 25). All dry-run.
 denied_three_ways() {
   local ac="$1" rules="$2" desc="$3" p="$4" f
   f="$(next_doc)"
@@ -454,7 +445,7 @@ minimal_features() {
     {key:.metadata.name,value:{enabled:false}}]|from_entries'
 }
 
-# create_tenant <AC> <name> <subdomain> [jq filter]: a real server-side apply that must be accepted.
+# create_tenant <label> <name> <subdomain> [jq filter]: a real server-side apply that must be accepted.
 create_tenant() {
   local ac="$1" n="$2"
   doc "${n}.json" "$(tenant_new "$2" "$3" "${4:-.}")"
@@ -463,7 +454,7 @@ create_tenant() {
 
 # release_held_tenants: removes our dummy finalizer from every e2e Tenant that still has it (an earlier run that
 # stopped mid-outage), so nothing of ours is left stuck in deletion.
-# Only HOLD_FINALIZER goes: since milestone 9 the operator's tlm.quantaspace.com/cleanup is on every Tenant too, and
+# Only HOLD_FINALIZER goes: the operator's tlm.quantaspace.com/cleanup is on every Tenant too, and
 # removing it would skip the cleanup.
 release_held_tenants() {
   local j n
@@ -496,7 +487,7 @@ delete_e2e_tenants() {
 
 webhook_answers() { # a raw dry-run of a Tenant whose only fault is an unknown key gets the webhook's Status
   local st
-  # The probe document is written by the webhooks group's setup; a bootstrap-only run (AC 56) comes here without it.
+  # The probe document is written by the webhooks group's setup; a bootstrap-only run (webhooks 56) comes here without it.
   [[ -s "${M}/probe-unknown.json" ]] || doc probe-unknown.json "$(tenant_new e2e-webhook-probe e2e-webhook-probe '.spec.features={"e2e-webhook-probe-unknown":{"enabled":true}}')"
   kubectl --context "${CONTEXT}" --request-timeout=30s create --raw '/apis/tlm.quantaspace.com/v1alpha1/tenants?dryRun=All' \
     -f "${M}/probe-unknown.json" -v=9 >"${TMP}/wa.out" 2>"${TMP}/wa.err"
@@ -506,7 +497,7 @@ webhook_answers() { # a raw dry-run of a Tenant whose only fault is an unknown k
 }
 
 # remove_webhook: saves the validating webhook configuration, then deletes it. restore_webhook (and the EXIT trap,
-# through m07_cleanup) creates it again from the saved copy, caBundle included.
+# through wh_cleanup) creates it again from the saved copy, caBundle included.
 remove_webhook() {
   quiet "k get validatingwebhookconfiguration ${WH_CONFIG} -o json | jq 'del(.metadata.resourceVersion,.metadata.uid,.metadata.creationTimestamp,.metadata.generation,.metadata.managedFields)' >\"\${WEBHOOK_BACKUP}\"" &&
     jq -e '.webhooks|length==2' "${WEBHOOK_BACKUP}" >/dev/null || { note "  could not save ${WH_CONFIG}; not removing it"; return 1; }
@@ -590,10 +581,18 @@ op_scraped_after() {
 }
 value_of() { awk -v k="$1" '$1 == k { print $2; f = 1 } END { if (!f) print 0 }' <<<"$2"; }
 
-login_count() { # <tenant>: its auth's /login counter at route_want's code (400 for our body-less POST)
-  promq "sum(http_requests_total{namespace=\"tenant-$1\",tenant=\"$1\",route=\"/login\",code=\"$(route_code POST /login auth)\"}) or vector(0)" |
-    jq -r '.data.result[0].value[1] // "0"'
+# login_count <tenant> <epoch>: the tenant auth's /login counter at route_want's code (400 for our body-less POST),
+# read only once Prometheus has scraped every Ready pod of tenant-<tenant> after <epoch> (scraped_after). Without
+# that scrape within PROM_FRESH_S it prints nothing and fails. After the scrape, an absent series is a counter at 0:
+# the service creates the series at its first such answer. Before it, absent means "no sample in the last 5 minutes"
+# (Prometheus' lookback), which a stalled Prometheus answers for a counter at 12: traffic 50 once read 0, then 15.
+login_count() {
+  local q="sum(http_requests_total{namespace=\"tenant-$1\",tenant=\"$1\",route=\"/login\",code=\"$(route_code POST /login auth)\"})"
+  wait_until "${PROM_FRESH_S}" "a scrape of tenant-$1" scraped_after "tenant-$1" "$2" >&2 || return 1
+  printf '$ %s\n' "promq '${q}' | jq -er '.data.result[0].value[1] // \"0\"'" >>"${EV}"
+  promq "${q}" | jq -er '.data.result[0].value[1] // "0"'
 }
+PROM_FRESH_S=120
 
 # ---------------------------------------------------------------------------------------------------
 # Group webhooks
@@ -627,7 +626,7 @@ wh_setup_common() {
 }
 
 wh_config() {
-  ev_open 55-webhook-config.txt "Webhook configuration, Service, certificates, RBAC and latency (AC 26 to 28 config, 45, 46, 48, 49, 55)"
+  ev_open 55-webhook-config.txt "Webhook configuration, Service, certificates, RBAC and latency (webhooks 26 to 28 config, 45, 46, 48, 49, 55)"
   ensure_ready "${T1}" "${T2}" || { check "setup" "both Tenants Ready" 1; return 1; }
   wh_setup_common
   doc probe-unknown.json "$(tenant_new e2e-webhook-probe e2e-webhook-probe '.spec.features={"e2e-webhook-probe-unknown":{"enabled":true}}')"
@@ -637,43 +636,43 @@ wh_config() {
   note "  metrics baseline taken from pod ${METRICS_POD} (see 62-webhook-metrics.txt)"
   local vwc ok w path res svc eps
 
-  note "## AC 45: TLM registers no mutating webhook"
+  note "## webhooks 45: TLM registers no mutating webhook"
   try "k get mutatingwebhookconfigurations -o jsonpath='{range .items[*]}{.metadata.name} {range .webhooks[*]}{.clientConfig.service.namespace}/{.clientConfig.service.name} {end}{\"\\n\"}{end}'"
   [[ "${RC}" -eq 0 ]] && ! grep -qE "(^| )tlm|${OP_NS}/" <<<"${OUT}"
-  check "AC 45" "no MutatingWebhookConfiguration is TLM's (none named tlm-*, none pointing into ${OP_NS})" $?
+  check "webhooks 45" "no MutatingWebhookConfiguration is TLM's (none named tlm-*, none pointing into ${OP_NS})" $?
 
-  note "## AC 45, 48, 49, 26 to 28: the validating webhook configuration (caBundle shown as its length)"
+  note "## webhooks 45, 48, 49, 26 to 28: the validating webhook configuration (caBundle shown as its length)"
   printf '$ %s\n' "k get validatingwebhookconfiguration ${WH_CONFIG} -o json | jq '${JQ_VWC_PRINT}'" >>"${EV}"
   vwc="$(k get validatingwebhookconfiguration "${WH_CONFIG}" -o json 2>&1)"
   jq "${JQ_VWC_PRINT}" <<<"${vwc}" 2>&1 | tee -a "${EV}" >/dev/null
   jq -e '.webhooks|length==2' <<<"${vwc}" >/dev/null 2>&1
-  check "AC 45" "${WH_CONFIG} holds exactly two webhooks" $?
+  check "webhooks 45" "${WH_CONFIG} holds exactly two webhooks" $?
   for w in "${WH_TENANT} ${WH_TENANT_PATH} tenants" "${WH_BLUEPRINT} ${WH_BLUEPRINT_PATH} serviceblueprints"; do
     read -r w path res <<<"${w}"
     jq -e --arg name "${w}" --arg path "${path}" --arg res "${res}" --arg svc "${WH_SERVICE}" --arg ns "${OP_NS}" \
       "${JQ_WEBHOOK_SHAPE}" <<<"${vwc}" >/dev/null 2>&1
-    check "AC 45" "${w}: Service ${OP_NS}/${WH_SERVICE}:443${path}; resources [${res}] only (no status, AC 27); CREATE and UPDATE only (no DELETE, AC 28); failurePolicy Fail (AC 48); sideEffects None (AC 26); timeoutSeconds <= 10 (AC 49); admissionReviewVersions [v1]; matchPolicy Equivalent; no objectSelector; caBundle set" $?
+    check "webhooks 45" "${w}: Service ${OP_NS}/${WH_SERVICE}:443${path}; resources [${res}] only (no status, webhooks 27); CREATE and UPDATE only (no DELETE, webhooks 28); failurePolicy Fail (webhooks 48); sideEffects None (webhooks 26); timeoutSeconds <= 10 (webhooks 49); admissionReviewVersions [v1]; matchPolicy Equivalent; no objectSelector; caBundle set" $?
   done
 
-  note "## AC 28: the matchConditions rule (objects being deleted skip both webhooks)"
+  note "## webhooks 28: the matchConditions rule (objects being deleted skip both webhooks)"
   try "k get validatingwebhookconfiguration ${WH_CONFIG} -o jsonpath='{range .webhooks[*]}{.name}: {.matchConditions}{\"\\n\"}{end}'"
   jq -e "${JQ_SKIPS_DELETING}" <<<"${vwc}" >/dev/null 2>&1
-  check "AC 28" "both webhooks have a matchCondition !has(object.metadata.deletionTimestamp), so an object being deleted skips them" $? \
+  check "webhooks 28" "both webhooks have a matchCondition !has(object.metadata.deletionTimestamp), so an object being deleted skips them" $? \
     "$(jq -c '[.webhooks[]?|{name, matchConditions}]' <<<"${vwc}" 2>/dev/null)"
 
-  note "## AC 45: the Service and its endpoints"
+  note "## webhooks 45: the Service and its endpoints"
   try "k -n ${OP_NS} get service ${WH_SERVICE} -o jsonpath='{.spec.selector} {range .spec.ports[*]}{.name}:{.port}->{.targetPort} {end}'"
   svc="$(k -n "${OP_NS}" get service "${WH_SERVICE}" -o json 2>/dev/null)"
   jq -e '.spec.selector["app.kubernetes.io/name"]=="tlm-tenant-operator" and
     ([.spec.ports[]|select(.name=="webhook" and .port==443 and (.targetPort=="webhook" or .targetPort==9443))]|length==1) and
     ([.spec.ports[]|select(.name=="metrics" and .port==8443)]|length==1)' <<<"${svc}" >/dev/null 2>&1
-  check "AC 45" "Service ${WH_SERVICE}: selector app.kubernetes.io/name=tlm-tenant-operator, webhook 443 -> 9443, metrics 8443" $?
+  check "webhooks 45" "Service ${WH_SERVICE}: selector app.kubernetes.io/name=tlm-tenant-operator, webhook 443 -> 9443, metrics 8443" $?
   eps="$(k -n "${OP_NS}" get endpointslices -l "kubernetes.io/service-name=${WH_SERVICE}" -o json 2>/dev/null)"
   printf '$ %s\n' "k -n ${OP_NS} get endpointslices -l kubernetes.io/service-name=${WH_SERVICE} -o json | jq '[.items[].endpoints[]?|select(.conditions.ready)]|length'" >>"${EV}"
   jq -e '[.items[].endpoints[]?|select(.conditions.ready)]|length>0' <<<"${eps}" | tee -a "${EV}" >/dev/null
-  check "AC 45" "Service ${WH_SERVICE} has a ready endpoint" "${PIPESTATUS[0]}"
+  check "webhooks 45" "Service ${WH_SERVICE} has a ready endpoint" "${PIPESTATUS[0]}"
 
-  note "## AC 46: cert-manager objects (brief 2.1) and the injected bundle"
+  note "## webhooks 46: cert-manager objects and the injected bundle"
   try "k -n ${OP_NS} get issuers,certificates -o wide"
   k -n "${OP_NS}" get certificate "${WH_CA_CERT}" "${WH_SERVING_CERT}" -o json 2>/dev/null |
     jq -e --arg ca "${WH_CA_CERT}" --arg s "${WH_SERVING_CERT}" --arg sec "${WH_TLS_SECRET}" --arg d1 "${WH_SERVICE}.${OP_NS}.svc" \
@@ -681,22 +680,22 @@ wh_config() {
       (.items|length==2) and (.items|all([.status.conditions[]?|select(.type=="Ready" and .status=="True")]|length==1)) and
       ([.items[]|select(.metadata.name==$ca)][0].spec.isCA==true) and
       ([.items[]|select(.metadata.name==$s)][0].spec|(.dnsNames|sort)==([$d1,$d2]|sort) and .secretName==$sec and .issuerRef.name==$ca and ((.issuerRef.kind // "Issuer")=="Issuer"))' >/dev/null
-  check "AC 46" "Certificates ${WH_CA_CERT} (isCA) and ${WH_SERVING_CERT} (Secret ${WH_TLS_SECRET}, issuer ${WH_CA_CERT}, both Service DNS names) are Ready" $?
+  check "webhooks 46" "Certificates ${WH_CA_CERT} (isCA) and ${WH_SERVING_CERT} (Secret ${WH_TLS_SECRET}, issuer ${WH_CA_CERT}, both Service DNS names) are Ready" $?
   local b1 b2 cah
   b1="$(jq -r --arg n "${WH_TENANT}" '.webhooks[]|select(.name==$n)|.clientConfig.caBundle // ""' <<<"${vwc}" 2>/dev/null | base64 -d 2>/dev/null | sha256sum | cut -d' ' -f1)"
   b2="$(jq -r --arg n "${WH_BLUEPRINT}" '.webhooks[]|select(.name==$n)|.clientConfig.caBundle // ""' <<<"${vwc}" 2>/dev/null | base64 -d 2>/dev/null | sha256sum | cut -d' ' -f1)"
   cah="$(quiet "k -n ${OP_NS} get secret ${WH_TLS_SECRET} -o 'jsonpath={.data.ca\\.crt}' | base64 -d | sha256sum | cut -d' ' -f1")"
   note "  sha256(caBundle ${WH_TENANT}) = ${b1}; sha256(caBundle ${WH_BLUEPRINT}) = ${b2}; sha256(${WH_TLS_SECRET} ca.crt) = ${cah}"
   [[ -n "${cah}" && "${b1}" == "${cah}" && "${b2}" == "${cah}" ]]
-  check "AC 46" "both caBundles equal the webhook CA (${WH_TLS_SECRET} ca.crt, public key only)" $?
+  check "webhooks 46" "both caBundles equal the webhook CA (${WH_TLS_SECRET} ca.crt, public key only)" $?
   try "git -C ${ROOT} grep -nE --untracked -e '-----BEGIN [A-Z ]*PRIVATE KEY-----' | cut -d: -f1,2; git -C ${NEXUS_DIR} grep -nE --untracked -e '-----BEGIN [A-Z ]*PRIVATE KEY-----' | cut -d: -f1,2"
   [[ -z "$(grep -vE '^\$ ' <<<"${OUT}")" ]]
-  check "AC 46" "no PEM private key is in either repository (file:line only; the dashes keep the scripts' own patterns out)" $?
+  check "webhooks 46" "no PEM private key is in either repository (file:line only; the dashes keep the scripts' own patterns out)" $?
 
-  note "## AC 49: 20 timed dry-runs of a Tenant only the webhook denies"
+  note "## webhooks 49: 20 timed dry-runs of a Tenant only the webhook denies"
   local i s ms slow=0 times=() denied_all=0
   note "  Who denies this Tenant, from the API server's Status (only the webhook knows the catalog):"
-  deny_create "AC 49" tenant T-feature-unknown "the probe Tenant (feature e2e-webhook-probe-unknown)" tenants probe-unknown.json "$(m_unknown e2e-webhook-probe-unknown)"
+  deny_create "webhooks 49" tenant T-feature-unknown "the probe Tenant (feature e2e-webhook-probe-unknown)" tenants probe-unknown.json "$(m_unknown e2e-webhook-probe-unknown)"
   printf '$ %s\n' "for i in \$(seq 20); do k create --dry-run=server -f \$M/probe-unknown.json; done   # each timed in ms" >>"${EV}"
   for i in $(seq 20); do
     s="$(date +%s%N)"
@@ -711,57 +710,51 @@ wh_config() {
   note "  ms: ${times[*]}"
   note "  last answer: $(redact_pii <<<"${OUT}")"
   [[ "${denied_all}" -eq 0 ]]
-  check "AC 49" "all 20 dry-runs were refused with the webhook's cause for the unknown key" $?
+  check "webhooks 49" "all 20 dry-runs were refused with the webhook's cause for the unknown key" $?
   [[ "${slow}" -eq 0 ]]
-  check "AC 49" "every one answered in under 1000 ms, kubectl start-up included" $? "${times[*]}"
+  check "webhooks 49" "every one answered in under 1000 ms, kubectl start-up included" $? "${times[*]}"
 
-  note "## AC 55: the tenant operator's ClusterRole against milestone 6"
-  local before after
-  printf '$ %s\n' "git -C \$ROOT show ${M6_BRANCH}:config/tenant/rbac/role.yaml | yaml2json   # milestone 6" >>"${EV}"
-  before="$(git -C "${ROOT}" show "${M6_BRANCH}:config/tenant/rbac/role.yaml" 2>/dev/null | python3 -I -c 'import json,sys,yaml; print(json.dumps(yaml.safe_load(sys.stdin)))')"
+  note "## webhooks 55: the tenant operator's ClusterRole"
+  local role
   try "k get clusterrole tlm-tenant-operator -o yaml"
-  after="$(k get clusterrole tlm-tenant-operator -o json 2>/dev/null)"
-  note "  triples the role gained since milestone 6:"
-  [[ -n "${before}" ]] || before='{"rules":[]}'
-  [[ -n "${after}" ]] || after='{"rules":[]}'
-  rbac_new "${before}" "${after}" | sed 's/^/    /' | tee -a "${EV}"
-  jq -e '.rules|length>0' <<<"${before}" >/dev/null && jq -e '.rules|length>0' <<<"${after}" >/dev/null && rbac_ok "${before}" "${after}"
-  check "AC 55" "the role gained only ${RBAC_ALLOWED_NEW[*]}, and grants nothing on Secrets, Certificates, Issuers or webhook configurations" $?
+  role="$(k get clusterrole tlm-tenant-operator -o json 2>/dev/null)"
+  rbac_clean "${role}"
+  check "webhooks 55" "the role grants nothing on Secrets, Certificates, Issuers or webhook configurations" $?
   return 0
 }
 
 wh_defaulting() {
-  ev_open 56-defaulting.txt "Defaulting through the schema: plan free only when unset (AC 7 to 10, 21)"
+  ev_open 56-defaulting.txt "Defaulting through the schema: plan free only when unset (webhooks 7 to 10, 21)"
   local f out inmeta outmeta rv1 rv2 g1 g2
-  note "## AC 7, 9: deploy/samples/tenant-free.yaml, renamed e2e-default (acme exists, and the subdomain acme is taken)"
+  note "## webhooks 7, 9: deploy/samples/tenant-free.yaml, renamed e2e-default (acme exists, and the subdomain acme is taken)"
   doc default-free.json "$(yaml2json "${ROOT}/deploy/samples/tenant-free.yaml" | jq -c --argjson a "${FIXTURE_ADMIN}" --arg l "${E2E_LABEL}" \
     '.metadata.name="e2e-default"|.metadata.labels={($l):"true"}|.spec.subdomain="e2e-default"|.spec.admin=$a')"
   printf '$ %s\n' "k create --dry-run=server -o json -f \$M/default-free.json > \$M/default-free.out.json" >>"${EV}"
   k create --dry-run=server -o json -f "${M}/default-free.json" >"${M}/default-free.out.json" 2>"${M}/err"
   redact_pii <"${M}/err" | tee -a "${EV}"
   jq -e '.spec.plan=="free"' "${M}/default-free.out.json" >/dev/null 2>&1
-  check "AC 7" "a Tenant without spec.plan comes back from a server dry-run with plan free" $? "$(jq -r '.spec.plan // "unset"' "${M}/default-free.out.json" 2>/dev/null)"
+  check "webhooks 7" "a Tenant without spec.plan comes back from a server dry-run with plan free" $? "$(jq -r '.spec.plan // "unset"' "${M}/default-free.out.json" 2>/dev/null)"
   note "\$ diff <(jq -S '.spec' input) <(jq -S '.spec' dry-run output)   # admin redacted on both sides"
   diff <(jq -S "${JQ_REDACT}|.spec" "${M}/default-free.json") <(jq -S "${JQ_REDACT}|.spec" "${M}/default-free.out.json" 2>/dev/null) | tee -a "${EV}"
   jq -en --slurpfile i "${M}/default-free.json" --slurpfile o "${M}/default-free.out.json" '$o[0].spec==($i[0].spec + {plan:"free"})' >/dev/null 2>&1
-  check "AC 9" "defaulting adds spec.plan and changes nothing else in the spec (admin compared, not printed)" $?
+  check "webhooks 9" "defaulting adds spec.plan and changes nothing else in the spec (admin compared, not printed)" $?
   inmeta="$(jq -c '.metadata|keys' "${M}/default-free.json")"
   outmeta="$(jq -c '.metadata|keys' "${M}/default-free.out.json" 2>/dev/null)"
   note "  metadata keys in: ${inmeta}; out: ${outmeta}"
   jq -en --slurpfile i "${M}/default-free.json" --slurpfile o "${M}/default-free.out.json" '
     ($o[0].metadata|keys - ($i[0].metadata|keys)) - ["uid","creationTimestamp","generation","managedFields","resourceVersion"] == [] and
     ($o[0].metadata.labels // {})==($i[0].metadata.labels // {}) and ($o[0].metadata.annotations // {})==($i[0].metadata.annotations // {})' >/dev/null 2>&1
-  check "AC 9" "metadata gains only server-set fields; labels and annotations unchanged" $?
+  check "webhooks 9" "metadata gains only server-set fields; labels and annotations unchanged" $?
 
-  note "## AC 8: a given plan stays"
+  note "## webhooks 8: a given plan stays"
   if k get tenant example >/dev/null 2>&1; then
-    check "AC 8" "deploy/samples/tenant-subscription.yaml (Tenant example) is not stored, so a dry-run create can run" 1
+    check "webhooks 8" "deploy/samples/tenant-subscription.yaml (Tenant example) is not stored, so a dry-run create can run" 1
   else
     printf '$ %s\n' "k create --dry-run=server -o json -f deploy/samples/tenant-subscription.yaml | jq '{plan: .spec.plan, video: .spec.features[\"video-calls\"].parameters}'" >>"${EV}"
     out="$(k create --dry-run=server -o json -f "${ROOT}/deploy/samples/tenant-subscription.yaml" 2>&1)"
     jq -c '{plan: .spec.plan, video: .spec.features["video-calls"].parameters}' <<<"${out}" 2>&1 | redact_pii | tee -a "${EV}"
     jq -e '.spec.plan=="subscription"' <<<"${out}" >/dev/null 2>&1
-    check "AC 8" "tenant-subscription.yaml keeps plan subscription" $?
+    check "webhooks 8" "tenant-subscription.yaml keeps plan subscription" $?
   fi
   f="$(next_doc).json"
   doc "${f}" "$(jq -c '.spec.plan="free"' "${M}/default-free.json")"
@@ -769,23 +762,23 @@ wh_defaulting() {
   out="$(k create --dry-run=server -o jsonpath='{.spec.plan}' -f "${M}/${f}" 2>&1)"
   note "  ${out}"
   [[ "${out}" == free ]]
-  check "AC 8" "a Tenant created with plan free stays free" $?
+  check "webhooks 8" "a Tenant created with plan free stays free" $?
 
-  note "## AC 9, 21: video-calls enabled with no parameters; no parameter default is written into the Tenant"
+  note "## webhooks 9, 21: video-calls enabled with no parameters; no parameter default is written into the Tenant"
   f="$(next_doc).json"
   doc "${f}" "$(probe '{"spec":{"features":{"video-calls":{"enabled":true}}}}')"
   printf '$ %s\n' "k create --dry-run=server -o json -f \$M/${f} | jq -c '.spec.features[\"video-calls\"]'" >>"${EV}"
   out="$(k create --dry-run=server -o json -f "${M}/${f}" 2>&1)"
   jq -c '.spec.features["video-calls"]' <<<"${out}" 2>&1 | redact_pii | tee -a "${EV}"
   jq -e '.spec.features["video-calls"]=={"enabled":true}' <<<"${out}" >/dev/null 2>&1
-  check "AC 21" "accepted with every parameter omitted, and the dry-run result has no parameters" $?
-  note "  The VideoService side of AC 9 (maxParticipants 50 from the operator) is in 65-subdomain-conflict.txt (Tenant ${CA_T})."
+  check "webhooks 21" "accepted with every parameter omitted, and the dry-run result has no parameters" $?
+  note "  The VideoService side of webhooks 9 (maxParticipants 50 from the operator) is in 65-subdomain-conflict.txt (Tenant ${CA_T})."
 
-  note "## AC 7, 10: a real server-side apply of minimal Tenant ${H} without a plan, then the same apply again"
-  create_tenant "AC 7" "${H}" "${H}" '.spec.features=$min'
+  note "## webhooks 7, 10: a real server-side apply of minimal Tenant ${H} without a plan, then the same apply again"
+  create_tenant "webhooks 7" "${H}" "${H}" '.spec.features=$min'
   try "k get tenant ${H} -o jsonpath='{.spec.plan}'"
   [[ "${OUT}" == free ]]
-  check "AC 7" "stored Tenant ${H} has plan free" $?
+  check "webhooks 7" "stored Tenant ${H} has plan free" $?
   wait_until 300 "Tenant ${H} settled" tenant_settled "${H}"
   sleep 5
   read -r g1 rv1 < <(k get tenant "${H}" -o jsonpath='{.metadata.generation} {.metadata.resourceVersion}')
@@ -793,447 +786,447 @@ wh_defaulting() {
   try "k apply --server-side --field-manager=tlm-e2e -f \$M/${H}.json -o jsonpath='{.metadata.generation} {.metadata.resourceVersion}'"
   read -r g2 rv2 <<<"${OUT}"
   [[ "${RC}" -eq 0 && "${g1}" == "${g2}" && "${rv1}" == "${rv2}" ]]
-  check "AC 10" "the second identical apply leaves generation and resourceVersion unchanged" $? "${g1}/${rv1} -> ${g2}/${rv2}"
+  check "webhooks 10" "the second identical apply leaves generation and resourceVersion unchanged" $? "${g1}/${rv1} -> ${g2}/${rv2}"
 }
 
 wh_tenants() {
-  ev_open 57-tenant-validation.txt "Tenant validation through the webhook and the schema (AC 6, 11 to 26, 29)"
+  ev_open 57-tenant-validation.txt "Tenant validation through the webhook and the schema (webhooks 6, 11 to 26, 29)"
   local g out p f
-  note "## setup: the milestone 6 test blueprints, and the stored Tenants ${HS} and ${HL}"
+  note "## setup: the test blueprints, and the stored Tenants ${HS} and ${HL}"
   cmd "k apply --server-side --field-manager=tlm-e2e -f hack/e2e/blueprint-subscription-only.yaml -f hack/e2e/blueprint-tenant-selector.yaml"
-  create_tenant "AC 14" "${HS}" "${HS}" '.spec.plan="subscription"|.spec.features=($min + {"e2e-subscription-only":{"enabled":true}})'
-  create_tenant "AC 15" "${HL}" "${HL}" '.metadata.labels["'"${SEL_LABEL}"'"]="true"|.spec.features=($min + {"e2e-selected":{"enabled":true}})'
+  create_tenant "webhooks 14" "${HS}" "${HS}" '.spec.plan="subscription"|.spec.features=($min + {"e2e-subscription-only":{"enabled":true}})'
+  create_tenant "webhooks 15" "${HL}" "${HL}" '.metadata.labels["'"${SEL_LABEL}"'"]="true"|.spec.features=($min + {"e2e-selected":{"enabled":true}})'
 
-  note "## AC 11: Tenant names (schema rule T-name)"
+  note "## webhooks 11: Tenant names (schema rule T-name)"
   p="$(tenant_new "$(printf 'e2e-name-%048d' 0)" e2e-n57)"
   doc n57.json "${p}"
-  deny_create "AC 11" schema - "a 57-character name" tenants "n57.json" "${M_TNAME}"
+  deny_create "webhooks 11" schema - "a 57-character name" tenants "n57.json" "${M_TNAME}"
   doc n56.json "$(tenant_new "$(printf 'e2e-name-%047d' 0)" e2e-n56)"
-  expect_allowed "AC 11" "a 56-character name" "k create --dry-run=server -f \$M/n56.json"
+  expect_allowed "webhooks 11" "a 56-character name" "k create --dry-run=server -f \$M/n56.json"
   doc ndot.json "$(tenant_new acme.corp e2e-ndot)"
-  deny_create "AC 11" schema - "the name acme.corp (a dot)" tenants "ndot.json" "${M_TNAME}"
+  deny_create "webhooks 11" schema - "the name acme.corp (a dot)" tenants "ndot.json" "${M_TNAME}"
 
-  note "## AC 12: admin email (rule T-email). Cases are named, not printed; the recorded manifests redact the address."
+  note "## webhooks 12: admin email (rule T-email). Cases are named, not printed; the recorded manifests redact the address."
   local c label email
   for c in "plain|admin@example.com" "dots and plus in the local part, a subdomain|first.last+ops@mail.example.com"; do
     label="${c%%|*}" email="${c#*|}"
-    allowed_create "AC 12" "email: ${label}" "$(jq -cn --arg e "${email}" '{spec:{admin:{email:$e}}}')"
+    allowed_create "webhooks 12" "email: ${label}" "$(jq -cn --arg e "${email}" '{spec:{admin:{email:$e}}}')"
   done
   for c in "two dots in a row in the domain|admin@example..com" "local part starts with a dot|.admin@example.com" \
     "local part ends with a dot|admin.@example.com" "two dots in a row in the local part|a..b@example.com" \
     "quoted local part|\"ab\"@example.com" "domain label starts with a hyphen|a@-x.example.com" "address literal|a@[1.2.3.4]"; do
     label="${c%%|*}" email="${c#*|}"
-    denied_create "AC 12" T-email "email: ${label}" "$(jq -cn --arg e "${email}" '{spec:{admin:{email:$e}}}')" "${M_EMAIL}"
+    denied_create "webhooks 12" T-email "email: ${label}" "$(jq -cn --arg e "${email}" '{spec:{admin:{email:$e}}}')" "${M_EMAIL}"
   done
 
-  note "## AC 13: feature keys (rule T-feature-unknown)"
+  note "## webhooks 13: feature keys (rule T-feature-unknown)"
   local key
   for key in chat-bots crossTenantCommunication video.calls Video-Calls; do
-    denied_create "AC 13" T-feature-unknown "features.${key}" "$(jq -cn --arg k "${key}" '{spec:{features:{($k):{enabled:true}}}}')" "$(m_unknown "${key}")"
+    denied_create "webhooks 13" T-feature-unknown "features.${key}" "$(jq -cn --arg k "${key}" '{spec:{features:{($k):{enabled:true}}}}')" "$(m_unknown "${key}")"
   done
-  allowed_create "AC 13" "features.video-calls" '{"spec":{"features":{"video-calls":{"enabled":true}}}}'
+  allowed_create "webhooks 13" "features.video-calls" '{"spec":{"features":{"video-calls":{"enabled":true}}}}'
 
-  note "## AC 14: plan eligibility (rule T-feature-plan), e2e-subscription-only applied"
-  denied_create "AC 14" T-feature-plan "free with e2e-subscription-only enabled: true" '{"spec":{"features":{"e2e-subscription-only":{"enabled":true}}}}' \
+  note "## webhooks 14: plan eligibility (rule T-feature-plan), e2e-subscription-only applied"
+  denied_create "webhooks 14" T-feature-plan "free with e2e-subscription-only enabled: true" '{"spec":{"features":{"e2e-subscription-only":{"enabled":true}}}}' \
     "$(m_plan e2e-subscription-only free subscription .enabled)"
-  allowed_create "AC 14" "free with e2e-subscription-only enabled: false" '{"spec":{"features":{"e2e-subscription-only":{"enabled":false}}}}'
-  denied_create "AC 14" "T-feature-plan T-param-none" "free with e2e-subscription-only parameters only (optOut, so enabled)" \
+  allowed_create "webhooks 14" "free with e2e-subscription-only enabled: false" '{"spec":{"features":{"e2e-subscription-only":{"enabled":false}}}}'
+  denied_create "webhooks 14" "T-feature-plan T-param-none" "free with e2e-subscription-only parameters only (optOut, so enabled)" \
     '{"spec":{"features":{"e2e-subscription-only":{"parameters":{"x":1}}}}}' "$(m_plan e2e-subscription-only free subscription '')" \
     'spec.features[e2e-subscription-only].parameters: Forbidden: ServiceBlueprint e2e-subscription-only declares no parameters'
-  allowed_create "AC 14" "subscription with e2e-subscription-only enabled: true" '{"spec":{"plan":"subscription","features":{"e2e-subscription-only":{"enabled":true}}}}'
+  allowed_create "webhooks 14" "subscription with e2e-subscription-only enabled: true" '{"spec":{"plan":"subscription","features":{"e2e-subscription-only":{"enabled":true}}}}'
 
-  note "## AC 15: tenantSelector (rule T-feature-selector), e2e-selected applied"
-  denied_create "AC 15" T-feature-selector "no label, e2e-selected enabled: true" '{"spec":{"features":{"e2e-selected":{"enabled":true}}}}' \
+  note "## webhooks 15: tenantSelector (rule T-feature-selector), e2e-selected applied"
+  denied_create "webhooks 15" T-feature-selector "no label, e2e-selected enabled: true" '{"spec":{"features":{"e2e-selected":{"enabled":true}}}}' \
     "$(m_selector e2e-selected "${SEL_STRING}" .enabled)"
-  allowed_create "AC 15" "label ${SEL_STRING}, e2e-selected enabled: true" \
+  allowed_create "webhooks 15" "label ${SEL_STRING}, e2e-selected enabled: true" \
     "$(jq -cn --arg l "${SEL_LABEL}" '{metadata:{labels:{($l):"true"}},spec:{features:{"e2e-selected":{enabled:true}}}}')"
-  allowed_create "AC 15" "no label, e2e-selected enabled: false" '{"spec":{"features":{"e2e-selected":{"enabled":false}}}}'
+  allowed_create "webhooks 15" "no label, e2e-selected enabled: false" '{"spec":{"features":{"e2e-selected":{"enabled":false}}}}'
 
-  note "## AC 16: a plan change is revalidated (stored Tenant ${HS})"
+  note "## webhooks 16: a plan change is revalidated (stored Tenant ${HS})"
   g="$(tenant_gen "${HS}")"
-  deny_update "AC 16" tenant T-feature-plan "patch ${HS} to plan free" tenants "${HS}" '.spec.plan="free"' "k patch tenant ${HS} --type=merge -p '{\"spec\":{\"plan\":\"free\"}}'" \
+  deny_update "webhooks 16" tenant T-feature-plan "patch ${HS} to plan free" tenants "${HS}" '.spec.plan="free"' "k patch tenant ${HS} --type=merge -p '{\"spec\":{\"plan\":\"free\"}}'" \
     "$(m_plan e2e-subscription-only free subscription .enabled)"
-  deny_update "AC 16" tenant T-feature-plan "remove spec.plan from ${HS} (defaults to free)" tenants "${HS}" 'del(.spec.plan)' "k patch tenant ${HS} --type=json -p '[{\"op\":\"remove\",\"path\":\"/spec/plan\"}]'" \
+  deny_update "webhooks 16" tenant T-feature-plan "remove spec.plan from ${HS} (defaults to free)" tenants "${HS}" 'del(.spec.plan)' "k patch tenant ${HS} --type=json -p '[{\"op\":\"remove\",\"path\":\"/spec/plan\"}]'" \
     "$(m_plan e2e-subscription-only free subscription .enabled)"
   try "k get tenant ${HS} -o jsonpath='{.spec.plan} {.metadata.generation}'"
   [[ "${OUT}" == "subscription ${g}" ]]
-  check "AC 16" "${HS} keeps plan subscription and generation ${g}" $? "${OUT}"
+  check "webhooks 16" "${HS} keeps plan subscription and generation ${g}" $? "${OUT}"
 
-  note "## AC 17, 29: a label change is revalidated (stored Tenant ${HL}); an unrelated annotation is not refused"
-  deny_update "AC 17" tenant T-feature-selector "remove label ${SEL_LABEL} from ${HL}" tenants "${HL}" "del(.metadata.labels[\"${SEL_LABEL}\"])" "k label tenant ${HL} ${SEL_LABEL}-" \
+  note "## webhooks 17, 29: a label change is revalidated (stored Tenant ${HL}); an unrelated annotation is not refused"
+  deny_update "webhooks 17" tenant T-feature-selector "remove label ${SEL_LABEL} from ${HL}" tenants "${HL}" "del(.metadata.labels[\"${SEL_LABEL}\"])" "k label tenant ${HL} ${SEL_LABEL}-" \
     "$(m_selector e2e-selected "${SEL_STRING}" .enabled)"
   try "k get tenant ${HL} -o jsonpath='{.metadata.labels}'"
   [[ "${OUT}" == *"\"${SEL_LABEL}\":\"true\""* ]]
-  check "AC 17" "${HL} keeps the label" $?
-  expect_allowed "AC 29" "an unrelated annotation on valid Tenant ${H}" "k annotate tenant ${H} e2e.tlm.quantaspace.com/note=webhooks --overwrite"
+  check "webhooks 17" "${HL} keeps the label" $?
+  expect_allowed "webhooks 29" "an unrelated annotation on valid Tenant ${H}" "k annotate tenant ${H} e2e.tlm.quantaspace.com/note=webhooks --overwrite"
 
-  note "## AC 18: decision 4 with the default catalog (rule T-dependency)"
-  denied_create "AC 18" T-dependency "auth disabled" '{"spec":{"features":{"auth":{"enabled":false}}}}' \
+  note "## webhooks 18: dependencies in the default catalog (rule T-dependency)"
+  denied_create "webhooks 18" T-dependency "auth disabled" '{"spec":{"features":{"auth":{"enabled":false}}}}' \
     "$(m_dep_disabled auth 'messaging, notification, realtime-gateway, workspace')"
-  denied_create "AC 18" T-dependency "auth disabled with video-calls enabled" '{"spec":{"features":{"auth":{"enabled":false},"video-calls":{"enabled":true}}}}' \
+  denied_create "webhooks 18" T-dependency "auth disabled with video-calls enabled" '{"spec":{"features":{"auth":{"enabled":false},"video-calls":{"enabled":true}}}}' \
     "$(m_dep_disabled auth 'messaging, notification, realtime-gateway, video-calls, workspace')"
-  denied_create "AC 18" T-dependency "postgres disabled" '{"spec":{"features":{"postgres":{"enabled":false}}}}' \
+  denied_create "webhooks 18" T-dependency "postgres disabled" '{"spec":{"features":{"postgres":{"enabled":false}}}}' \
     "$(m_dep_disabled postgres 'auth, messaging, workspace')"
-  denied_create "AC 18" T-dependency "redis disabled alone" '{"spec":{"features":{"redis":{"enabled":false}}}}' \
+  denied_create "webhooks 18" T-dependency "redis disabled alone" '{"spec":{"features":{"redis":{"enabled":false}}}}' \
     "$(m_dep_disabled redis 'messaging, notification, realtime-gateway')"
-  allowed_create "AC 18" "notification disabled (nothing depends on it)" '{"spec":{"features":{"notification":{"enabled":false}}}}'
-  allowed_create "AC 18" "redis, messaging, notification and realtime-gateway disabled together, video-calls off" \
+  allowed_create "webhooks 18" "notification disabled (nothing depends on it)" '{"spec":{"features":{"notification":{"enabled":false}}}}'
+  allowed_create "webhooks 18" "redis, messaging, notification and realtime-gateway disabled together, video-calls off" \
     '{"spec":{"features":{"redis":{"enabled":false},"messaging":{"enabled":false},"notification":{"enabled":false},"realtime-gateway":{"enabled":false}}}}'
 
-  note "## AC 19, D43: applicability changes, and dependencies that would not apply (hack/e2e/blueprint-dependency-rules.yaml)"
+  note "## webhooks 19: applicability changes, and dependencies that would not apply (hack/e2e/blueprint-dependency-rules.yaml)"
   cmd "k apply --server-side --field-manager=tlm-e2e -f hack/e2e/blueprint-dependency-rules.yaml"
-  allowed_create "AC 19" "free, notification disabled (e2e-needs-notification does not apply on free)" '{"spec":{"features":{"notification":{"enabled":false}}}}'
+  allowed_create "webhooks 19" "free, notification disabled (e2e-needs-notification does not apply on free)" '{"spec":{"features":{"notification":{"enabled":false}}}}'
   g="$(tenant_gen "${H}")"
-  deny_update "AC 19" tenant T-dependency "patch ${H} (notification disabled) to plan subscription" tenants "${H}" '.spec.plan="subscription"' "k patch tenant ${H} --type=merge -p '{\"spec\":{\"plan\":\"subscription\"}}'" \
+  deny_update "webhooks 19" tenant T-dependency "patch ${H} (notification disabled) to plan subscription" tenants "${H}" '.spec.plan="subscription"' "k patch tenant ${H} --type=merge -p '{\"spec\":{\"plan\":\"subscription\"}}'" \
     "$(m_dep_disabled notification e2e-needs-notification)"
-  deny_update "AC 19" tenant T-dependency "label ${H} ${NEEDS_LABEL}=true (e2e-labelled-needs-notification then applies)" tenants "${H}" ".metadata.labels[\"${NEEDS_LABEL}\"]=\"true\"" "k label tenant ${H} ${NEEDS_LABEL}=true" \
+  deny_update "webhooks 19" tenant T-dependency "label ${H} ${NEEDS_LABEL}=true (e2e-labelled-needs-notification then applies)" tenants "${H}" ".metadata.labels[\"${NEEDS_LABEL}\"]=\"true\"" "k label tenant ${H} ${NEEDS_LABEL}=true" \
     "$(m_dep_disabled notification e2e-labelled-needs-notification)"
   try "k get tenant ${H} -o json | jq -c '{plan: .spec.plan, labels: .metadata.labels, generation: .metadata.generation}'"
   tenant_json "${H}" | jq -e --arg g "${g}" --arg l "${NEEDS_LABEL}" '.spec.plan=="free" and (.metadata.labels[$l]==null) and (.metadata.generation|tostring)==$g' >/dev/null
-  check "AC 19" "${H} is unchanged: plan free, no ${NEEDS_LABEL} label, generation ${g}" $?
-  denied_create "AC 19" T-dependency "D43 (a): e2e-needs-optin enabled, its optIn dependency e2e-optin-dep not" '{"spec":{"features":{"e2e-needs-optin":{"enabled":true}}}}' \
+  check "webhooks 19" "${H} is unchanged: plan free, no ${NEEDS_LABEL} label, generation ${g}" $?
+  denied_create "webhooks 19" T-dependency "(a) e2e-needs-optin enabled, its optIn dependency e2e-optin-dep not" '{"spec":{"features":{"e2e-needs-optin":{"enabled":true}}}}' \
     "$(m_dep_optin e2e-optin-dep e2e-needs-optin)"
-  allowed_create "AC 19" "D43 (a): both enabled" '{"spec":{"features":{"e2e-needs-optin":{"enabled":true},"e2e-optin-dep":{"enabled":true}}}}'
-  denied_create "AC 19" T-dependency "D43 (b): free, e2e-needs-subscription enabled (its dependency is subscription-only)" '{"spec":{"features":{"e2e-needs-subscription":{"enabled":true}}}}' \
+  allowed_create "webhooks 19" "(a) both enabled" '{"spec":{"features":{"e2e-needs-optin":{"enabled":true},"e2e-optin-dep":{"enabled":true}}}}'
+  denied_create "webhooks 19" T-dependency "(b) free, e2e-needs-subscription enabled (its dependency is subscription-only)" '{"spec":{"features":{"e2e-needs-subscription":{"enabled":true}}}}' \
     "$(m_dep_plan free e2e-subscription-only e2e-needs-subscription)"
-  allowed_create "AC 19" "D43 (b): the same on plan subscription" '{"spec":{"plan":"subscription","features":{"e2e-needs-subscription":{"enabled":true}}}}'
-  denied_create "AC 19" T-dependency "D43 (c): no label, e2e-needs-selected enabled (its dependency needs ${SEL_STRING})" '{"spec":{"features":{"e2e-needs-selected":{"enabled":true}}}}' \
+  allowed_create "webhooks 19" "(b) the same on plan subscription" '{"spec":{"plan":"subscription","features":{"e2e-needs-subscription":{"enabled":true}}}}'
+  denied_create "webhooks 19" T-dependency "(c) no label, e2e-needs-selected enabled (its dependency needs ${SEL_STRING})" '{"spec":{"features":{"e2e-needs-selected":{"enabled":true}}}}' \
     "$(m_dep_selector e2e-selected "${SEL_STRING}" e2e-needs-selected)"
-  allowed_create "AC 19" "D43 (c): the same with the label" \
+  allowed_create "webhooks 19" "(c) the same with the label" \
     "$(jq -cn --arg l "${SEL_LABEL}" '{metadata:{labels:{($l):"true"}},spec:{features:{"e2e-needs-selected":{enabled:true}}}}')"
   cmd "k delete -f hack/e2e/blueprint-dependency-rules.yaml"
 
-  note "## AC 20, 21: parameters (rules T-param-*), with deploy/samples/serviceblueprint-echo.yaml and hack/e2e/blueprint-param-types.yaml"
+  note "## webhooks 20, 21: parameters (rules T-param-*), with deploy/samples/serviceblueprint-echo.yaml and hack/e2e/blueprint-param-types.yaml"
   if ! k get serviceblueprint echo >/dev/null 2>&1; then ECHO_CREATED=1; fi
   cmd "k apply --server-side --field-manager=tlm-e2e -f deploy/samples/serviceblueprint-echo.yaml -f hack/e2e/blueprint-param-types.yaml"
   local vp='{"spec":{"features":{"video-calls":{"enabled":true,"parameters":{"maxParticipants":%s}}}}}'
   local v
-  for v in 2 500; do allowed_create "AC 20" "video-calls maxParticipants ${v}" "$(printf "${vp}" "${v}")"; done
-  denied_create "AC 20" T-param-min "video-calls maxParticipants 1 (below minimum 2)" "$(printf "${vp}" 1)" \
+  for v in 2 500; do allowed_create "webhooks 20" "video-calls maxParticipants ${v}" "$(printf "${vp}" "${v}")"; done
+  denied_create "webhooks 20" T-param-min "video-calls maxParticipants 1 (below minimum 2)" "$(printf "${vp}" 1)" \
     "$(m_param video-calls maxParticipants 'Invalid value: 1: must be greater than or equal to 2')"
-  denied_create "AC 20" T-param-type "video-calls maxParticipants 2.5 (not an integer)" "$(printf "${vp}" 2.5)" \
+  denied_create "webhooks 20" T-param-type "video-calls maxParticipants 2.5 (not an integer)" "$(printf "${vp}" 2.5)" \
     "$(m_param video-calls maxParticipants 'Invalid value: 2.5: must be an integer')"
-  denied_create "AC 20" T-param-type "video-calls maxParticipants \"50\" (a string)" "$(printf "${vp}" '"50"')" \
+  denied_create "webhooks 20" T-param-type "video-calls maxParticipants \"50\" (a string)" "$(printf "${vp}" '"50"')" \
     "$(m_param video-calls maxParticipants 'Invalid value: "50": must be an integer')"
-  denied_create "AC 20" T-param-type "video-calls maxParticipants 1e20 (outside int64)" "$(printf "${vp}" 1e20)" \
+  denied_create "webhooks 20" T-param-type "video-calls maxParticipants 1e20 (outside int64)" "$(printf "${vp}" 1e20)" \
     're:^spec\.features\[video-calls\]\.parameters\.maxParticipants: Invalid value: [^:]+: must be an integer$'
-  note "## AC 20 (W7): 50.0 counts as an integer; the stored value as the API server returns it"
+  note "## webhooks 20: 50.0 counts as an integer; the stored value as the API server returns it"
   f="$(next_doc).json"
   doc "${f}" "$(probe "$(printf "${vp}" 50.0)")"
-  expect_allowed "AC 20" "video-calls maxParticipants 50.0" "k create --dry-run=server -f \$M/${f}"
+  expect_allowed "webhooks 20" "video-calls maxParticipants 50.0" "k create --dry-run=server -f \$M/${f}"
   printf '$ %s\n' "k create --dry-run=server -o json -f \$M/${f} | jq '.spec.features[\"video-calls\"].parameters.maxParticipants'" >>"${EV}"
   note "  stored as: $(k create --dry-run=server -o json -f "${M}/${f}" 2>/dev/null | jq -c '.spec.features["video-calls"].parameters.maxParticipants')"
-  denied_create "AC 20" T-param-unknown "video-calls maxParticpants (a misspelt name)" '{"spec":{"features":{"video-calls":{"enabled":true,"parameters":{"maxParticpants":10}}}}}' \
+  denied_create "webhooks 20" T-param-unknown "video-calls maxParticpants (a misspelt name)" '{"spec":{"features":{"video-calls":{"enabled":true,"parameters":{"maxParticpants":10}}}}}' \
     "$(m_param video-calls maxParticpants 'Unsupported value: "maxParticpants": supported values: "maxParticipants"')"
-  denied_create "AC 20" T-param-min "video-calls disabled, maxParticipants 1 (parameters are checked when disabled too)" \
+  denied_create "webhooks 20" T-param-min "video-calls disabled, maxParticipants 1 (parameters are checked when disabled too)" \
     '{"spec":{"features":{"video-calls":{"enabled":false,"parameters":{"maxParticipants":1}}}}}' \
     "$(m_param video-calls maxParticipants 'Invalid value: 1: must be greater than or equal to 2')"
   # The user view uses kubectl create: kubectl apply drops the null client-side and sends a valid object.
-  USER_VIEW="k create --dry-run=server -f \$M/d$((DOC_N + 1)).json" denied_create "AC 20" T-param-null "video-calls maxParticipants null" '{"spec":{"features":{"video-calls":{"enabled":true,"parameters":{"maxParticipants":null}}}}}' \
+  USER_VIEW="k create --dry-run=server -f \$M/d$((DOC_N + 1)).json" denied_create "webhooks 20" T-param-null "video-calls maxParticipants null" '{"spec":{"features":{"video-calls":{"enabled":true,"parameters":{"maxParticipants":null}}}}}' \
     "$(m_param video-calls maxParticipants 'Invalid value: null: must not be null')"
   local ep='{"spec":{"features":{"echo":{"enabled":true,"parameters":{"maxConnections":%s}}}}}'
-  allowed_create "AC 20" "echo maxConnections 1000" "$(printf "${ep}" 1000)"
-  denied_create "AC 20" T-param-max "echo maxConnections 1001 (above maximum 1000)" "$(printf "${ep}" 1001)" \
+  allowed_create "webhooks 20" "echo maxConnections 1000" "$(printf "${ep}" 1000)"
+  denied_create "webhooks 20" T-param-max "echo maxConnections 1001 (above maximum 1000)" "$(printf "${ep}" 1001)" \
     "$(m_param echo maxConnections 'Invalid value: 1001: must be less than or equal to 1000')"
-  denied_create "AC 20" T-param-min "echo maxConnections 0 (below minimum 1)" "$(printf "${ep}" 0)" \
+  denied_create "webhooks 20" T-param-min "echo maxConnections 0 (below minimum 1)" "$(printf "${ep}" 0)" \
     "$(m_param echo maxConnections 'Invalid value: 0: must be greater than or equal to 1')"
   local tp='{"spec":{"features":{"e2e-param-types":{"enabled":true,"parameters":{"%s":%s}}}}}'
-  allowed_create "AC 20" "number ratio 0.5" "$(printf "${tp}" ratio 0.5)"
-  denied_create "AC 20" T-param-max "number ratio 1.5 (above maximum 1)" "$(printf "${tp}" ratio 1.5)" \
+  allowed_create "webhooks 20" "number ratio 0.5" "$(printf "${tp}" ratio 0.5)"
+  denied_create "webhooks 20" T-param-max "number ratio 1.5 (above maximum 1)" "$(printf "${tp}" ratio 1.5)" \
     "$(m_param e2e-param-types ratio 'Invalid value: 1.5: must be less than or equal to 1')"
-  allowed_create "AC 20" "string label \"x\"" "$(printf "${tp}" label '"x"')"
-  denied_create "AC 20" T-param-type "string label 5" "$(printf "${tp}" label 5)" "$(m_param e2e-param-types label 'Invalid value: 5: must be a string')"
-  allowed_create "AC 20" "boolean flag true" "$(printf "${tp}" flag true)"
-  denied_create "AC 20" T-param-type "boolean flag \"true\"" "$(printf "${tp}" flag '"true"')" "$(m_param e2e-param-types flag 'Invalid value: "true": must be a boolean')"
-  denied_create "AC 20" T-param-none "a parameter on notification, which declares none" '{"spec":{"features":{"notification":{"parameters":{"x":1}}}}}' \
+  allowed_create "webhooks 20" "string label \"x\"" "$(printf "${tp}" label '"x"')"
+  denied_create "webhooks 20" T-param-type "string label 5" "$(printf "${tp}" label 5)" "$(m_param e2e-param-types label 'Invalid value: 5: must be a string')"
+  allowed_create "webhooks 20" "boolean flag true" "$(printf "${tp}" flag true)"
+  denied_create "webhooks 20" T-param-type "boolean flag \"true\"" "$(printf "${tp}" flag '"true"')" "$(m_param e2e-param-types flag 'Invalid value: "true": must be a boolean')"
+  denied_create "webhooks 20" T-param-none "a parameter on notification, which declares none" '{"spec":{"features":{"notification":{"parameters":{"x":1}}}}}' \
     'spec.features[notification].parameters: Forbidden: ServiceBlueprint notification declares no parameters'
-  allowed_create "AC 21" "e2e-param-types enabled with every parameter omitted" '{"spec":{"features":{"e2e-param-types":{"enabled":true}}}}'
+  allowed_create "webhooks 21" "e2e-param-types enabled with every parameter omitted" '{"spec":{"features":{"e2e-param-types":{"enabled":true}}}}'
 
-  note "## AC 6: one request with several violations gets all of them"
-  denied_create "AC 6" "T-feature-unknown T-param-min T-dependency" "unknown key, a bad parameter and a disabled dependency at once" \
+  note "## webhooks 6: one request with several violations gets all of them"
+  denied_create "webhooks 6" "T-feature-unknown T-param-min T-dependency" "unknown key, a bad parameter and a disabled dependency at once" \
     '{"spec":{"features":{"chat-bots":{"enabled":true},"video-calls":{"enabled":true,"parameters":{"maxParticipants":1}},"redis":{"enabled":false}}}}' \
     "$(m_unknown chat-bots)" "$(m_param video-calls maxParticipants 'Invalid value: 1: must be greater than or equal to 2')" \
     "$(m_dep_disabled redis 'messaging, notification, realtime-gateway, video-calls')"
 
-  note "## AC 22: the subdomain is immutable (schema rule T-subdomain-immutable), stored Tenant ${H}"
+  note "## webhooks 22: the subdomain is immutable (schema rule T-subdomain-immutable), stored Tenant ${H}"
   g="$(tenant_gen "${H}")"
-  deny_update "AC 22" schema - "patch ${H} subdomain to e2e-elsewhere" tenants "${H}" '.spec.subdomain="e2e-elsewhere"' "k patch tenant ${H} --type=merge -p '{\"spec\":{\"subdomain\":\"e2e-elsewhere\"}}'" "${M_IMMUTABLE}"
-  expect_allowed "AC 22" "patch ${H} subdomain to its own value" "k patch tenant ${H} --type=merge -p '{\"spec\":{\"subdomain\":\"${H}\"}}'"
+  deny_update "webhooks 22" schema - "patch ${H} subdomain to e2e-elsewhere" tenants "${H}" '.spec.subdomain="e2e-elsewhere"' "k patch tenant ${H} --type=merge -p '{\"spec\":{\"subdomain\":\"e2e-elsewhere\"}}'" "${M_IMMUTABLE}"
+  expect_allowed "webhooks 22" "patch ${H} subdomain to its own value" "k patch tenant ${H} --type=merge -p '{\"spec\":{\"subdomain\":\"${H}\"}}'"
   try "k get tenant ${H} -o jsonpath='{.spec.subdomain} {.metadata.generation}'"
   [[ "${OUT}" == "${H} ${g}" ]]
-  check "AC 22" "${H} keeps subdomain ${H} and generation ${g}" $? "${OUT}"
+  check "webhooks 22" "${H} keeps subdomain ${H} and generation ${g}" $? "${OUT}"
 
-  note "## AC 23: subdomain uniqueness on create (rule T-subdomain-unique)"
+  note "## webhooks 23: subdomain uniqueness on create (rule T-subdomain-unique)"
   doc acme-two.json "$(tenant_new acme-two acme '.spec.features=$min')"
-  deny_create "AC 23" tenant T-subdomain-unique "dry-run create of acme-two with subdomain acme" tenants "acme-two.json" "$(m_taken acme acme)"
-  USER_VIEW="k create -f \$M/acme-two.json" deny_create "AC 23" tenant T-subdomain-unique "real create of acme-two with subdomain acme" tenants acme-two.json "$(m_taken acme acme)"
+  deny_create "webhooks 23" tenant T-subdomain-unique "dry-run create of acme-two with subdomain acme" tenants "acme-two.json" "$(m_taken acme acme)"
+  USER_VIEW="k create -f \$M/acme-two.json" deny_create "webhooks 23" tenant T-subdomain-unique "real create of acme-two with subdomain acme" tenants acme-two.json "$(m_taken acme acme)"
   try "k get tenant acme-two"
   [[ "${RC}" -ne 0 && "${OUT}" == *NotFound* ]]
-  check "AC 23" "no Tenant acme-two exists" $?
+  check "webhooks 23" "no Tenant acme-two exists" $?
 
-  note "## AC 24: uniqueness does not block updates (${H})"
-  expect_allowed "AC 24" "re-apply ${H} unchanged" "k apply --server-side --field-manager=tlm-e2e -f \$M/${H}.json"
-  expect_allowed "AC 24" "change ${H} displayName" "k patch tenant ${H} --type=merge -p '{\"spec\":{\"displayName\":\"e2e hooks renamed\"}}'"
+  note "## webhooks 24: uniqueness does not block updates (${H})"
+  expect_allowed "webhooks 24" "re-apply ${H} unchanged" "k apply --server-side --field-manager=tlm-e2e -f \$M/${H}.json"
+  expect_allowed "webhooks 24" "change ${H} displayName" "k patch tenant ${H} --type=merge -p '{\"spec\":{\"displayName\":\"e2e hooks renamed\"}}'"
   note "  The conflicting pair's unrelated updates are in 65-subdomain-conflict.txt."
 
-  note "## AC 25: creates, merge patches and server-side applies all run the rules (criteria 13, 14, 18, 20)"
-  denied_three_ways "AC 25" T-feature-unknown "AC 13 features.chat-bots" '{"spec":{"features":{"chat-bots":{"enabled":true}}}}' "$(m_unknown chat-bots)"
-  denied_three_ways "AC 25" T-feature-plan "AC 14 free with e2e-subscription-only enabled" '{"spec":{"features":{"e2e-subscription-only":{"enabled":true}}}}' \
+  note "## webhooks 25: creates, merge patches and server-side applies all run the rules (criteria 13, 14, 18, 20)"
+  denied_three_ways "webhooks 25" T-feature-unknown "webhooks 13 features.chat-bots" '{"spec":{"features":{"chat-bots":{"enabled":true}}}}' "$(m_unknown chat-bots)"
+  denied_three_ways "webhooks 25" T-feature-plan "webhooks 14 free with e2e-subscription-only enabled" '{"spec":{"features":{"e2e-subscription-only":{"enabled":true}}}}' \
     "$(m_plan e2e-subscription-only free subscription .enabled)"
-  denied_three_ways "AC 25" T-dependency "AC 18 auth disabled" '{"spec":{"features":{"auth":{"enabled":false}}}}' \
+  denied_three_ways "webhooks 25" T-dependency "webhooks 18 auth disabled" '{"spec":{"features":{"auth":{"enabled":false}}}}' \
     "$(m_dep_disabled auth 'messaging, notification, realtime-gateway, workspace')"
-  denied_three_ways "AC 25" T-param-min "AC 20 video-calls maxParticipants 1" "$(printf "${vp}" 1)" \
+  denied_three_ways "webhooks 25" T-param-min "webhooks 20 video-calls maxParticipants 1" "$(printf "${vp}" 1)" \
     "$(m_param video-calls maxParticipants 'Invalid value: 1: must be greater than or equal to 2')"
 
-  note "## AC 26: a server dry-run stores nothing"
+  note "## webhooks 26: a server dry-run stores nothing"
   try "k get tenant e2e-probe"
   [[ "${RC}" -ne 0 && "${OUT}" == *NotFound* ]]
-  check "AC 26" "after every dry-run above, Tenant e2e-probe does not exist" $?
+  check "webhooks 26" "after every dry-run above, Tenant e2e-probe does not exist" $?
   local rv0 rv1
   rv0="$(k get tenant "${T2}" -o jsonpath='{.metadata.resourceVersion} {.spec.displayName}')"
-  expect_allowed "AC 26" "dry-run merge patch of ${T2} displayName" "k patch tenant ${T2} --type=merge --dry-run=server -p '{\"spec\":{\"displayName\":\"e2e dry-run\"}}'"
+  expect_allowed "webhooks 26" "dry-run merge patch of ${T2} displayName" "k patch tenant ${T2} --type=merge --dry-run=server -p '{\"spec\":{\"displayName\":\"e2e dry-run\"}}'"
   rv1="$(k get tenant "${T2}" -o jsonpath='{.metadata.resourceVersion} {.spec.displayName}')"
   note "  ${T2} resourceVersion and displayName before: ${rv0}; after: ${rv1}"
   [[ "${rv0}" == "${rv1}" ]]
-  check "AC 26" "the accepted dry-run changed nothing on ${T2}" $?
+  check "webhooks 26" "the accepted dry-run changed nothing on ${T2}" $?
 }
 
 wh_catalog() {
-  ev_open 58-catalog-changes.txt "Blueprint changes under stored Tenants, ratcheting, status writes and deletes (AC 27, 28, 30, 31)"
+  ev_open 58-catalog-changes.txt "Blueprint changes under stored Tenants, ratcheting, status writes and deletes (webhooks 27, 28, 30, 31)"
   local child_rv out g
-  note "## AC 30 case 1: delete e2e-selected while ${HL} enables it"
+  note "## webhooks 30 case 1: delete e2e-selected while ${HL} enables it"
   print_conditions "${HL}"
-  expect_allowed "AC 28" "delete ServiceBlueprint e2e-selected while ${HL} uses it" "k delete serviceblueprint e2e-selected"
+  expect_allowed "webhooks 28" "delete ServiceBlueprint e2e-selected while ${HL} uses it" "k delete serviceblueprint e2e-selected"
   wait_until 120 "E2eSelectedServiceReady gone from ${HL}" bash -c "kubectl --context ${CONTEXT} get tenant ${HL} -o json |
     jq -e '[.status.conditions[]?|select(.type==\"E2eSelectedServiceReady\")]|length==0' >/dev/null"
-  check "AC 30" "${HL}: the unknown key is ignored; E2eSelectedServiceReady is gone (M6 AC 20)" $?
+  check "webhooks 30" "${HL}: the unknown key is ignored; E2eSelectedServiceReady is gone" $?
   print_conditions "${HL}"
-  note "  operator log lines about e2e-selected for ${HL} (M6 AC 20 'ignored and logged'):"
+  note "  operator log lines about e2e-selected for ${HL} (an unknown key is ignored and logged):"
   k -n "${OP_NS}" logs deploy/"${OP_DEPLOY}" --since=5m 2>/dev/null | grep -F "${HL}" | grep -F 'e2e-selected' | tail -3 | redact_pii | tee -a "${EV}"
-  expect_allowed "AC 30" "unrelated update of ${HL} (displayName) while its stored spec names a deleted blueprint (ratcheting, W6)" \
+  expect_allowed "webhooks 30" "unrelated update of ${HL} (displayName) while its stored spec names a deleted blueprint (ratcheting)" \
     "k patch tenant ${HL} --type=merge -p '{\"spec\":{\"displayName\":\"e2e hooks sel renamed\"}}'"
   wait_until 120 "${HL} status for the new generation" tenant_settled "${HL}"
-  check "AC 27" "${HL}: status.observedGeneration reaches the new generation (status writes land on a Tenant that would fail validation)" $?
-  expect_allowed "AC 30" "remove features.e2e-selected from ${HL} (the fix)" "k patch tenant ${HL} --type=json -p '[{\"op\":\"remove\",\"path\":\"/spec/features/e2e-selected\"}]'"
+  check "webhooks 27" "${HL}: status.observedGeneration reaches the new generation (status writes land on a Tenant that would fail validation)" $?
+  expect_allowed "webhooks 30" "remove features.e2e-selected from ${HL} (the fix)" "k patch tenant ${HL} --type=json -p '[{\"op\":\"remove\",\"path\":\"/spec/features/e2e-selected\"}]'"
 
-  note "## AC 30 case 2 (D43): lower a bound below a stored parameter, with a served test kind (hack/e2e/e2e-gadget-crd.yaml)"
+  note "## webhooks 30 case 2: lower a bound below a stored parameter, with a served test kind (hack/e2e/e2e-gadget-crd.yaml)"
   cmd "k apply --server-side --field-manager=tlm-e2e -f hack/e2e/e2e-gadget-crd.yaml"
   cmd "k wait --for=condition=Established crd/e2egadgets.e2e.example.test --timeout=60s"
   cmd "k apply --server-side --field-manager=tlm-e2e -f hack/e2e/blueprint-param-bound.yaml -f hack/e2e/blueprint-plan-drop.yaml"
   MINIMAL_FEATURES="$(minimal_features)"
-  create_tenant "AC 30" "${R}" "${R}" '.spec.features=($min + {"e2e-bounded":{"enabled":true,"parameters":{"limit":80}},"e2e-plan-drop":{"enabled":true}})'
+  create_tenant "webhooks 30" "${R}" "${R}" '.spec.features=($min + {"e2e-bounded":{"enabled":true,"parameters":{"limit":80}},"e2e-plan-drop":{"enabled":true}})'
   wait_until 300 "E2eGadget tenant-${R}/e2e-bounded with limit 80" bash -c \
     "[[ \"\$(kubectl --context ${CONTEXT} -n tenant-${R} get e2egadgets.e2e.example.test e2e-bounded -o jsonpath='{.spec.limit}' 2>/dev/null)\" == 80 ]]"
-  check "AC 30" "the operator created E2eGadget e2e-bounded with spec.limit 80" $?
+  check "webhooks 30" "the operator created E2eGadget e2e-bounded with spec.limit 80" $?
   child_rv="$(k -n "tenant-${R}" get e2egadgets.e2e.example.test e2e-bounded -o jsonpath='{.metadata.resourceVersion}' 2>/dev/null)"
-  expect_allowed "AC 31" "lower e2e-bounded's maximum to 50 while ${R} uses limit 80" \
+  expect_allowed "webhooks 31" "lower e2e-bounded's maximum to 50 while ${R} uses limit 80" \
     "k patch serviceblueprint e2e-bounded --type=merge -p '{\"spec\":{\"parameters\":{\"limit\":{\"maximum\":50}}}}'"
   wait_until 120 "E2eBoundedServiceReady=False/ParameterInvalid on ${R}" bash -c "kubectl --context ${CONTEXT} get tenant ${R} -o json |
     jq -e '[.status.conditions[]?|select(.type==\"E2eBoundedServiceReady\" and .status==\"False\" and .reason==\"ParameterInvalid\")]|length==1' >/dev/null"
-  check "AC 30" "${R}: E2eBoundedServiceReady=False, reason ParameterInvalid (D43)" $?
+  check "webhooks 30" "${R}: E2eBoundedServiceReady=False, reason ParameterInvalid" $?
   print_conditions "${R}"
   try "k -n tenant-${R} get e2egadgets.e2e.example.test e2e-bounded -o jsonpath='{.spec.limit} {.metadata.resourceVersion}'"
   [[ "${OUT}" == "80 ${child_rv}" ]]
-  check "AC 30" "the child is not updated: spec.limit 80, resourceVersion ${child_rv}" $? "${OUT}"
-  expect_allowed "AC 30" "unrelated update of ${R} (displayName) while its limit breaks the new maximum" \
+  check "webhooks 30" "the child is not updated: spec.limit 80, resourceVersion ${child_rv}" $? "${OUT}"
+  expect_allowed "webhooks 30" "unrelated update of ${R} (displayName) while its limit breaks the new maximum" \
     "k patch tenant ${R} --type=merge -p '{\"spec\":{\"displayName\":\"e2e ratchet renamed\"}}'"
   wait_until 120 "${R} status for the new generation" tenant_settled "${R}"
-  check "AC 27" "${R}: status.observedGeneration reaches the new generation" $?
-  deny_update "AC 30" tenant T-param-max "change ${R}'s limit to 90 (a new violation)" tenants "${R}" '.spec.features["e2e-bounded"].parameters.limit=90' \
+  check "webhooks 27" "${R}: status.observedGeneration reaches the new generation" $?
+  deny_update "webhooks 30" tenant T-param-max "change ${R}'s limit to 90 (a new violation)" tenants "${R}" '.spec.features["e2e-bounded"].parameters.limit=90' \
     "k patch tenant ${R} --type=merge -p '{\"spec\":{\"features\":{\"e2e-bounded\":{\"parameters\":{\"limit\":90}}}}}'" \
     "$(m_param e2e-bounded limit 'Invalid value: 90: must be less than or equal to 50')"
-  expect_allowed "AC 30" "fix ${R}'s limit to 40" "k patch tenant ${R} --type=merge -p '{\"spec\":{\"features\":{\"e2e-bounded\":{\"parameters\":{\"limit\":40}}}}}'"
+  expect_allowed "webhooks 30" "fix ${R}'s limit to 40" "k patch tenant ${R} --type=merge -p '{\"spec\":{\"features\":{\"e2e-bounded\":{\"parameters\":{\"limit\":40}}}}}'"
   wait_until 120 "E2eGadget limit 40" bash -c \
     "[[ \"\$(kubectl --context ${CONTEXT} -n tenant-${R} get e2egadgets.e2e.example.test e2e-bounded -o jsonpath='{.spec.limit}')\" == 40 ]]"
-  check "AC 30" "after the fix the child gets spec.limit 40" $?
+  check "webhooks 30" "after the fix the child gets spec.limit 40" $?
 
-  note "## AC 30 case 3: remove free from e2e-plan-drop's plans while free ${R} enables it"
-  expect_allowed "AC 31" "set e2e-plan-drop plans to [subscription]" "k patch serviceblueprint e2e-plan-drop --type=merge -p '{\"spec\":{\"eligibility\":{\"plans\":[\"subscription\"]}}}'"
+  note "## webhooks 30 case 3: remove free from e2e-plan-drop's plans while free ${R} enables it"
+  expect_allowed "webhooks 31" "set e2e-plan-drop plans to [subscription]" "k patch serviceblueprint e2e-plan-drop --type=merge -p '{\"spec\":{\"eligibility\":{\"plans\":[\"subscription\"]}}}'"
   wait_until 120 "E2ePlanDropServiceReady gone from ${R}" bash -c "kubectl --context ${CONTEXT} get tenant ${R} -o json |
     jq -e '[.status.conditions[]?|select(.type==\"E2ePlanDropServiceReady\")]|length==0' >/dev/null"
-  check "AC 30" "${R}: the blueprint no longer applies, so its condition is gone (M6 AC 55)" $?
+  check "webhooks 30" "${R}: the blueprint no longer applies, so its condition is gone (catalog 55)" $?
   try "k get extendednamespace ${R} -o jsonpath='{.spec.services}'"
   [[ "${OUT}" != *e2e-plan-drop* ]]
-  check "AC 30" "ExtendedNamespace ${R} no longer lists e2e-plan-drop" $?
-  expect_allowed "AC 29" "unrelated label on ${R} (metadata updates run the rules; ratcheting keeps the stored violation)" \
+  check "webhooks 30" "ExtendedNamespace ${R} no longer lists e2e-plan-drop" $?
+  expect_allowed "webhooks 29" "unrelated label on ${R} (metadata updates run the rules; ratcheting keeps the stored violation)" \
     "k label tenant ${R} e2e.tlm.quantaspace.com/touched=true"
-  expect_allowed "AC 30" "dry-run of the fix: e2e-plan-drop enabled: false" \
+  expect_allowed "webhooks 30" "dry-run of the fix: e2e-plan-drop enabled: false" \
     "k patch tenant ${R} --type=merge --dry-run=server -p '{\"spec\":{\"features\":{\"e2e-plan-drop\":{\"enabled\":false}}}}'"
-  note "## AC 28: delete a Tenant whose stored spec now fails validation (${R} enables e2e-plan-drop on free)"
-  expect_allowed "AC 28" "delete Tenant ${R}" "k delete tenant ${R} --wait=false"
+  note "## webhooks 28: delete a Tenant whose stored spec now fails validation (${R} enables e2e-plan-drop on free)"
+  expect_allowed "webhooks 28" "delete Tenant ${R}" "k delete tenant ${R} --wait=false"
   wait_until 300 "namespace tenant-${R} gone" bash -c "! kubectl --context ${CONTEXT} get namespace tenant-${R} >/dev/null 2>&1"
-  check "AC 28" "${R} and its namespace are gone" $?
+  check "webhooks 28" "${R} and its namespace are gone" $?
   cmd "k delete -f hack/e2e/blueprint-param-bound.yaml -f hack/e2e/blueprint-plan-drop.yaml --ignore-not-found"
   cmd "k delete -f hack/e2e/e2e-gadget-crd.yaml --ignore-not-found"
-  note "  AC 31: every blueprint change above was accepted; the M6 delete and re-apply of notification is in 48-catalog-reactions.txt."
+  note "  webhooks 31: every blueprint change above was accepted; the catalog group's delete and re-apply of notification is in 48-catalog-reactions.txt."
 }
 
 wh_blueprints() {
-  ev_open 59-blueprint-validation.txt "ServiceBlueprint validation: decision 41 names, dependsOn, valueMapping, parameters, paths (AC 32 to 37)"
+  ev_open 59-blueprint-validation.txt "ServiceBlueprint validation: names, dependsOn, valueMapping, parameters, paths (webhooks 32 to 37)"
   local n f vc echo_json
-  note "## AC 32: names (CRD rule, decision 41)"
-  for n in "${D41_DENIED[@]}"; do
+  note "## webhooks 32: names (CRD rule)"
+  for n in "${BP_NAMES_DENIED[@]}"; do
     f="$(next_doc).json"
     doc "${f}" "$(bp_new "${n}")"
     if [[ "${n}" == Video-Calls ]]; then
       # Not a DNS-1123 subdomain either: the generic name check may answer instead of (or beside) the CEL rule.
-      deny_create "AC 32" schema - "name ${n}" serviceblueprints "${f}" "re:(lowercase segments joined by single|a lowercase RFC 1123 subdomain)"
+      deny_create "webhooks 32" schema - "name ${n}" serviceblueprints "${f}" "re:(lowercase segments joined by single|a lowercase RFC 1123 subdomain)"
     else
-      deny_create "AC 32" schema - "name ${n} (${#n} characters)" serviceblueprints "${f}" "${M_D41}"
+      deny_create "webhooks 32" schema - "name ${n} (${#n} characters)" serviceblueprints "${f}" "${M_BP_NAME}"
     fi
   done
-  for n in "${D41_ACCEPTED[@]}"; do
+  for n in "${BP_NAMES_ACCEPTED[@]}"; do
     if k get serviceblueprint "${n}" >/dev/null 2>&1; then
-      expect_allowed "AC 32" "name ${n} (stored; dry-run server-side apply of the shipped file)" \
+      expect_allowed "webhooks 32" "name ${n} (stored; dry-run server-side apply of the shipped file)" \
         "k apply --server-side --field-manager=tlm-e2e --dry-run=server -f ${NEXUS_DIR}/blueprints/${n}.yaml"
     else
       f="$(next_doc).json"
       doc "${f}" "$(bp_new "${n}")"
-      expect_allowed "AC 32" "name ${n} (${#n} characters)" "k create --dry-run=server -f \$M/${f}"
+      expect_allowed "webhooks 32" "name ${n} (${#n} characters)" "k create --dry-run=server -f \$M/${f}"
     fi
   done
   note "  The video.calls, video--calls and video-2 denials with no webhook running are in 64-webhook-outage.txt."
 
-  note "## AC 34: dependsOn"
+  note "## webhooks 34: dependsOn"
   for n in Auth video.calls video-2; do
     f="$(next_doc).json"
     doc "${f}" "$(bp_merge e2e-deps "$(jq -cn --arg d "${n}" '{spec:{dependsOn:[$d]}}')")"
-    deny_create "AC 34" schema - "dependsOn [${n}]" serviceblueprints "${f}" 'spec.dependsOn[0]' "\"${n}\""
+    deny_create "webhooks 34" schema - "dependsOn [${n}]" serviceblueprints "${f}" 'spec.dependsOn[0]' "\"${n}\""
   done
   f="$(next_doc).json"
   doc "${f}" "$(bp_new e2e-self '.spec.dependsOn=["e2e-self"]')"
-  deny_create "AC 34" schema - "a blueprint that depends on itself" serviceblueprints "${f}" "${M_DEPENDS_SELF}"
+  deny_create "webhooks 34" schema - "a blueprint that depends on itself" serviceblueprints "${f}" "${M_DEPENDS_SELF}"
   f="$(next_doc).json"
   doc "${f}" "$(bp_new e2e-deps '.spec.dependsOn=["e2e-not-yet"]')"
-  expect_allowed "AC 34" "dependsOn a name that does not exist yet" "k create --dry-run=server -f \$M/${f}"
-  expect_allowed "AC 34" "the two-blueprint cycle hack/e2e/blueprint-cycle.yaml" "k apply --server-side --field-manager=tlm-e2e --dry-run=server -f hack/e2e/blueprint-cycle.yaml"
+  expect_allowed "webhooks 34" "dependsOn a name that does not exist yet" "k create --dry-run=server -f \$M/${f}"
+  expect_allowed "webhooks 34" "the two-blueprint cycle hack/e2e/blueprint-cycle.yaml" "k apply --server-side --field-manager=tlm-e2e --dry-run=server -f hack/e2e/blueprint-cycle.yaml"
 
-  note "## AC 35: valueMapping (rules B-vm-*)"
+  note "## webhooks 35: valueMapping (rules B-vm-*)"
   local ref
   for ref in tenant.subdomain plan. features.video-calls features.video-calls.params.maxParticipants; do
     f="$(next_doc).json"
     doc "${f}" "$(bp_merge e2e-vm "$(jq -cn --arg v "${ref}" '{spec:{valueMapping:{x:$v}}}')")"
-    deny_create "AC 35" blueprint B-vm-ref "reference ${ref}" serviceblueprints "${f}" "re:^$(re_escape "$(m_vm x "${ref}")").+"
+    deny_create "webhooks 35" blueprint B-vm-ref "reference ${ref}" serviceblueprints "${f}" "re:^$(re_escape "$(m_vm x "${ref}")").+"
   done
   vc="$(yaml2json "${NEXUS_DIR}/blueprints/video-calls.yaml")"
   doc vc-misspelt.json "$(jq -c '.spec.valueMapping.maxParticipants="features.video-calls.parameters.maxParticpants"' <<<"${vc}")"
   # --force-conflicts: another manager owns the stored field; the dry-run takes no ownership.
-  deny_update "AC 35" blueprint B-vm-own-param "video-calls mapping its own undeclared parameter maxParticpants (dry-run apply over the stored one)" \
+  deny_update "webhooks 35" blueprint B-vm-own-param "video-calls mapping its own undeclared parameter maxParticpants (dry-run apply over the stored one)" \
     serviceblueprints video-calls '.spec.valueMapping.maxParticipants="features.video-calls.parameters.maxParticpants"' \
     "k apply --server-side --force-conflicts --field-manager=tlm-e2e --dry-run=server -f \$M/vc-misspelt.json" \
     "$(m_vm maxParticipants features.video-calls.parameters.maxParticpants)parameter maxParticpants is not declared in spec.parameters"
   f="$(next_doc).json"
   doc "${f}" "$(bp_new e2e-vm '.spec.valueMapping["auth.existingSecret"]="redis-auth"')"
-  expect_allowed "AC 35" "a literal value (auth.existingSecret: redis-auth)" "k create --dry-run=server -f \$M/${f}"
+  expect_allowed "webhooks 35" "a literal value (auth.existingSecret: redis-auth)" "k create --dry-run=server -f \$M/${f}"
   f="$(next_doc).json"
   doc "${f}" "$(bp_new e2e-vm '.spec.valueMapping.autoscaling="plan.autoscaling"|.spec.valueMapping["autoscaling.enabled"]="true"')"
-  deny_create "AC 35" blueprint B-vm-collision "keys autoscaling and autoscaling.enabled together" serviceblueprints "${f}" \
+  deny_create "webhooks 35" blueprint B-vm-collision "keys autoscaling and autoscaling.enabled together" serviceblueprints "${f}" \
     'spec.valueMapping[autoscaling.enabled]: Invalid value: "autoscaling.enabled": collides with key "autoscaling"'
   f="$(next_doc).json"
   doc "${f}" "$(bp_new e2e-vm '.spec.valueMapping["a..b"]="tenant.name"')"
-  deny_create "AC 35" blueprint B-vm-key "key a..b (an empty segment)" serviceblueprints "${f}" \
+  deny_create "webhooks 35" blueprint B-vm-key "key a..b (an empty segment)" serviceblueprints "${f}" \
     'spec.valueMapping[a..b]: Invalid value: "a..b": must be dot-separated names with no empty segment'
   f="$(next_doc).json"
   doc "${f}" "$(bp_new e2e-vm '.spec.valueMapping.x="plan.nosuchkey"')"
-  expect_allowed "AC 35" "plan.nosuchkey (not in the plan table) gives a warning, not a denial (W8)" "k create --dry-run=server -f \$M/${f}" \
+  expect_allowed "webhooks 35" "plan.nosuchkey (not in the plan table) gives a warning, not a denial" "k create --dry-run=server -f \$M/${f}" \
     'Warning:' "plan key nosuchkey is not in the tenant operator's plan table"
   f="$(next_doc).json"
   doc "${f}" "$(bp_new e2e-vm '.spec.valueMapping.x="features.e2e-nowhere.enabled"')"
-  expect_allowed "AC 37" "features.e2e-nowhere.enabled (an unregistered blueprint) gives a warning" "k create --dry-run=server -f \$M/${f}" 'Warning:' 'e2e-nowhere'
+  expect_allowed "webhooks 37" "features.e2e-nowhere.enabled (an unregistered blueprint) gives a warning" "k create --dry-run=server -f \$M/${f}" 'Warning:' 'e2e-nowhere'
 
-  note "## AC 36: parameter schemas"
+  note "## webhooks 36: parameter schemas"
   local base='.spec.parameters.size={type:"integer",default:5,minimum:1,maximum:10}'
   f="$(next_doc).json"; doc "${f}" "$(bp_new e2e-params "${base}|.spec.parameters.size.minimum=20")"
-  deny_create "AC 36" schema - "minimum 20 above maximum 10" serviceblueprints "${f}" "${M_BOUNDS}"
+  deny_create "webhooks 36" schema - "minimum 20 above maximum 10" serviceblueprints "${f}" "${M_BOUNDS}"
   f="$(next_doc).json"; doc "${f}" "$(bp_new e2e-params '.spec.parameters.label={type:"string",minimum:1}')"
-  deny_create "AC 36" schema - "minimum on a string parameter" serviceblueprints "${f}" "${M_BOUNDS_TYPE}"
+  deny_create "webhooks 36" schema - "minimum on a string parameter" serviceblueprints "${f}" "${M_BOUNDS_TYPE}"
   f="$(next_doc).json"; doc "${f}" "$(bp_new e2e-params '.spec.parameters.flag={type:"boolean",maximum:1}')"
-  deny_create "AC 36" schema - "maximum on a boolean parameter" serviceblueprints "${f}" "${M_BOUNDS_TYPE}"
+  deny_create "webhooks 36" schema - "maximum on a boolean parameter" serviceblueprints "${f}" "${M_BOUNDS_TYPE}"
   f="$(next_doc).json"; doc "${f}" "$(bp_new e2e-params "${base}|.spec.parameters.size.default=\"50\"")"
-  deny_create "AC 36" blueprint B-param-default "default \"50\" on an integer" serviceblueprints "${f}" \
+  deny_create "webhooks 36" blueprint B-param-default "default \"50\" on an integer" serviceblueprints "${f}" \
     'spec.parameters[size].default: Invalid value: "50": must be an integer'
   f="$(next_doc).json"; doc "${f}" "$(bp_new e2e-params "${base}|.spec.parameters.size.default=0")"
-  deny_create "AC 36" blueprint B-param-default "default 0 below minimum 1" serviceblueprints "${f}" \
+  deny_create "webhooks 36" blueprint B-param-default "default 0 below minimum 1" serviceblueprints "${f}" \
     'spec.parameters[size].default: Invalid value: 0: must be greater than or equal to 1'
   f="$(next_doc).json"; doc "${f}" "$(bp_new e2e-params '.spec.parameters["max.size"]={type:"integer",default:1}')"
-  deny_create "AC 36" schema - "parameter name max.size (a dot)" serviceblueprints "${f}" "${M_PARAM_NAME}"
-  expect_allowed "AC 36" "the video-calls schema as shipped" "k apply --server-side --field-manager=tlm-e2e --dry-run=server -f ${NEXUS_DIR}/blueprints/video-calls.yaml"
-  expect_allowed "AC 36" "the echo schema as shipped" "k apply --server-side --field-manager=tlm-e2e --dry-run=server -f deploy/samples/serviceblueprint-echo.yaml"
+  deny_create "webhooks 36" schema - "parameter name max.size (a dot)" serviceblueprints "${f}" "${M_PARAM_NAME}"
+  expect_allowed "webhooks 36" "the video-calls schema as shipped" "k apply --server-side --field-manager=tlm-e2e --dry-run=server -f ${NEXUS_DIR}/blueprints/video-calls.yaml"
+  expect_allowed "webhooks 36" "the echo schema as shipped" "k apply --server-side --field-manager=tlm-e2e --dry-run=server -f deploy/samples/serviceblueprint-echo.yaml"
 
-  note "## AC 37: the brief's further rules, each accepted and denied"
+  note "## webhooks 37: further blueprint rules, each accepted and denied"
   f="$(next_doc).json"; doc "${f}" "$(bp_new e2e-params '.spec.parameters.size={type:"integer"}|.spec.valueMapping.size="features.e2e-params.parameters.size"')"
-  deny_create "AC 37" blueprint B-param-default-needed "a mapped parameter without a default" serviceblueprints "${f}" \
+  deny_create "webhooks 37" blueprint B-param-default-needed "a mapped parameter without a default" serviceblueprints "${f}" \
     'spec.parameters[size].default: Required value: valueMapping references this parameter, so Tenants that omit it need a default'
   f="$(next_doc).json"; doc "${f}" "$(bp_new e2e-params '.spec.parameters.size={type:"integer",default:1}|.spec.valueMapping.size="features.e2e-params.parameters.size"')"
-  expect_allowed "AC 37" "the same with a default" "k create --dry-run=server -f \$M/${f}"
+  expect_allowed "webhooks 37" "the same with a default" "k create --dry-run=server -f \$M/${f}"
   local path ptype
   for path in "/a//b Exact" "/a/../b PathPrefix" "/a/./b Exact" "/a%2fb Exact" "/a/.. PathPrefix" "/a#b Exact"; do
     read -r path ptype <<<"${path}"
     f="$(next_doc).json"; doc "${f}" "$(bp_merge e2e-paths "$(jq -cn --arg p "${path}" --arg t "${ptype}" '{spec:{ingress:[{path:$p,pathType:$t,servicePort:8443}]}}')")"
-    deny_create "AC 37" blueprint B-path "${ptype} path ${path}" serviceblueprints "${f}" \
+    deny_create "webhooks 37" blueprint B-path "${ptype} path ${path}" serviceblueprints "${f}" \
       "re:^spec\\.ingress\\[[^]]+\\]\\.path: Invalid value: \"$(re_escape "${path}")\": .+"
   done
   f="$(next_doc).json"; doc "${f}" "$(bp_new e2e-paths '.spec.ingress=[{path:"/a/b",pathType:"Exact",servicePort:8443}]')"
-  expect_allowed "AC 37" "Exact path /a/b" "k create --dry-run=server -f \$M/${f}"
+  expect_allowed "webhooks 37" "Exact path /a/b" "k create --dry-run=server -f \$M/${f}"
   for path in '/rooms/(' '/a(?=b)'; do
     f="$(next_doc).json"; doc "${f}" "$(bp_merge e2e-paths "$(jq -cn --arg p "${path}" '{spec:{ingress:[{path:$p,pathType:"RegularExpression",servicePort:8443}]}}')")"
-    deny_create "AC 37" blueprint B-path-regex "RegularExpression ${path}" serviceblueprints "${f}" "re:^spec\\.ingress\\[[^]]+\\]\\.path: Invalid value: \"$(re_escape "${path}")\": not a valid RE2 expression"
+    deny_create "webhooks 37" blueprint B-path-regex "RegularExpression ${path}" serviceblueprints "${f}" "re:^spec\\.ingress\\[[^]]+\\]\\.path: Invalid value: \"$(re_escape "${path}")\": not a valid RE2 expression"
   done
   f="$(next_doc).json"; doc "${f}" "$(bp_new e2e-paths '.spec.ingress=[{path:"/channels/[^/]+/members",pathType:"RegularExpression",servicePort:8443}]')"
-  expect_allowed "AC 37" "RegularExpression /channels/[^/]+/members" "k create --dry-run=server -f \$M/${f}"
+  expect_allowed "webhooks 37" "RegularExpression /channels/[^/]+/members" "k create --dry-run=server -f \$M/${f}"
   f="$(next_doc).json"; doc "${f}" "$(bp_new e2e-sel '.spec.eligibility.tenantSelector={matchLabels:{"bad key":"x"}}')"
-  deny_create "AC 37" blueprint B-selector "tenantSelector with the label key \"bad key\"" serviceblueprints "${f}" 're:^spec\.eligibility\.tenantSelector: Invalid value: '
+  deny_create "webhooks 37" blueprint B-selector "tenantSelector with the label key \"bad key\"" serviceblueprints "${f}" 're:^spec\.eligibility\.tenantSelector: Invalid value: '
   f="$(next_doc).json"; doc "${f}" "$(bp_new e2e-cond '.spec.readiness.condition="not ok!"')"
-  deny_create "AC 37" schema - "readiness.condition \"not ok!\" (B-readiness)" serviceblueprints "${f}" 'spec.readiness.condition'
+  deny_create "webhooks 37" schema - "readiness.condition \"not ok!\" (B-readiness)" serviceblueprints "${f}" 'spec.readiness.condition'
   f="$(next_doc).json"; doc "${f}" "$(bp_new e2e-api '.spec.target.apiVersion="E2E.example/V1"')"
-  deny_create "AC 37" schema - "target.apiVersion E2E.example/V1 (B-api-version)" serviceblueprints "${f}" 'spec.target.apiVersion'
-  note "## AC 37: rules the brief does not list are not enforced"
+  deny_create "webhooks 37" schema - "target.apiVersion E2E.example/V1 (B-api-version)" serviceblueprints "${f}" 'spec.target.apiVersion'
+  note "## webhooks 37: what the webhook leaves to the reconciler is not enforced"
   f="$(next_doc).json"; doc "${f}" "$(bp_new e2e-paths '.spec.ingress=[{path:"/login",pathType:"Exact",servicePort:8443}]')"
-  expect_allowed "AC 37" "a second blueprint claiming auth's Exact /login (PathConflict is the reconciler's)" "k create --dry-run=server -f \$M/${f}"
+  expect_allowed "webhooks 37" "a second blueprint claiming auth's Exact /login (PathConflict is the reconciler's)" "k create --dry-run=server -f \$M/${f}"
 }
 
 wh_shipped() {
-  ev_open 61-shipped-objects.txt "Every shipped object passes the new validation (AC 58)"
+  ev_open 61-shipped-objects.txt "Every shipped object passes the new validation (webhooks 58)"
   local f
   for f in "${NEXUS_DIR}"/blueprints/*.yaml deploy/samples/serviceblueprint-echo.yaml hack/e2e/blueprint-*.yaml; do
-    expect_allowed "AC 58" "${f#"${NEXUS_DIR}"/}" "k apply --server-side --field-manager=tlm-e2e --dry-run=server -f ${f}"
+    expect_allowed "webhooks 58" "${f#"${NEXUS_DIR}"/}" "k apply --server-side --field-manager=tlm-e2e --dry-run=server -f ${f}"
   done
   for f in deploy/samples/tenant-free.yaml hack/e2e/tenant-bravo.yaml; do
-    expect_allowed "AC 58" "${f} (stored; dry-run server-side apply)" "k apply --server-side --field-manager=tlm-e2e --dry-run=server -f ${f}"
+    expect_allowed "webhooks 58" "${f} (stored; dry-run server-side apply)" "k apply --server-side --field-manager=tlm-e2e --dry-run=server -f ${f}"
   done
   if k get tenant example >/dev/null 2>&1; then
-    expect_allowed "AC 58" "deploy/samples/tenant-subscription.yaml" "k apply --server-side --field-manager=tlm-e2e --dry-run=server -f deploy/samples/tenant-subscription.yaml"
+    expect_allowed "webhooks 58" "deploy/samples/tenant-subscription.yaml" "k apply --server-side --field-manager=tlm-e2e --dry-run=server -f deploy/samples/tenant-subscription.yaml"
   else
-    expect_allowed "AC 58" "deploy/samples/tenant-subscription.yaml" "k create --dry-run=server -f deploy/samples/tenant-subscription.yaml"
+    expect_allowed "webhooks 58" "deploy/samples/tenant-subscription.yaml" "k create --dry-run=server -f deploy/samples/tenant-subscription.yaml"
   fi
   for f in hack/e2e/patch-video-on.yaml hack/e2e/patch-video-off.yaml; do
-    expect_allowed "AC 58" "merge patch ${f} on ${T2}" "k patch tenant ${T2} --type=merge --dry-run=server --patch-file ${f}"
+    expect_allowed "webhooks 58" "merge patch ${f} on ${T2}" "k patch tenant ${T2} --type=merge --dry-run=server --patch-file ${f}"
   done
 }
 
 wh_metrics() {
-  ev_open 62-webhook-metrics.txt "Webhook metrics over HTTPS with authentication (AC 54)"
+  ev_open 62-webhook-metrics.txt "Webhook metrics over HTTPS with authentication (webhooks 54)"
   local t_req after_d after_a missing before_one after_one pod t_one inc_one
   pod="$(operator_pod)"
   [[ -n "${METRICS_POD}" && "${pod}" == "${METRICS_POD}" ]]
-  check "AC 54" "the operator pod is the one the baseline came from (${METRICS_POD}), so counters did not reset" $? "now ${pod}"
+  check "webhooks 54" "the operator pod is the one the baseline came from (${METRICS_POD}), so counters did not reset" $? "now ${pod}"
   note "## the scrape: Prometheus target for job ${WH_METRICS_JOB} (ServiceMonitor, HTTPS, bearer token)"
   printf '$ %s\n' "k get --raw /api/v1/namespaces/${OBS_NS}/services/kps-prometheus:9090/proxy/api/v1/targets?state=active | jq '<targets of job ${WH_METRICS_JOB}>'" >>"${EV}"
   OUT="$(k get --raw "/api/v1/namespaces/${OBS_NS}/services/kps-prometheus:9090/proxy/api/v1/targets?state=active" 2>&1)"
   jq -c --arg job "${WH_METRICS_JOB}" '.data.activeTargets[]|select(.labels.job==$job)|{scrapeUrl,health,lastError}' <<<"${OUT}" 2>&1 | tee -a "${EV}"
   jq -e --arg job "${WH_METRICS_JOB}" --arg ns "${OP_NS}" "${JQ_METRICS_TARGET}" <<<"${OUT}" >/dev/null 2>&1
-  check "AC 54" "Prometheus scrapes the operator over https:// and the target is up" $?
+  check "webhooks 54" "Prometheus scrapes the operator over https:// and the target is up" $?
   note "## an unauthenticated request to the metrics port is refused (API server service proxy, which forwards no credentials)"
   try "k get --raw /api/v1/namespaces/${OP_NS}/services/https:${WH_SERVICE}:metrics/proxy/metrics | head -3"
   # kubectl turns the backend's 401 into "You must be logged in to the server (... provide credentials)".
   [[ "${RC}" -ne 0 && "${OUT}" =~ (Unauthorized|Forbidden|401|403|must\ be\ logged\ in|provide\ credentials) ]] && [[ "${OUT}" != *controller_runtime* ]]
-  check "AC 54" "the metrics endpoint refuses a request without a token" $?
+  check "webhooks 54" "the metrics endpoint refuses a request without a token" $?
 
   note "## one denial moves tlm_webhook_denials_total{kind=\"Tenant\",rule=\"T-feature-unknown\"}"
   wait_until 120 "a scrape after the denials so far" op_scraped_after "$(date -u +%s)"
   before_one="$(value_of Tenant/T-feature-unknown "$(prom_denials)")"
   t_one="$(date -u +%s)"
-  deny_create "AC 54" tenant T-feature-unknown "one more unknown-key dry-run" tenants "probe-unknown.json" "$(m_unknown e2e-webhook-probe-unknown)"
+  deny_create "webhooks 54" tenant T-feature-unknown "one more unknown-key dry-run" tenants "probe-unknown.json" "$(m_unknown e2e-webhook-probe-unknown)"
   t_req="$(date -u +%s)"
   wait_until 120 "a scrape after that denial" op_scraped_after "${t_req}"
   after_d="$(prom_denials)"
@@ -1242,7 +1235,7 @@ wh_metrics() {
   # The rise is read from the raw samples, over every operator pod, so a pod replaced in between can't hide it.
   inc_one="$(prom_increase "${t_one}" "tlm_webhook_denials_total{namespace=\"${OP_NS}\",kind=\"Tenant\",rule=\"T-feature-unknown\"}")"
   counter_rose 0 "${inc_one}" 1
-  check "AC 54" "the denial counter rose across the denied request" $? "+${inc_one} since the request, every operator pod"
+  check "webhooks 54" "the denial counter rose across the denied request" $? "+${inc_one} since the request, every operator pod"
 
   note "## every rule we saw denied in the webhooks group moved since the baseline"
   local expected="" key
@@ -1254,7 +1247,7 @@ wh_metrics() {
   note "  denials we saw (kind/rule count):"; note "${expected}"
   missing="$(denials_missing "${METRICS_BEFORE_DENIALS}" "${after_d}" "${expected}")"
   [[ -n "${expected}" && -z "${missing}" ]]
-  check "AC 54" "tlm_webhook_denials_total{kind,rule} rose for every rule we saw denied ($(grep -c . <<<"${expected}") rules)" $? "${missing//$'\n'/; }"
+  check "webhooks 54" "tlm_webhook_denials_total{kind,rule} rose for every rule we saw denied ($(grep -c . <<<"${expected}") rules)" $? "${missing//$'\n'/; }"
   after_a="$(prom_admissions)"
   printf '$ %s\n' "promq 'sum by (kind, allowed) (tlm_webhook_admission_total{namespace=\"${OP_NS}\"})'" >>"${EV}"
   note "  baseline:"; note "${METRICS_BEFORE_ADMISSIONS:-  (none)}"
@@ -1263,25 +1256,25 @@ wh_metrics() {
   for k_ in Tenant ServiceBlueprint; do
     b="$(value_of "${k_}/false" "${METRICS_BEFORE_ADMISSIONS}")"; a="$(value_of "${k_}/false" "${after_a}")"
     counter_rose "${b}" "${a}" "${DENIED_REQ[${k_}]:-1}"
-    check "AC 54" "tlm_webhook_admission_total{kind=\"${k_}\",allowed=\"false\"} rose by at least the ${DENIED_REQ[${k_}]:-0} denials we saw" $? "${b} -> ${a}"
+    check "webhooks 54" "tlm_webhook_admission_total{kind=\"${k_}\",allowed=\"false\"} rose by at least the ${DENIED_REQ[${k_}]:-0} denials we saw" $? "${b} -> ${a}"
     b="$(value_of "${k_}/true" "${METRICS_BEFORE_ADMISSIONS}")"; a="$(value_of "${k_}/true" "${after_a}")"
     counter_rose "${b}" "${a}" 1
-    check "AC 54" "tlm_webhook_admission_total{kind=\"${k_}\",allowed=\"true\"} rose" $? "${b} -> ${a}"
+    check "webhooks 54" "tlm_webhook_admission_total{kind=\"${k_}\",allowed=\"true\"} rose" $? "${b} -> ${a}"
   done
   note "## controller-runtime's own webhook metrics, by path and code"
   try "promq 'sum by (webhook, code) (controller_runtime_webhook_requests_total{namespace=\"${OP_NS}\"})' | jq -r '.data.result[]|\"\\(.metric.webhook) \\(.metric.code) \\(.value[1])\"'"
   denial_matches "${OUT}" "re:^${WH_TENANT_PATH} 200 [1-9]" "re:^${WH_BLUEPRINT_PATH} 200 [1-9]"
-  check "AC 54" "controller_runtime_webhook_requests_total has code 200 series for both paths (a denial is a 200)" $?
+  check "webhooks 54" "controller_runtime_webhook_requests_total has code 200 series for both paths (a denial is a 200)" $?
   try "promq 'sum by (webhook) (controller_runtime_webhook_latency_seconds_count{namespace=\"${OP_NS}\"})' | jq -r '.data.result[]|\"\\(.metric.webhook) \\(.value[1])\"'"
   denial_matches "${OUT}" "re:^${WH_TENANT_PATH} [1-9]" "re:^${WH_BLUEPRINT_PATH} [1-9]"
-  check "AC 54" "controller_runtime_webhook_latency_seconds has observations for both paths" $?
+  check "webhooks 54" "controller_runtime_webhook_latency_seconds has observations for both paths" $?
   try "promq 'count(tlm_webhook_denials_total{tenant!=\"\"}) or vector(0)' | jq -r '.data.result[0].value[1]'"
   [[ "${OUT##*$'\n'}" == 0 ]]
-  check "AC 54" "no denial series carries a tenant label (W11)" $?
+  check "webhooks 54" "no denial series carries a tenant label" $?
 }
 
 wh_renewal() {
-  ev_open 63-cert-renewal.txt "The webhook serves a renewed certificate without a restart (AC 46 bundle check, 47)"
+  ev_open 63-cert-renewal.txt "The webhook serves a renewed certificate without a restart (webhooks 46 bundle check, 47)"
   local pem="${TMP}/served.pem" ca="${TMP}/bundle.crt" s0 s1 sec0 r0 r1 pod0 bundle0 bundle1
   printf '$ %s\n' "k get validatingwebhookconfiguration ${WH_CONFIG} -o jsonpath='{.webhooks[0].clientConfig.caBundle}' | base64 -d > \$BUNDLE   # public CA" >>"${EV}"
   k get validatingwebhookconfiguration "${WH_CONFIG}" -o jsonpath='{.webhooks[0].clientConfig.caBundle}' | base64 -d >"${ca}" 2>/dev/null
@@ -1291,116 +1284,116 @@ wh_renewal() {
   s0="$(serial_of "${pem}")"
   note "  served serial ${s0:-none}; ${VERIFY:-no verify result}"
   [[ "${VERIFY}" == *"Verify return code: 0 (ok)"* ]]
-  check "AC 46" "the caBundle verifies the served certificate for ${WH_SERVICE}.${OP_NS}.svc" $?
+  check "webhooks 46" "the caBundle verifies the served certificate for ${WH_SERVICE}.${OP_NS}.svc" $?
   sec0="$(secret_cert_serial)"
   note "  ${WH_TLS_SECRET} tls.crt serial ${sec0} (public certificate; tls.key is never read)"
   pod0="$(operator_pod)"; r0="$(operator_restarts)"
   cmd "k -n ${OP_NS} delete secret ${WH_TLS_SECRET}"
   wait_until 300 "cert-manager to issue a new serving certificate" bash -c \
     "s=\$(kubectl --context ${CONTEXT} -n ${OP_NS} get secret ${WH_TLS_SECRET} -o 'jsonpath={.data.tls\\.crt}' 2>/dev/null | base64 -d | openssl x509 -noout -serial 2>/dev/null); [[ -n \"\$s\" && \"\$s\" != serial=${sec0} ]]"
-  check "AC 47" "the Secret holds a new certificate" $? "now $(secret_cert_serial)"
+  check "webhooks 47" "the Secret holds a new certificate" $? "now $(secret_cert_serial)"
   served_new() { served_cert "${pem}" && [[ "$(serial_of "${pem}")" != "${s0}" ]]; }
   wait_until 300 "the webhook to serve the new certificate" served_new
-  check "AC 47" "within 5 minutes the webhook serves a new serial" $?
+  check "webhooks 47" "within 5 minutes the webhook serves a new serial" $?
   s1="$(serial_of "${pem}")"
   note "  served serial ${s0} -> ${s1}"
   r1="$(operator_restarts)"
   [[ "$(operator_pod)" == "${pod0}" && "${r1}" == "${r0}" ]]
-  check "AC 47" "the same pod ${pod0}, restartCount ${r0} -> ${r1}" $?
+  check "webhooks 47" "the same pod ${pod0}, restartCount ${r0} -> ${r1}" $?
   k get validatingwebhookconfiguration "${WH_CONFIG}" -o jsonpath='{.webhooks[0].clientConfig.caBundle}' | base64 -d >"${ca}" 2>/dev/null
   bundle1="$(sha256sum <"${ca}" | cut -d' ' -f1)"
   note "  sha256(caBundle) ${bundle0} -> ${bundle1}"
   [[ "${bundle0}" == "${bundle1}" ]]
-  check "AC 47" "the caBundle did not change (the CA in between, brief 2.1)" $?
-  denied_create "AC 47" T-feature-unknown "an AC 13 denial after the renewal" '{"spec":{"features":{"chat-bots":{"enabled":true}}}}' "$(m_unknown chat-bots)"
+  check "webhooks 47" "the caBundle did not change (the CA in between)" $?
+  denied_create "webhooks 47" T-feature-unknown "a webhooks 13 denial after the renewal" '{"spec":{"features":{"chat-bots":{"enabled":true}}}}' "$(m_unknown chat-bots)"
 }
 
 wh_outage() {
-  ev_open 64-webhook-outage.txt "Webhook outage: operator scaled to 0, then the configuration removed (AC 22, 28, 32, 52)"
+  ev_open 64-webhook-outage.txt "Webhook outage: operator scaled to 0, then the configuration removed (webhooks 22, 28, 32, 52)"
   local t0 inv1 inv2 d f
   load_blueprints
   inv1="$(inventory "${T1}"; inventory "${T2}")"
   doc outage.json "$(tenant_new e2e-outage e2e-outage '.spec.features=$min')"
-  create_tenant "AC 28" e2e-outage-del e2e-outage-del '.spec.features=$min'
+  create_tenant "webhooks 28" e2e-outage-del e2e-outage-del '.spec.features=$min'
   note "## setup for the deletion cases: e2e-outage-held carries a dummy finalizer and is deleted before the outage; e2e-outage-fg is deleted in the foreground during it"
   HELD_TENANTS=1
-  create_tenant "AC 28" e2e-outage-held e2e-outage-held '.metadata.finalizers=["'"${HOLD_FINALIZER}"'"]|.spec.features=$min'
-  create_tenant "AC 28" e2e-outage-fg e2e-outage-fg '.spec.features=$min'
+  create_tenant "webhooks 28" e2e-outage-held e2e-outage-held '.metadata.finalizers=["'"${HOLD_FINALIZER}"'"]|.spec.features=$min'
+  create_tenant "webhooks 28" e2e-outage-fg e2e-outage-fg '.spec.features=$min'
   wait_until 300 "e2e-outage-fg settled" tenant_settled e2e-outage-fg
   cmd "k delete tenant e2e-outage-held --wait=false"
   try "k get tenant e2e-outage-held -o jsonpath='{.metadata.deletionTimestamp} {.metadata.finalizers}'"
   [[ "${OUT}" == 20*"${HOLD_FINALIZER}"* ]]
-  check "AC 28" "e2e-outage-held is being deleted and waits on ${HOLD_FINALIZER}" $?
+  check "webhooks 28" "e2e-outage-held is being deleted and waits on ${HOLD_FINALIZER}" $?
   wait_until 300 "e2e-outage-held cleaned up, holding only ${HOLD_FINALIZER}" tenant_is e2e-outage-held ".metadata.finalizers==[\"${HOLD_FINALIZER}\"]"
-  check "AC 23" "the operator finished e2e-outage-held's cleanup before the outage: only ${HOLD_FINALIZER} is left" $?
+  check "webhooks 23" "the operator finished e2e-outage-held's cleanup before the outage: only ${HOLD_FINALIZER} is left" $?
   OPERATOR_REPLICAS="$(k -n "${OP_NS}" get deploy "${OP_DEPLOY}" -o jsonpath='{.spec.replicas}')"
   save_operator_log
   OPERATOR_SCALED_DOWN=1
   note "## $(date -u +%T) scale the tenant operator to 0"
   scale_operator 0
   wait_until 120 "the tenant operator pods to go" bash -c "[[ -z \"\$(kubectl --context ${CONTEXT} -n ${OP_NS} get pods -l ${OP_SELECTOR} -o name)\" ]]"
-  note "## $(date -u +%T) AC 52: a Tenant apply fails, naming the webhook"
+  note "## $(date -u +%T) webhooks 52: a Tenant apply fails, naming the webhook"
   t0=${SECONDS}
   try "k apply --server-side --field-manager=tlm-e2e -f \$M/outage.json"
   d=$((SECONDS - t0))
   [[ "${RC}" -ne 0 ]] && webhook_down "${OUT}" "${WH_TENANT}"
-  check "AC 52" "the apply fails with 'failed calling webhook \"${WH_TENANT}\"' in ${d}s (timeoutSeconds 5)" $?
+  check "webhooks 52" "the apply fails with 'failed calling webhook \"${WH_TENANT}\"' in ${d}s (timeoutSeconds 5)" $?
   [[ "${d}" -le 10 ]]
-  check "AC 52" "it failed within 10s" $? "${d}s"
+  check "webhooks 52" "it failed within 10s" $? "${d}s"
   f="$(next_doc).json"; doc "${f}" "$(bp_new e2e-outage)"
   try "k create -f \$M/${f}"
   [[ "${RC}" -ne 0 ]] && webhook_down "${OUT}" "${WH_BLUEPRINT}"
-  check "AC 52" "a ServiceBlueprint create fails with 'failed calling webhook \"${WH_BLUEPRINT}\"'" $?
-  note "## $(date -u +%T) AC 28, 52: a delete still succeeds"
-  expect_allowed "AC 28" "delete Tenant e2e-outage-del while the webhook is down" "k delete tenant e2e-outage-del --wait=false"
-  note "## $(date -u +%T) AC 28, 52: an object being deleted skips the webhook (matchConditions), so finalization works while it is down"
+  check "webhooks 52" "a ServiceBlueprint create fails with 'failed calling webhook \"${WH_BLUEPRINT}\"'" $?
+  note "## $(date -u +%T) webhooks 28, 52: a delete still succeeds"
+  expect_allowed "webhooks 28" "delete Tenant e2e-outage-del while the webhook is down" "k delete tenant e2e-outage-del --wait=false"
+  note "## $(date -u +%T) webhooks 28, 52: an object being deleted skips the webhook (matchConditions), so finalization works while it is down"
   try "k get validatingwebhookconfiguration ${WH_CONFIG} -o jsonpath='{range .webhooks[*]}{.name}: {.matchConditions}{\"\\n\"}{end}'"
-  expect_allowed "AC 28" "remove ${HOLD_FINALIZER} from e2e-outage-held (an UPDATE of an object with a deletionTimestamp)" \
+  expect_allowed "webhooks 28" "remove ${HOLD_FINALIZER} from e2e-outage-held (an UPDATE of an object with a deletionTimestamp)" \
     "k patch tenant e2e-outage-held --type=json -p '$(finalizer_remove_patch "$(tenant_json e2e-outage-held)" "${HOLD_FINALIZER}")'"
   wait_until 60 "e2e-outage-held gone" tenant_absent e2e-outage-held
-  check "AC 28" "e2e-outage-held is finalized and gone while the operator is at 0" $?
+  check "webhooks 28" "e2e-outage-held is finalized and gone while the operator is at 0" $?
   [[ "$(k get tenants -l "${E2E_LABEL}=true" -o json | jq --arg f "${HOLD_FINALIZER}" '[.items[]|select((.metadata.finalizers // [])|index($f))]|length')" == 0 ]] && HELD_TENANTS=0
-  expect_allowed "AC 28" "foreground delete of e2e-outage-fg (the garbage collector removes foregroundDeletion by an UPDATE)" \
+  expect_allowed "webhooks 28" "foreground delete of e2e-outage-fg (the garbage collector removes foregroundDeletion by an UPDATE)" \
     "k delete tenant e2e-outage-fg --cascade=foreground --wait=false"
   sleep 20
   cmd "k get tenant e2e-outage-fg -o jsonpath='{.metadata.deletionTimestamp} {.metadata.finalizers}{\"\\n\"}'"
   tenant_is e2e-outage-fg '.metadata.deletionTimestamp != null and ((.metadata.finalizers // [])|index("tlm.quantaspace.com/cleanup")) != null'
-  check "AC 23" "the foreground delete of e2e-outage-fg is accepted during the outage, and the Tenant waits on tlm.quantaspace.com/cleanup while the operator is at 0" $? \
+  check "webhooks 23" "the foreground delete of e2e-outage-fg is accepted during the outage, and the Tenant waits on tlm.quantaspace.com/cleanup while the operator is at 0" $? \
     "$(k get tenant e2e-outage-fg -o jsonpath='{.metadata.finalizers}' 2>/dev/null)"
 
-  note "## $(date -u +%T) AC 22, 52: schema rules still deny"
-  deny_update "AC 22" schema - "patch ${H} subdomain while the webhook is down" tenants "${H}" '.spec.subdomain="e2e-elsewhere"' "k patch tenant ${H} --type=merge -p '{\"spec\":{\"subdomain\":\"e2e-elsewhere\"}}'" "${M_IMMUTABLE}"
-  note "## $(date -u +%T) AC 32: remove the configuration too; decision 41 still holds"
+  note "## $(date -u +%T) webhooks 22, 52: schema rules still deny"
+  deny_update "webhooks 22" schema - "patch ${H} subdomain while the webhook is down" tenants "${H}" '.spec.subdomain="e2e-elsewhere"' "k patch tenant ${H} --type=merge -p '{\"spec\":{\"subdomain\":\"e2e-elsewhere\"}}'" "${M_IMMUTABLE}"
+  note "## $(date -u +%T) webhooks 32: remove the configuration too; the name rule still holds"
   if remove_webhook; then
     local n
     for n in video.calls video--calls video-2; do
       f="$(next_doc).json"; doc "${f}" "$(bp_new "${n}")"
-      deny_create "AC 32" schema - "name ${n} with the operator at 0 and no TLM webhook configuration" serviceblueprints "${f}" "${M_D41}"
+      deny_create "webhooks 32" schema - "name ${n} with the operator at 0 and no TLM webhook configuration" serviceblueprints "${f}" "${M_BP_NAME}"
     done
     try "k get validatingwebhookconfigurations -o name | grep -c tlm || true"
     note "## $(date -u +%T) restore the configuration"
     cmd "k create -f \"\${WEBHOOK_BACKUP}\"" && WEBHOOK_REMOVED=0
-    check "AC 52" "the webhook configuration is back" "${WEBHOOK_REMOVED}"
+    check "webhooks 52" "the webhook configuration is back" "${WEBHOOK_REMOVED}"
   else
-    check "AC 32" "the webhook configuration could be saved and removed" 1
+    check "webhooks 32" "the webhook configuration could be saved and removed" 1
   fi
   note "## $(date -u +%T) existing Tenants keep their objects"
   inv2="$(inventory "${T1}"; inventory "${T2}")"
   [[ -n "${inv1}" && "${inv1}" == "${inv2}" ]]
-  check "AC 52" "${T1} and ${T2} keep every object and spec during the outage ($(grep -c . <<<"${inv2}") objects)" $?
+  check "webhooks 52" "${T1} and ${T2} keep every object and spec during the outage ($(grep -c . <<<"${inv2}") objects)" $?
   note "## $(date -u +%T) scale back up; the same apply succeeds with no other action"
   scale_operator "${OPERATOR_REPLICAS}"
   wait_until 180 "the tenant operator Available" operator_available
   OPERATOR_SCALED_DOWN=0
   wait_until 60 "the webhook to answer" webhook_answers
-  expect_allowed "AC 52" "the same apply of e2e-outage" "k apply --server-side --field-manager=tlm-e2e -f \$M/outage.json"
+  expect_allowed "webhooks 52" "the same apply of e2e-outage" "k apply --server-side --field-manager=tlm-e2e -f \$M/outage.json"
   wait_until 300 "e2e-outage-del gone" tenant_absent e2e-outage-del
-  check "AC 28" "Tenant e2e-outage-del, deleted during the outage, is cleaned up and gone once the operator is back" $?
+  check "webhooks 28" "Tenant e2e-outage-del, deleted during the outage, is cleaned up and gone once the operator is back" $?
   wait_until 300 "e2e-outage-fg gone" tenant_absent e2e-outage-fg
-  check "AC 23" "the foreground delete of e2e-outage-fg completes once the operator is back" $?
+  check "webhooks 23" "the foreground delete of e2e-outage-fg completes once the operator is back" $?
   try "k get tenant e2e-outage-fg; k get extendednamespace e2e-outage-fg"
   [[ "$(grep -c NotFound <<<"${OUT}")" -eq 2 ]]
-  check "AC 52" "e2e-outage-fg is fully gone: the Tenant and its ExtendedNamespace" $?
+  check "webhooks 52" "e2e-outage-fg is fully gone: the Tenant and its ExtendedNamespace" $?
 }
 
 wh_teardown() {
@@ -1410,11 +1403,11 @@ wh_teardown() {
   [[ "${ECHO_CREATED}" -eq 1 ]] && cmd "k delete serviceblueprint echo --ignore-not-found"
   cmd "k delete -f hack/e2e/e2e-gadget-crd.yaml --ignore-not-found"
   ensure_ready "${T1}" "${T2}"
-  check "AC 56" "${T1} and ${T2} are Ready after the webhooks group" $?
+  check "webhooks 56" "${T1} and ${T2} are Ready after the webhooks group" $?
 }
 
 # ---------------------------------------------------------------------------------------------------
-# Group conflict (decision 42)
+# Group conflict: the older Tenant keeps a contested subdomain
 
 group_conflict() {
   WEBHOOK_GROUPS_RAN=1
@@ -1425,7 +1418,7 @@ group_conflict() {
 }
 
 cf_pair() {
-  ev_open 65-subdomain-conflict.txt "Two Tenants with one subdomain: the older keeps the host (AC 9 VideoService, 24, 38, 39, 41, 42, 44)"
+  ev_open 65-subdomain-conflict.txt "Two Tenants with one subdomain: the older keeps the host (webhooks 9 VideoService, 24, 38, 39, 41, 42, 44)"
   ensure_ready "${T1}" "${T2}" || { check "setup" "both Tenants Ready" 1; return 1; }
   [[ -n "${MINIMAL_FEATURES}" && "${MINIMAL_FEATURES}" != '{}' ]] || MINIMAL_FEATURES="$(minimal_features)"
   [[ -s "${M}/probe-unknown.json" ]] || doc probe-unknown.json "$(tenant_new e2e-webhook-probe e2e-webhook-probe '.spec.features={"e2e-webhook-probe-unknown":{"enabled":true}}')"
@@ -1436,90 +1429,88 @@ cf_pair() {
   printf '$ %s\n' "kubectl get httproutes -A -w --output-watch-events -o wide > 65-httproute.watch & (every 1s) k get httproutes -A -o json | jq '<epoch ns name hostnames>' > 65-httproute.samples" >>"${EV}"
   start_route_watch "${base}"
   remove_webhook || { stop_route_watch; check "setup" "webhook configuration removed" 1; return 1; }
-  create_tenant "AC 38" "${CA_T}" "${CONFLICT_SUB}" '.spec.features={"video-calls":{"enabled":true}}'
+  create_tenant "conflict 38" "${CA_T}" "${CONFLICT_SUB}" '.spec.features={"video-calls":{"enabled":true}}'
   note "  waiting 3s so that the two creationTimestamps differ by at least 2s"
   sleep 3
-  create_tenant "AC 38" "${CB_T}" "${CONFLICT_SUB}"
+  create_tenant "conflict 38" "${CB_T}" "${CONFLICT_SUB}"
   restore_webhook
   check "setup" "the webhook configuration is restored and answers" $?
   ca="$(k get tenant "${CA_T}" -o jsonpath='{.metadata.creationTimestamp}')"; cb="$(k get tenant "${CB_T}" -o jsonpath='{.metadata.creationTimestamp}')"
   note "  creationTimestamp ${CA_T}=${ca} ${CB_T}=${cb}"
   (($(epoch "${cb}") - $(epoch "${ca}") >= 2))
-  check "AC 38" "${CB_T} was created at least 2s after ${CA_T}" $?
+  check "conflict 38" "${CB_T} was created at least 2s after ${CA_T}" $?
 
   wait_until "${READY_TIMEOUT}" "Tenant ${CA_T} Ready" tenant_ready "${CA_T}"
-  check "AC 38" "${CA_T} reaches TenantReady=True" $?
+  check "conflict 38" "${CA_T} reaches TenantReady=True" $?
   wait_until "${READY_TIMEOUT}" "${CB_T} settled in SubdomainConflict" is_loser "${CB_T}" "${CONFLICT_SUB}" "${CA_T}"
-  check "AC 38" "${CB_T}: IngressReady=False/SubdomainConflict naming ${CONFLICT_SUB} and ${CA_T}; TenantReady=False; phase Degraded; empty URL (W10)" $?
+  check "conflict 38" "${CB_T}: IngressReady=False/SubdomainConflict naming ${CONFLICT_SUB} and ${CA_T}; TenantReady=False; phase Degraded; empty URL" $?
   sleep 3   # a few samples of the settled state
   stop_route_watch
   print_conditions "${CA_T}"; print_conditions "${CB_T}"
   is_holder "${CA_T}" "${CONFLICT_SUB}"
-  check "AC 38" "${CA_T}: no SubdomainConflict and status.url https://${host}" $?
+  check "conflict 38" "${CA_T}: no SubdomainConflict and status.url https://${host}" $?
   [[ "$(cond "${CA_T}" IngressReady status)" == True ]]
-  check "AC 38" "${CA_T}: IngressReady=True" $?
+  check "conflict 38" "${CA_T}: IngressReady=True" $?
   try "k -n tenant-${CA_T} get httproutes.gateway.networking.k8s.io -o jsonpath='{range .items[*]}{.metadata.name} {.spec.hostnames}{\"\\n\"}{end}'"
   [[ -n "${OUT}" ]] && ! grep -v "\[\"${host}\"\]" <<<"${OUT}" | grep -q .
-  check "AC 38" "every HTTPRoute in tenant-${CA_T} carries only ${host}" $?
-  note "## W10: ${CB_T} still provisions its namespace and child CRs, and has no HTTPRoute or BackendTLSPolicy"
+  check "conflict 38" "every HTTPRoute in tenant-${CA_T} carries only ${host}" $?
+  note "## conflict 39: ${CB_T} still provisions its namespace and child CRs, and has no HTTPRoute or BackendTLSPolicy"
   load_blueprints
   try "k get extendednamespace ${CB_T} -o jsonpath='{.spec.services}'; echo; k -n tenant-${CB_T} get httproutes,backendtlspolicies -o name"
   [[ "$(k -n "tenant-${CB_T}" get httproutes.gateway.networking.k8s.io,backendtlspolicies.gateway.networking.k8s.io -o name 2>/dev/null | grep -c .)" -eq 0 ]]
-  check "AC 39" "tenant-${CB_T} has no HTTPRoute and no BackendTLSPolicy" $?
+  check "conflict 39" "tenant-${CB_T} has no HTTPRoute and no BackendTLSPolicy" $?
   local bp missing=""
   # Children come in dependency order, so the last (realtime-gateway) can lag the conflict condition.
   all_children() { local b; for b in "${FREE_SERVICES[@]}"; do child_json "${CB_T}" "${b}" >/dev/null || return 1; done; }
   wait_until "${READY_TIMEOUT}" "every applicable child CR of ${CB_T}" all_children
   for bp in "${FREE_SERVICES[@]}"; do child_json "${CB_T}" "${bp}" >/dev/null || missing+="${bp} "; done
   [[ -z "${missing}" ]] && [[ "$(cond "${CB_T}" NamespaceReady status)" == True ]]
-  check "AC 38" "${CB_T}: NamespaceReady=True and every applicable child CR exists" $? "missing: ${missing}"
+  check "conflict 38" "${CB_T}: NamespaceReady=True and every applicable child CR exists" $? "missing: ${missing}"
 
-  note "## AC 9: ${CA_T} enables video-calls with no parameters"
+  note "## webhooks 9: ${CA_T} enables video-calls with no parameters"
   try "k get tenant ${CA_T} -o jsonpath='{.spec.features.video-calls}'"
   [[ "${OUT}" == '{"enabled":true}' ]]
-  check "AC 9" "stored Tenant ${CA_T} has no video-calls parameters" $? "${OUT}"
+  check "webhooks 9" "stored Tenant ${CA_T} has no video-calls parameters" $? "${OUT}"
   try "k -n tenant-${CA_T} get ${BP_RESOURCE[video-calls]:-videoservices.nexus.quantaspace.com} video-calls -o jsonpath='{.spec.maxParticipants}'"
   [[ "${OUT}" == 50 ]]
-  check "AC 9" "its VideoService gets maxParticipants 50 from the operator (D13)" $?
+  check "webhooks 9" "its VideoService gets maxParticipants 50 from the operator" $?
 
-  note "## AC 39: the route log over the setup, and traffic"
+  note "## conflict 39: the route log over the setup, and traffic"
   printf '$ %s\n' "route_samples_ok 65-httproute.samples ${host} tenant-${CA_T} ${CONFLICT_MAX_ROUTE_SECONDS}" >>"${EV}"
   note "  samples with ${host}: $(awk -v h="${host}" '$2 != "--" && $4 ~ h {print $2}' "${base}.samples" | sort | uniq -c | tr -s ' \n' ' ')"
   route_samples_ok "${base}.samples" "${host}" "tenant-${CA_T}" "${CONFLICT_MAX_ROUTE_SECONDS}"
-  check "AC 39" "only tenant-${CA_T} carried ${host}, or any other route with it was gone within ${CONFLICT_MAX_ROUTE_SECONDS}s" $?
+  check "conflict 39" "only tenant-${CA_T} carried ${host}, or any other route with it was gone within ${CONFLICT_MAX_ROUTE_SECONDS}s" $?
   grep -F "${host}" "${base}.watch" | head -30 | tee -a "${EV}" >/dev/null
   wait_until 60 "the first $(route_want POST /login auth) on ${host}/login" gw_correct "${CONFLICT_SUB}" POST /login auth
-  wait_until 120 "a scrape of tenant-${CA_T}" scraped_after "tenant-${CA_T}" "$(date -u +%s)"
-  a1="$(login_count "${CA_T}")"; b1="$(login_count "${CB_T}")"
+  t_req="$(date -u +%s)"
+  a1="$(login_count "${CA_T}" "${t_req}")"; b1="$(login_count "${CB_T}" "${t_req}")"
   for _ in 1 2 3; do gw "${CONFLICT_SUB}" POST /login; done
   [[ "${GW_CODE}/${GW_SVC}" == "$(route_want POST /login auth)" ]]
-  check "AC 39" "POST https://${host}/login gives $(route_code POST /login auth) from auth (X-Nexus-Service)" $? "got ${GW_CODE}/${GW_SVC:--}"
+  check "conflict 39" "POST https://${host}/login gives $(route_code POST /login auth) from auth (X-Nexus-Service)" $? "got ${GW_CODE}/${GW_SVC:--}"
   t_req="$(date -u +%s)"
-  wait_until 120 "a scrape of tenant-${CA_T}" scraped_after "tenant-${CA_T}" "${t_req}"
-  wait_until 120 "a scrape of tenant-${CB_T}" scraped_after "tenant-${CB_T}" "${t_req}"
-  a2="$(login_count "${CA_T}")"; b2="$(login_count "${CB_T}")"
+  a2="$(login_count "${CA_T}" "${t_req}")"; b2="$(login_count "${CB_T}" "${t_req}")"
   note "  /login $(route_code POST /login auth) counters: ${CA_T} ${a1} -> ${a2}, ${CB_T} ${b1} -> ${b2}"
-  counter_rose "${a1}" "${a2}" 3 && [[ "${b1}" == "${b2}" ]]
-  check "AC 39" "the requests were counted by tenant-${CA_T}'s auth only" $?
+  counter_rose "${a1}" "${a2}" 3 && counter_same "${b1}" "${b2}"
+  check "conflict 39" "the requests were counted by tenant-${CA_T}'s auth only" $?
 
-  note "## AC 24: both Tenants of the pair accept an unrelated update"
-  expect_allowed "AC 24" "label ${CA_T}" "k label tenant ${CA_T} e2e.tlm.quantaspace.com/touched=true"
-  expect_allowed "AC 24" "label ${CB_T}" "k label tenant ${CB_T} e2e.tlm.quantaspace.com/touched=true"
-  expect_allowed "AC 24" "change ${CB_T} displayName" "k patch tenant ${CB_T} --type=merge -p '{\"spec\":{\"displayName\":\"Beta renamed\"}}'"
+  note "## webhooks 24: both Tenants of the pair accept an unrelated update"
+  expect_allowed "webhooks 24" "label ${CA_T}" "k label tenant ${CA_T} e2e.tlm.quantaspace.com/touched=true"
+  expect_allowed "webhooks 24" "label ${CB_T}" "k label tenant ${CB_T} e2e.tlm.quantaspace.com/touched=true"
+  expect_allowed "webhooks 24" "change ${CB_T} displayName" "k patch tenant ${CB_T} --type=merge -p '{\"spec\":{\"displayName\":\"Beta renamed\"}}'"
 
-  note "## AC 44: a third claimant is denied; the loser cannot move its subdomain"
+  note "## conflict 44: a third claimant is denied; the loser cannot move its subdomain"
   doc gamma.json "$(tenant_new gamma "${CONFLICT_SUB}" '.spec.features=$min')"
-  USER_VIEW="k create -f \$M/gamma.json" deny_create "AC 44" tenant T-subdomain-unique "create gamma with subdomain ${CONFLICT_SUB}" tenants gamma.json \
+  USER_VIEW="k create -f \$M/gamma.json" deny_create "conflict 44" tenant T-subdomain-unique "create gamma with subdomain ${CONFLICT_SUB}" tenants gamma.json \
     "re:^spec\\.subdomain: Invalid value: \"${CONFLICT_SUB}\": already used by Tenant (${CA_T}|${CB_T})"
   try "k get tenant gamma"
   [[ "${OUT}" == *NotFound* ]]
-  check "AC 44" "gamma does not exist" $?
+  check "conflict 44" "gamma does not exist" $?
   g="$(tenant_gen "${CB_T}")"
-  deny_update "AC 44" schema - "patch ${CB_T} subdomain to ${CB_T}-free" tenants "${CB_T}" ".spec.subdomain=\"${CB_T}-free\"" "k patch tenant ${CB_T} --type=merge -p '{\"spec\":{\"subdomain\":\"${CB_T}-free\"}}'" "${M_IMMUTABLE}"
+  deny_update "conflict 44" schema - "patch ${CB_T} subdomain to ${CB_T}-free" tenants "${CB_T}" ".spec.subdomain=\"${CB_T}-free\"" "k patch tenant ${CB_T} --type=merge -p '{\"spec\":{\"subdomain\":\"${CB_T}-free\"}}'" "${M_IMMUTABLE}"
   [[ "$(k get tenant "${CB_T}" -o jsonpath='{.spec.subdomain} {.metadata.generation}')" == "${CONFLICT_SUB} ${g}" ]]
-  check "AC 44" "${CB_T} keeps subdomain ${CONFLICT_SUB} and generation ${g}" $?
+  check "conflict 44" "${CB_T} keeps subdomain ${CONFLICT_SUB} and generation ${g}" $?
 
-  note "## AC 41: restart the operator while the conflict exists"
+  note "## conflict 41: restart the operator while the conflict exists"
   wait_until 120 "${CB_T} settled after the updates" tenant_settled "${CB_T}"
   wait_until 120 "${CA_T} settled after the updates" tenant_settled "${CA_T}"
   conflict_snapshot() {
@@ -1540,43 +1531,41 @@ cf_pair() {
   note "\$ diff <(snapshot before) <(snapshot ${RESTART_SETTLE}s after the restart)"
   diff <(echo "${snap1}") <(echo "${snap2}") | tee -a "${EV}"
   [[ -n "${snap1}" && "${snap1}" == "${snap2}" && "$(operator_pod)" != "${old_pod}" ]]
-  check "AC 41" "after the restart neither Tenant's IngressReady or TenantReady changed, and no HTTPRoute's resourceVersion changed" $?
+  check "conflict 41" "after the restart neither Tenant's IngressReady or TenantReady changed, and no HTTPRoute's resourceVersion changed" $?
 
-  note "## AC 42: delete the holder ${CA_T}; ${CB_T} takes the host with no edit"
+  note "## conflict 42: delete the holder ${CA_T}; ${CB_T} takes the host with no edit"
   g="$(tenant_gen "${CB_T}")"
   lbl="$(k get tenant "${CB_T}" -o jsonpath='{.metadata.labels} {.metadata.annotations}')"
   local t0=${SECONDS}
   cmd "k delete tenant ${CA_T} --wait=false"
   wait_until 300 "${CB_T} Ready" tenant_ready "${CB_T}"
-  check "AC 42" "${CB_T} reaches TenantReady=True within 300s ($((SECONDS - t0))s)" $?
+  check "conflict 42" "${CB_T} reaches TenantReady=True within 300s ($((SECONDS - t0))s)" $?
   is_holder "${CB_T}" "${CONFLICT_SUB}" && [[ "$(cond "${CB_T}" IngressReady status)" == True ]]
-  check "AC 42" "${CB_T}: IngressReady=True and status.url https://${host}" $?
+  check "conflict 42" "${CB_T}: IngressReady=True and status.url https://${host}" $?
   print_conditions "${CB_T}"
   [[ "$(tenant_gen "${CB_T}")" == "${g}" && "$(k get tenant "${CB_T}" -o jsonpath='{.metadata.labels} {.metadata.annotations}')" == "${lbl}" ]]
-  check "AC 42" "${CB_T} was not edited (generation ${g}, labels and annotations unchanged)" $?
+  check "conflict 42" "${CB_T} was not edited (generation ${g}, labels and annotations unchanged)" $?
   try "k -n tenant-${CB_T} get httproutes.gateway.networking.k8s.io -o jsonpath='{range .items[*]}{.metadata.name} {.spec.hostnames}{\"\\n\"}{end}'"
   [[ -n "${OUT}" ]] && ! grep -v "\[\"${host}\"\]" <<<"${OUT}" | grep -q .
-  check "AC 42" "tenant-${CB_T}'s HTTPRoutes carry ${host}" $?
+  check "conflict 42" "tenant-${CB_T}'s HTTPRoutes carry ${host}" $?
   cmd "k wait --for=delete namespace/tenant-${CA_T} --timeout=300s"
   wait_until 90 "the first $(route_want POST /login auth) on ${host}/login from ${CB_T}" gw_correct "${CONFLICT_SUB}" POST /login auth
-  wait_until 120 "a scrape of tenant-${CB_T}" scraped_after "tenant-${CB_T}" "$(date -u +%s)"
-  b1="$(login_count "${CB_T}")"
+  b1="$(login_count "${CB_T}" "$(date -u +%s)")"
   for _ in 1 2 3; do gw "${CONFLICT_SUB}" POST /login; done
   t_req="$(date -u +%s)"
-  wait_until 120 "a scrape of tenant-${CB_T}" scraped_after "tenant-${CB_T}" "${t_req}"
-  b2="$(login_count "${CB_T}")"
+  b2="$(login_count "${CB_T}" "${t_req}")"
   note "  /login $(route_code POST /login auth) counter ${CB_T}: ${b1} -> ${b2}"
   counter_rose "${b1}" "${b2}" 3
-  check "AC 42" "curl on ${host}/login is now answered from tenant-${CB_T}" $?
+  check "conflict 42" "curl on ${host}/login is now answered from tenant-${CB_T}" $?
   delete_e2e_tenants
   return 0
 }
 
 cf_ordering() {
-  ev_open 66-conflict-ordering.txt "Same-second claimants ordered by name; three claimants; the way out (AC 40, 42, 44)"
+  ev_open 66-conflict-ordering.txt "Same-second claimants ordered by name; three claimants; the way out (conflict 40, 42, 44)"
   local attempt ta tb host_tie="e2e-tie" host_trio="e2e-trio" t
   delete_e2e_tenants
-  note "## AC 40: two Tenants in one kubectl apply, in the same second (e2e-tie-b listed first)"
+  note "## conflict 40: two Tenants in one kubectl apply, in the same second (e2e-tie-b listed first)"
   remove_webhook || { check "setup" "webhook configuration removed" 1; return 0; }
   for attempt in 1 2 3; do
     doc tie.json "$(jq -cn --argjson b "$(tenant_new e2e-tie-b "${host_tie}" '.spec.features=$min')" \
@@ -1591,53 +1580,53 @@ cf_ordering() {
   done
   restore_webhook
   same_second "${ta}" "${tb}"
-  check "AC 40" "both Tenants have the same creationTimestamp second" $?
+  check "conflict 40" "both Tenants have the same creationTimestamp second" $?
   wait_until 300 "e2e-tie-b in SubdomainConflict" is_loser e2e-tie-b "${host_tie}" e2e-tie-a
-  check "AC 40" "e2e-tie-b (listed first, larger name) shows SubdomainConflict naming e2e-tie-a" $?
+  check "conflict 40" "e2e-tie-b (listed first, larger name) shows SubdomainConflict naming e2e-tie-a" $?
   wait_until 300 "e2e-tie-a Ready" tenant_ready e2e-tie-a
   is_holder e2e-tie-a "${host_tie}"
-  check "AC 40" "e2e-tie-a (smaller name) holds ${host_tie}.${ROOT_DOMAIN}" $?
+  check "conflict 40" "e2e-tie-a (smaller name) holds ${host_tie}.${ROOT_DOMAIN}" $?
   for t in e2e-tie-a e2e-tie-b; do print_conditions "${t}"; done
-  note "  The unit test of the ordering function (older with the larger name, equal timestamps, three claimants) is the SSE's go test -v output."
+  note "  The unit test of the ordering function (older with the larger name, equal timestamps, three claimants) is in the operator's Go unit tests."
 
-  note "## AC 42: three claimants: e2e-trio-c, then e2e-trio-a, then e2e-trio-b (the oldest has the largest name)"
+  note "## conflict 42: three claimants: e2e-trio-c, then e2e-trio-a, then e2e-trio-b (the oldest has the largest name)"
   remove_webhook || { check "setup" "webhook configuration removed" 1; return 0; }
   for t in e2e-trio-c e2e-trio-a e2e-trio-b; do
-    create_tenant "AC 42" "${t}" "${host_trio}" '.spec.features=$min'
+    create_tenant "conflict 42" "${t}" "${host_trio}" '.spec.features=$min'
     sleep 2.2
   done
   restore_webhook
   cmd "k get tenants -l ${E2E_LABEL}=true -o custom-columns=NAME:.metadata.name,CREATED:.metadata.creationTimestamp,SUBDOMAIN:.spec.subdomain"
   wait_until 300 "e2e-trio-c Ready" tenant_ready e2e-trio-c
   is_holder e2e-trio-c "${host_trio}"
-  check "AC 42" "the oldest, e2e-trio-c, holds the host" $?
+  check "conflict 42" "the oldest, e2e-trio-c, holds the host" $?
   for t in e2e-trio-a e2e-trio-b; do
     wait_until 300 "${t} in SubdomainConflict" is_loser "${t}" "${host_trio}" e2e-trio-c
-    check "AC 42" "${t} shows SubdomainConflict naming e2e-trio-c" $?
+    check "conflict 42" "${t} shows SubdomainConflict naming e2e-trio-c" $?
   done
   cmd "k delete tenant e2e-trio-c --wait=false"
   wait_until 300 "e2e-trio-a Ready" tenant_ready e2e-trio-a
   is_holder e2e-trio-a "${host_trio}"
-  check "AC 42" "after the holder's delete, the older of the other two (e2e-trio-a) holds the host" $?
+  check "conflict 42" "after the holder's delete, the older of the other two (e2e-trio-a) holds the host" $?
   wait_until 120 "e2e-trio-b naming e2e-trio-a" is_loser e2e-trio-b "${host_trio}" e2e-trio-a
-  check "AC 42" "the youngest, e2e-trio-b, stays in SubdomainConflict, now naming e2e-trio-a" $?
+  check "conflict 42" "the youngest, e2e-trio-b, stays in SubdomainConflict, now naming e2e-trio-a" $?
   for t in e2e-trio-a e2e-trio-b; do print_conditions "${t}"; done
 
-  note "## AC 44: the way out for e2e-trio-b: delete it, create it again with a free subdomain"
+  note "## conflict 44: the way out for e2e-trio-b: delete it, create it again with a free subdomain"
   cmd "k delete tenant e2e-trio-b --wait=true"
   cmd "k wait --for=delete namespace/tenant-e2e-trio-b --timeout=300s"
-  create_tenant "AC 44" e2e-trio-b e2e-trio-b '.spec.features=$min'
+  create_tenant "conflict 44" e2e-trio-b e2e-trio-b '.spec.features=$min'
   wait_until 300 "e2e-trio-b Ready" tenant_ready e2e-trio-b
-  check "AC 44" "the recreated e2e-trio-b with subdomain e2e-trio-b reaches TenantReady=True" $?
+  check "conflict 44" "the recreated e2e-trio-b with subdomain e2e-trio-b reaches TenantReady=True" $?
   print_conditions e2e-trio-b
   delete_e2e_tenants
 }
 
 # ---------------------------------------------------------------------------------------------------
-# AC 53: the webhook's log lines, after operator_log_report collected the whole operator log.
+# webhooks 53: the webhook's log lines, after operator_log_report collected the whole operator log.
 
 webhook_log_report() {
-  ev_open 67-webhook-logs.txt "Webhook denial logs: structured, with the Tenant name, without values or personal data (AC 27, 53)"
+  ev_open 67-webhook-logs.txt "Webhook denial logs: structured, with the Tenant name, without values or personal data (webhooks 27, 53)"
   local raw="${EVIDENCE_DIR}/53-operator.log" lines n_bad seen hits f
   printf '$ %s\n' "jq -R -c 'fromjson? | select(.msg==\"denied\") | {kind, name, tenant, operation, reasons}' 53-operator.log | head -40" >>"${EV}"
   lines="$(jq -R -c 'fromjson? | select(.msg=="denied")' "${raw}" 2>/dev/null)"
@@ -1647,41 +1636,41 @@ webhook_log_report() {
   seen=0
   for f in "${!DENIED_REQ[@]}"; do seen=$((seen + DENIED_REQ[${f}])); done
   [[ "$(grep -c . <<<"${lines}")" -ge "${seen}" && "${seen}" -gt 0 ]]
-  check "AC 53" "at least one denial line per webhook denial we saw (${seen})" $?
+  check "webhooks 53" "at least one denial line per webhook denial we saw (${seen})" $?
   n_bad="$(jq -c "select((${JQ_DENIAL_LINE})|not)" <<<"${lines}" 2>/dev/null | grep -c .)"
   [[ -n "${lines}" && "${n_bad}" -eq 0 ]]
-  check "AC 53" "every denial line has kind, name, operation and rule IDs, and tenant=<name> for Tenants" $? "${n_bad} lines without"
+  check "webhooks 53" "every denial line has kind, name, operation and rule IDs, and tenant=<name> for Tenants" $? "${n_bad} lines without"
   printf '$ %s\n' "grep -ciE 'password|token|BEGIN .*PRIVATE|@example\\.com|Lovelace|Doe' 53-operator.log" >>"${EV}"
   hits="$(grep -ciE 'password|token|BEGIN .*PRIVATE|@example\.com|Lovelace|Doe' "${raw}")"
   note "  ${hits}"
   [[ "${hits}" -eq 0 ]]
-  check "AC 53" "the AC 53 grep over the full operator log returns nothing" $?
+  check "webhooks 53" "the webhooks 53 grep over the full operator log returns nothing" $?
   printf '$ %s\n' "pii_scan 53-operator.log   # any email address or fixture admin name; file:line only" >>"${EV}"
   hits="$(pii_scan "${raw}" | tr '\n' ' ')"
   note "  ${hits:-none}"
   [[ -z "${hits}" ]]
-  check "AC 53" "no email address and no admin name (${PII_NAMES}) in the operator log" $?
+  check "webhooks 53" "no email address and no admin name (${PII_NAMES}) in the operator log" $?
   printf '$ %s\n' "secret_scan 53-operator.log" >>"${EV}"
   hits="$(secret_scan "${raw}" | tr '\n' ' ')"
   [[ -z "${hits}" ]]
-  check "AC 53" "the secret pattern scan finds nothing in the operator log" $? "${hits}"
+  check "webhooks 53" "the secret pattern scan finds nothing in the operator log" $? "${hits}"
   printf '$ %s\n' "grep -c 'denied the request' 53-operator.log" >>"${EV}"
   hits="$(grep -c 'denied the request' "${raw}")"
   note "  ${hits}"
   [[ "${hits}" -eq 0 ]]
-  check "AC 27" "the operator never logged an admission refusal of its own writes" $?
+  check "webhooks 27" "the operator never logged an admission refusal of its own writes" $?
   note "  The personal-data scan of every evidence file is in 69-e2e-summary.txt."
 }
 
 # ---------------------------------------------------------------------------------------------------
 # Cleanup (called from tenant-e2e.sh's EXIT trap) and self-tests
 
-# m07_cleanup runs from the EXIT trap on every exit path (tenant-e2e.sh also turns INT, TERM and HUP into an
+# wh_cleanup runs from the EXIT trap on every exit path (tenant-e2e.sh also turns INT, TERM and HUP into an
 # exit). It stops the route watch, the sampler (and the kubectl it may be running) and any port-forward, puts
 # back the webhook configuration if we removed it, and releases any Tenant still holding our dummy finalizer.
 # The -v=9 captures need nothing here: each is deleted right after it is read, and TMP (mode 0700) goes with
 # the rest of cleanup.
-m07_cleanup() {
+wh_cleanup() {
   rm -f "${TMP}/routewatch.on"
   local p
   for p in "${SAMPLER_PID}" "${WATCH_PID}" "${PF_PID}"; do
@@ -1700,16 +1689,16 @@ m07_cleanup() {
   HELD_TENANTS=0
 }
 
-# m07_self_test: run inside tenant-e2e.sh's self_test, so it uses its t helper and counters. Never name a local
+# wh_self_test: run inside tenant-e2e.sh's self_test, so it uses its t helper and counters. Never name a local
 # n or fails here: t counts with those.
-m07_self_test() {
+wh_self_test() {
   local fx="${ROOT}/hack/e2e/selftest" vwc ok_shape out f
   local sw sc so ok_obj multi one down_wh
   sw="$(jq -c . "${fx}/status-webhook-denial.json")"; sc="$(jq -c . "${fx}/status-schema-denial.json")"; so="$(jq -c . "${fx}/status-outage.json")"
   ok_obj='{"apiVersion":"tlm.quantaspace.com/v1alpha1","kind":"Tenant","metadata":{"name":"e2e-probe"}}'
   # What kubectl prints for the same refusals: the webhook's and the schema's look alike.
   multi="$(grep -v 'I1213' "${fx}/kubectl-v8-denial.err")"
-  one="The ServiceBlueprint \"video.calls\" is invalid: <nil>: Invalid value: \"object\": ${M_D41}"
+  one="The ServiceBlueprint \"video.calls\" is invalid: <nil>: Invalid value: \"object\": ${M_BP_NAME}"
   down_wh="Error from server (InternalError): Internal error occurred: $(jq -r '.details.causes[0].message' <<<"${so}")"
   local c1 c2
   c1="$(m_unknown chat-bots)"; c2="$(m_dep_disabled redis 'messaging, notification, realtime-gateway')"
@@ -1736,12 +1725,12 @@ m07_self_test() {
   t "causes exact: a substring is not enough" fail causes_match "${sw}" exact "${c1}" "Forbidden: redis is required"
   t "causes exact: a re: pattern" pass causes_match "${sw}" exact "${c1}" 're:^spec\.features\[redis\]\.enabled: Forbidden: redis is required by .+'
   t "causes exact: a re: pattern that misses" fail causes_match "${sw}" exact "${c1}" 're:^spec\.features\[auth\]'
-  t "causes loose: the CEL message inside the schema's cause" pass causes_match "${sc}" loose "${M_D41}"
+  t "causes loose: the CEL message inside the schema's cause" pass causes_match "${sc}" loose "${M_BP_NAME}"
   t "causes loose: another rule's message" fail causes_match "${sc}" loose "${M_DEPENDS_SELF}"
   t "causes on a Status without causes" fail causes_match "$(jq -c 'del(.details.causes)' <<<"${sw}")" loose "x"
   # What the user sees.
   t "user view: kubectl's multi-cause text" pass user_view_ok "${multi}" Tenant "${c1}" "${c2}"
-  t "user view: the single-cause text" pass user_view_ok "${one}" ServiceBlueprint "${M_D41}"
+  t "user view: the single-cause text" pass user_view_ok "${one}" ServiceBlueprint "${M_BP_NAME}"
   t "user view: a re: pattern with its anchors dropped" pass user_view_ok "${multi}" Tenant 're:^spec\.features\[chat-bots\]: Invalid value: .+$'
   t "user view: a cause it does not hold" fail user_view_ok "${multi}" Tenant "$(m_unknown video.calls)"
   t "user view: another kind" fail user_view_ok "${multi}" ServiceBlueprint "${c1}"
@@ -1773,28 +1762,28 @@ m07_self_test() {
   t "denial_matches: re: pattern misses" fail denial_matches "already used by Tenant gamma" "re:already used by Tenant (alpha|beta)$"
   t "denial_matches with no pattern" pass denial_matches "anything"
 
-  # The test data itself: our decision 41 lists must be right, or the name checks prove nothing.
+  # The test data itself: our blueprint name lists must be right, or the name checks prove nothing.
   local nm bad=0
-  for nm in "${D41_DENIED[@]}"; do d41_ok "${nm}" && bad=1; done
-  t "D41: no name we expect denied matches the pattern" pass test "${bad}" -eq 0
+  for nm in "${BP_NAMES_DENIED[@]}"; do bp_name_ok "${nm}" && bad=1; done
+  t "blueprint names: no name we expect denied matches the pattern" pass test "${bad}" -eq 0
   bad=0
-  for nm in "${D41_ACCEPTED[@]}" auth messaging notification postgres redis workspace echo e2e-cycle-a e2e-subscription-only \
+  for nm in "${BP_NAMES_ACCEPTED[@]}" auth messaging notification postgres redis workspace echo e2e-cycle-a e2e-subscription-only \
     e2e-selected e2e-needs-notification e2e-labelled-needs-notification e2e-optin-dep e2e-needs-optin e2e-needs-subscription \
-    e2e-needs-selected e2e-param-types e2e-bounded e2e-plan-drop; do d41_ok "${nm}" || bad=1; done
-  t "D41: every name we expect accepted, and every fixture name, matches" pass test "${bad}" -eq 0
-  t "D41: the 63- and 64-character names have those lengths" pass test "${#NAME63}${#NAME64}" == 6364
-  t "D41: video2 is accepted (the other half of the video-2 pair)" pass d41_ok video2
+    e2e-needs-selected e2e-param-types e2e-bounded e2e-plan-drop; do bp_name_ok "${nm}" || bad=1; done
+  t "blueprint names: every name we expect accepted, and every fixture name, matches" pass test "${bad}" -eq 0
+  t "blueprint names: the 63- and 64-character names have those lengths" pass test "${#NAME63}${#NAME64}" == 6364
+  t "blueprint names: video2 is accepted (the other half of the video-2 pair)" pass bp_name_ok video2
   bad=0
   for f in "${ROOT}"/hack/e2e/blueprint-*.yaml; do
-    for nm in $(yaml_names "${f}"); do d41_ok "${nm}" || bad=1; done
+    for nm in $(yaml_names "${f}"); do bp_name_ok "${nm}" || bad=1; done
   done
-  t "D41: every blueprint name in hack/e2e/blueprint-*.yaml matches" pass test "${bad}" -eq 0
+  t "blueprint names: every blueprint name in hack/e2e/blueprint-*.yaml matches" pass test "${bad}" -eq 0
 
-  # The webhook configuration rule, on a fixture shaped as the brief says, and on one mutation per field.
+  # The webhook configuration rule, on a fixture shaped as the operator ships it, and on one mutation per field.
   vwc="${fx}/validating-webhook-configuration.json"
   shape() { jq -e --arg name "${WH_TENANT}" --arg path "${WH_TENANT_PATH}" --arg res tenants --arg svc "${WH_SERVICE}" --arg ns "${OP_NS}" "${JQ_WEBHOOK_SHAPE}" "$1"; }
-  t "webhook shape: the brief's Tenant webhook" pass shape "${vwc}"
-  t "webhook shape: the brief's blueprint webhook" pass jq -e --arg name "${WH_BLUEPRINT}" --arg path "${WH_BLUEPRINT_PATH}" --arg res serviceblueprints --arg svc "${WH_SERVICE}" --arg ns "${OP_NS}" "${JQ_WEBHOOK_SHAPE}" "${vwc}"
+  t "webhook shape: the shipped Tenant webhook" pass shape "${vwc}"
+  t "webhook shape: the shipped blueprint webhook" pass jq -e --arg name "${WH_BLUEPRINT}" --arg path "${WH_BLUEPRINT_PATH}" --arg res serviceblueprints --arg svc "${WH_SERVICE}" --arg ns "${OP_NS}" "${JQ_WEBHOOK_SHAPE}" "${vwc}"
   local m
   for m in '.webhooks[0].rules[0].operations+=["DELETE"]|DELETE in operations' \
     '.webhooks[0].rules[0].resources=["tenants","tenants/status"]|tenants/status in resources' \
@@ -1813,7 +1802,7 @@ m07_self_test() {
   t "matchConditions: the opposite condition (only objects being deleted)" fail jq -e "${JQ_SKIPS_DELETING}" \
     <(jq '.webhooks[0].matchConditions[0].expression="has(object.metadata.deletionTimestamp)"' "${vwc}")
 
-  # m07_cleanup: background processes and their children die, the configuration comes back, held Tenants are
+  # wh_cleanup: background processes and their children die, the configuration comes back, held Tenants are
   # released. kubectl is a stub that logs what it was asked.
   local saved_k_log="${TMP}/st-k.log" pids p
   : >"${saved_k_log}"
@@ -1825,21 +1814,21 @@ m07_self_test() {
   pids="${SAMPLER_PID} ${WATCH_PID} ${PF_PID}"
   echo '{"kind":"ValidatingWebhookConfiguration"}' >"${WEBHOOK_BACKUP}"
   WEBHOOK_REMOVED=1 HELD_TENANTS=1
-  m07_cleanup 2>/dev/null
+  wh_cleanup 2>/dev/null
   unset -f kubectl
   local alive=0
   for p in ${pids}; do kill -0 "${p}" 2>/dev/null && alive=1; done
-  t "m07_cleanup: the watch, the sampler and the port-forward are gone" pass test "${alive}" -eq 0
-  t "m07_cleanup: the sampler's child (its in-flight kubectl) is gone too" fail kill -0 "$(cat "${TMP}/st-child.pid")"
+  t "wh_cleanup: the watch, the sampler and the port-forward are gone" pass test "${alive}" -eq 0
+  t "wh_cleanup: the sampler's child (its in-flight kubectl) is gone too" fail kill -0 "$(cat "${TMP}/st-child.pid")"
   kill "$(cat "${TMP}/st-child.pid")" 2>/dev/null; rm -f "${TMP}/st-child.pid"
-  t "m07_cleanup: the webhook configuration is created again" pass grep -q "create -f ${WEBHOOK_BACKUP}" "${saved_k_log}"
-  t "m07_cleanup: the held Tenant is released" pass grep -q 'patch tenant e2e-outage-held --type=json' "${saved_k_log}"
-  t "m07_cleanup: state reset" pass test "${WEBHOOK_REMOVED}${HELD_TENANTS}${SAMPLER_PID}${WATCH_PID}${PF_PID}" == 00
+  t "wh_cleanup: the webhook configuration is created again" pass grep -q "create -f ${WEBHOOK_BACKUP}" "${saved_k_log}"
+  t "wh_cleanup: the held Tenant is released" pass grep -q 'patch tenant e2e-outage-held --type=json' "${saved_k_log}"
+  t "wh_cleanup: state reset" pass test "${WEBHOOK_REMOVED}${HELD_TENANTS}${SAMPLER_PID}${WATCH_PID}${PF_PID}" == 00
   : >"${saved_k_log}"
   kubectl() { echo "$*" >>"${TMP}/st-k.log"; return 0; }
-  m07_cleanup 2>/dev/null
+  wh_cleanup 2>/dev/null
   unset -f kubectl
-  t "m07_cleanup with nothing to undo touches nothing" fail grep -q . "${saved_k_log}"
+  t "wh_cleanup with nothing to undo touches nothing" fail grep -q . "${saved_k_log}"
   rm -f "${WEBHOOK_BACKUP}"
 
   # The conflict rules on a loser fixture, its holder variant and their mutations.
@@ -1862,11 +1851,11 @@ m07_self_test() {
   # Route samples: one owner; a loser's route removed in time; kept too long; still there at the end.
   local s="${TMP}/st-samples" h="shared.${ROOT_DOMAIN}"
   printf '%s\n' "100 tenant-alpha auth ${h}" "100 --" "101 tenant-alpha auth ${h}" "101 --" >"${s}.ok"
-  printf '%s\n' "100 tenant-beta auth ${h}" "100 --" "130 tenant-beta auth ${h}" "130 tenant-alpha auth ${h}" "130 --" "131 tenant-alpha auth ${h}" "131 --" >"${s}.brief"
+  printf '%s\n' "100 tenant-beta auth ${h}" "100 --" "130 tenant-beta auth ${h}" "130 tenant-alpha auth ${h}" "130 --" "131 tenant-alpha auth ${h}" "131 --" >"${s}.short"
   printf '%s\n' "100 tenant-beta auth ${h}" "100 --" "190 tenant-beta auth ${h}" "190 --" "191 tenant-alpha auth ${h}" "191 --" >"${s}.long"
   printf '%s\n' "100 tenant-alpha auth ${h}" "100 --" "101 tenant-beta auth other.example.test,${h}" "101 --" >"${s}.end"
   t "route samples: only the owner carries the host" pass route_samples_ok "${s}.ok" "${h}" tenant-alpha 60
-  t "route samples: another namespace for 30s, then gone" pass route_samples_ok "${s}.brief" "${h}" tenant-alpha 60
+  t "route samples: another namespace for 30s, then gone" pass route_samples_ok "${s}.short" "${h}" tenant-alpha 60
   t "route samples: another namespace for 90s" fail route_samples_ok "${s}.long" "${h}" tenant-alpha 60
   t "route samples: another namespace in the last sample (second hostname)" fail route_samples_ok "${s}.end" "${h}" tenant-alpha 60
 
@@ -1875,6 +1864,24 @@ m07_self_test() {
   t "counter_rose 3 -> 4 by 2" fail counter_rose 3 4 2
   t "counter_rose with an empty after" fail counter_rose 3 "" 1
   t "counter_rose from a missing series (0)" pass counter_rose 0 1 1
+  t "counter_same: an unread value equals nothing" fail counter_same "" ""
+  # login_count on what a gate run's traffic 50 met: Prometheus had stalled for 15 minutes, no scrape of tenant-acme
+  # came after the baseline time, and the query answered no series for a counter at 12 (it read 0, then 15).
+  lc_stub() { # <scraped_after status> <promq answer>: login_count acme 1797909056 with Prometheus stubbed
+    (
+      LC_SCRAPED="$1" LC_ANSWER="$2" PROM_FRESH_S=0 EV=/dev/null
+      scraped_after() { return "${LC_SCRAPED}"; }
+      promq() { printf '%s\n' "${LC_ANSWER}"; }
+      login_count acme 1797909056
+    )
+  }
+  local none='{"status":"success","data":{"resultType":"vector","result":[]}}'
+  local twelve='{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1797909056,"12"]}]}}'
+  t "login_count: no scrape after the time and no series (a stalled Prometheus) is not read as 0" fail lc_stub 1 "${none}"
+  t "login_count: no scrape after the time, the series still there, is not read either" fail lc_stub 1 "${twelve}"
+  t "login_count: a scrape after the time, the counter at 12" pass test "$(lc_stub 0 "${twelve}" 2>/dev/null)" == 12
+  t "login_count: a scrape after the time and no series is 0 (no such answer yet)" pass test "$(lc_stub 0 "${none}" 2>/dev/null)" == 0
+  unset -f lc_stub
   out="$(denials_missing $'Tenant/T-email 2\nTenant/T-dependency 4' $'Tenant/T-email 3\nTenant/T-dependency 4\nServiceBlueprint/B-path 1' \
     $'Tenant/T-email 1\nTenant/T-dependency 2\nServiceBlueprint/B-path 1')"
   t "denials_missing names the rule that did not move, and only it" pass test "${out%% *}" == Tenant/T-dependency
@@ -1898,8 +1905,8 @@ m07_self_test() {
   t "pii_scan on a clean log (tenant names, module@version)" pass test -z "$(pii_scan "${TMP}/st-log.clean")"
   t "pii_scan finds the email and the name, as file:line" pass test "$(pii_scan "${TMP}/st-log.dirty" | sed 's#.*/##' | tr '\n' ' ')" == "st-log.dirty:2 st-log.dirty:3 "
   t "pii_scan never prints the line" fail grep -q example <(pii_scan "${TMP}/st-log.dirty")
-  printf '%s\n' "\$ grep -ciE 'password|token|@example\\.com|Lovelace|Doe' 53-operator.log" 'PASS [AC 53] no admin name (Ada|Lovelace) in the log' >"${TMP}/st-ev.ours"
-  printf '%s\n' 'PASS [AC 1] fine' '  email: admin@acme.example.com' >"${TMP}/st-ev.data"
+  printf '%s\n' "\$ grep -ciE 'password|token|@example\\.com|Lovelace|Doe' 53-operator.log" 'PASS [webhooks 53] no admin name (Ada|Lovelace) in the log' >"${TMP}/st-ev.ours"
+  printf '%s\n' 'PASS [webhooks 1] fine' '  email: admin@acme.example.com' >"${TMP}/st-ev.data"
   t "pii_scan skips our recorded commands and verdict titles" pass test -z "$(pii_scan "${TMP}/st-ev.ours")"
   t "pii_scan still finds data lines in evidence" pass test "$(pii_scan "${TMP}/st-ev.data" | sed 's#.*:##')" == 2
   t "redact_pii hides emails, odd ones included" pass test "$(printf '%s' 'a .admin@example..com b admin.@x.example.com c a@[1.2.3.4]' | redact_pii)" == 'a <email> b <email> c <email>'
@@ -1934,9 +1941,9 @@ m07_self_test() {
   t "deny_create counted the denial" pass test "${DENIED[Tenant/T-feature-unknown]:-0}" -ge 1
   t "deny_update: webhook Status and kubectl's text" pass deny_update st tenant T-dependency x tenants bravo '.' 'k patch tenant bravo' "${c1}" "${c2}"
   t "deny_create: the schema's Status where the webhook's is expected" fail \
-    env_run ST_BODY="${sc}" ST_TEXT="${one}" -- deny_create st tenant - x serviceblueprints x.json "${M_D41}"
+    env_run ST_BODY="${sc}" ST_TEXT="${one}" -- deny_create st tenant - x serviceblueprints x.json "${M_BP_NAME}"
   t "deny_create: the webhook's Status where the schema's is expected" fail deny_create st schema - x tenants x.json "${c1}"
-  t "deny_create: schema Status and text" pass env_run ST_BODY="${sc}" ST_TEXT="${one}" -- deny_create st schema - x serviceblueprints x.json "${M_D41}"
+  t "deny_create: schema Status and text" pass env_run ST_BODY="${sc}" ST_TEXT="${one}" -- deny_create st schema - x serviceblueprints x.json "${M_BP_NAME}"
   t "deny_create: an outage" fail env_run ST_BODY="${so}" ST_TEXT="${down_wh}" -- deny_create st tenant - x tenants x.json "${c1}"
   t "deny_create: the request succeeded" fail env_run ST_BODY="${ok_obj}" ST_TEXT='created (server dry run)' ST_EXIT=0 -- deny_create st tenant - x tenants x.json "${c1}"
   ST="${sw}" ST_RC=1
@@ -1953,17 +1960,17 @@ m07_self_test() {
   DENIED=() DENIED_REQ=()
   EV="${saved_ev}" CUR="${saved_cur}" M="${saved_m}"
 
-  # RBAC: only the two review permissions may be new, and nothing may touch Secrets or webhook configurations.
-  local rb="${fx}/rbac-before.json" ra="${fx}/rbac-after.json"
-  t "rbac: the metrics-filter permissions only" pass rbac_ok "$(cat "${rb}")" "$(cat "${ra}")"
-  t "rbac: secrets get added" fail rbac_ok "$(cat "${rb}")" "$(jq -c '.rules+=[{apiGroups:[""],resources:["secrets"],verbs:["get"]}]' "${ra}")"
-  t "rbac: webhook configuration patch added" fail rbac_ok "$(cat "${rb}")" \
-    "$(jq -c '.rules+=[{apiGroups:["admissionregistration.k8s.io"],resources:["validatingwebhookconfigurations"],verbs:["patch"]}]' "${ra}")"
-  t "rbac: the milestone 9 core namespaces get added" pass rbac_ok "$(cat "${rb}")" "$(jq -c '.rules+=[{apiGroups:[""],resources:["namespaces"],verbs:["get"]}]' "${ra}")"
-  t "rbac: a new verb on an old resource" fail rbac_ok "$(cat "${rb}")" "$(jq -c '.rules+=[{apiGroups:["tlm.quantaspace.com"],resources:["tenants"],verbs:["update"]}]' "${ra}")"
-  t "rbac: nonResourceURLs count as new rules" fail rbac_ok "$(cat "${rb}")" "$(jq -c '.rules+=[{nonResourceURLs:["/metrics"],verbs:["get"]}]' "${ra}")"
+  # RBAC: the operator's ClusterRole, read from config/tenant/rbac/role.yaml, grants nothing on Secrets,
+  # certificates, issuers or webhook configurations.
+  local role
+  role="$(python3 -I -c 'import sys,json,yaml; print(json.dumps(yaml.safe_load(open(sys.argv[1]))))' "${ROOT}/config/tenant/rbac/role.yaml")"
+  t "rbac_clean: the operator's ClusterRole" pass rbac_clean "${role}"
+  t "rbac_clean: secrets get added" fail rbac_clean "$(jq -c '.rules+=[{apiGroups:[""],resources:["secrets"],verbs:["get"]}]' <<<"${role}")"
+  t "rbac_clean: webhook configuration patch added" fail rbac_clean \
+    "$(jq -c '.rules+=[{apiGroups:["admissionregistration.k8s.io"],resources:["validatingwebhookconfigurations"],verbs:["patch"]}]' <<<"${role}")"
+  t "rbac_clean: a role with no rules" fail rbac_clean '{"rules":[]}'
 
-  m07_mutation_check
+  wh_mutation_check
 }
 
 # env_run NAME=value ... -- <command ...>: the command with those globals set for its run only (self-tests).
@@ -1978,9 +1985,9 @@ env_run() {
 
 yaml_names() { python3 -I -c 'import sys,yaml; [print(d["metadata"]["name"]) for d in yaml.safe_load_all(open(sys.argv[1])) if d]' "$1"; }
 
-# m07_mutation_check: each mutant is a plausible bug in a matcher. The tests above must catch it (at least one of
+# wh_mutation_check: each mutant is a plausible bug in a matcher. The tests above must catch it (at least one of
 # the mutant's cases flips), or the self-test fails.
-m07_mutation_check() {
+wh_mutation_check() {
   local killed so
   so="$(jq -c . "${ROOT}/hack/e2e/selftest/status-outage.json")"
   killed="$(

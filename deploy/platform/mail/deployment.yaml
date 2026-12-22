@@ -1,4 +1,4 @@
-# Mailpit catches every tenant's mail and delivers nothing onward: no relay or forwarding flag is set (decision 44).
+# Mailpit catches every tenant's mail and delivers nothing onward: no relay or forwarding flag is set.
 # We pass settings as flags, not MP_* variables, because the pinned version's --help lists the flags.
 # v1.34.0 is the newest release at least two weeks old when we pinned it (published 2026-11-17).
 apiVersion: apps/v1
@@ -40,7 +40,7 @@ spec:
             - --max=500
             - --disable-version-check
             - --smtp-disable-rdns
-            # Errors only, so the log never names a sender or recipient (AC 46).
+            # Errors only, so the log never names a sender or recipient.
             - --quiet
           ports:
             - name: smtp

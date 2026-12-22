@@ -50,7 +50,7 @@ func installLateCRD(file string) {
 	Expect(err).NotTo(HaveOccurred())
 }
 
-var _ = Describe("late CRD install (milestone 10)", func() {
+var _ = Describe("late CRD install", func() {
 	It("creates the child of a blueprint whose target CRD is installed after the manager started, with no restart", func() {
 		tenant := unique("t")
 		ns := tenantNamespace(tenant)

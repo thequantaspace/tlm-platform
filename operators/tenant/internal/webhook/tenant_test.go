@@ -187,24 +187,24 @@ var _ = Describe("Tenant webhook", func() {
 
 		It("denies disabling a dependency an applicable blueprint needs", func() {
 			expectTenantDeniedEverywhere(newTenant(free, nil, nil), setFeatures(features{nAlpha: off()}),
-				"spec.features[alpha].enabled: Forbidden: alpha is required by needy, which applies to this Tenant (ADR 0001 decision 4)")
+				"spec.features[alpha].enabled: Forbidden: alpha is required by needy, which applies to this Tenant")
 		})
 
 		It("denies a plan change, and a label, that make a dependent apply", func() {
 			stored := newTenant(free, features{"basis": off()}, nil)
 			createTenant(stored)
 			expectDenied(k8sClient.Patch(ctx, stored.DeepCopy(), client.RawPatch(types.MergePatchType, []byte(`{"spec":{"plan":"subscription"}}`))),
-				tenantWebhook, "spec.features[basis].enabled: Forbidden: basis is required by later, which applies to this Tenant (ADR 0001 decision 4)")
+				tenantWebhook, "spec.features[basis].enabled: Forbidden: basis is required by later, which applies to this Tenant")
 			expectDenied(k8sClient.Patch(ctx, stored.DeepCopy(), client.RawPatch(types.MergePatchType,
 				[]byte(`{"metadata":{"labels":{"`+tierLabel+`":"true"}}}`))),
-				tenantWebhook, "spec.features[basis].enabled: Forbidden: basis is required by labeled, which applies to this Tenant (ADR 0001 decision 4)")
+				tenantWebhook, "spec.features[basis].enabled: Forbidden: basis is required by labeled, which applies to this Tenant")
 			got := getTenant(stored.Name)
 			Expect(got.Spec.Plan).To(Equal(free))
 			Expect(got.Labels).NotTo(HaveKey(tierLabel))
 		})
 	})
 
-	// The causes ADR 0001 decision 43 adds to decision 4: each would leave the dependent
+	// The causes beyond Disabled: each would leave the dependent
 	// DependencyNotApplicable for good.
 	Context("T-dependency causes beyond Disabled", func() {
 		setLabels := func(l map[string]string) func(*tlmv1alpha1.Tenant) {

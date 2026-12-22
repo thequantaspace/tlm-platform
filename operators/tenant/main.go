@@ -46,7 +46,7 @@ import (
 // +kubebuilder:rbac:groups=authentication.k8s.io,resources=tokenreviews,verbs=create
 // +kubebuilder:rbac:groups=authorization.k8s.io,resources=subjectaccessreviews,verbs=create
 
-// tlsOptions apply to the webhook and metrics servers: TLS 1.3 (ADR 0001 decision 24), and HTTP/1.1
+// tlsOptions apply to the webhook and metrics servers: TLS 1.3, and HTTP/1.1
 // only, which keeps them clear of the HTTP/2 stream-reset CVEs.
 func tlsOptions() []func(*tls.Config) {
 	return []func(*tls.Config){func(c *tls.Config) {

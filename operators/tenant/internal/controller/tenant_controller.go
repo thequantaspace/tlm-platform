@@ -433,7 +433,7 @@ func (rn *run) service(ctx context.Context, name string, nsReady bool) readiness
 		waiting = rn.waitingFor(bp)
 	}
 	// Generated Secrets come before the child that reads them, and also reach a child that already
-	// exists, so a cluster upgraded from an earlier milestone gets them without a spec change.
+	// exists, so a cluster upgraded from an earlier release gets them without a spec change.
 	if nsReady && (found || len(waiting) == 0) {
 		if res, stop := rn.ensureSecrets(ctx, name); stop {
 			rn.children[name] = found

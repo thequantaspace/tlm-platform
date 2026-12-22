@@ -164,9 +164,9 @@ var _ = Describe("Tenant validation", func() {
 })
 
 const tenantNameMessage = "metadata.name must be a DNS label of at most 56 characters, " +
-	"so that tenant-<name> is a namespace name (ADR 0001 decision 10)"
+	"so that tenant-<name> is a namespace name"
 
-var _ = Describe("Tenant schema rules (milestone 7)", func() {
+var _ = Describe("Tenant schema rules", func() {
 	It("accepts a 56-character name", func() {
 		expectValid(tenantWithName(strings.Repeat("a", 56)))
 	})

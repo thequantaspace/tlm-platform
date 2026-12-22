@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 // Package config loads the tenant operator's configuration file: the root domain, the plan table
-// (ADR 0001 decision 6) and the kinds whose Ready condition counts for readiness (decision 34).
+// and the kinds whose Ready condition counts for readiness.
 package config
 
 import (

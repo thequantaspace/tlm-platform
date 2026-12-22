@@ -215,7 +215,7 @@ func (r *Reconciler) deleteOwned(ctx context.Context, t *tlmv1alpha1.Tenant, gvk
 	return nil
 }
 
-// subdomainHolder returns the Tenant that holds t's subdomain (ADR 0001 decision 42). We read t
+// subdomainHolder returns the Tenant that holds t's subdomain. We read t
 // live, so it replaces any cached copy of itself; the cache may not have it yet.
 func (r *Reconciler) subdomainHolder(ctx context.Context, t *tlmv1alpha1.Tenant) (string, error) {
 	list := &tlmv1alpha1.TenantList{}

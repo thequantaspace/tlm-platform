@@ -155,7 +155,7 @@ func readyTenant(tenant string) string {
 	return bp.Name
 }
 
-var _ = Describe("Tenant finalizer (milestone 9)", func() {
+var _ = Describe("Tenant finalizer", func() {
 	var tenant, ns string
 	BeforeEach(func() {
 		tenant = unique("fin")
@@ -183,7 +183,7 @@ var _ = Describe("Tenant finalizer (milestone 9)", func() {
 			Eventually(func() bool { return getTenant(tenant).Status.ObservedGeneration == getTenant(tenant).Generation }, timeout, interval).Should(BeTrue())
 			time.Sleep(time.Second)
 
-			By("removing it, as a Tenant from before milestone 9 lacks it")
+			By("removing it, as a Tenant from an older release lacks it")
 			t := getTenant(tenant)
 			patch := client.MergeFromWithOptions(t.DeepCopy(), client.MergeFromWithOptimisticLock{})
 			t.Finalizers = nil

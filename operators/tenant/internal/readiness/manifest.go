@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package readiness decides whether a blueprint's child CR is ready (ADR 0001 decision 34): its
+// Package readiness decides whether a blueprint's child CR is ready: its
 // readiness condition is True, it isn't Irreconcilable, and every workload of its Helm release has
 // rolled out. The release's objects come from the child's status.deployedRelease.manifest.
 package readiness

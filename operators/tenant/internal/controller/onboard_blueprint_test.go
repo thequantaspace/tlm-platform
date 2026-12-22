@@ -47,8 +47,8 @@ func routeNames(ns string) []string {
 	return names
 }
 
-// The envtest twin of the demo's "register search" step.
-var _ = Describe("onboarding a blueprint onto a Ready tenant (milestone 10)", func() {
+// The envtest twin of the walkthrough's "register search" step.
+var _ = Describe("onboarding a blueprint onto a Ready tenant", func() {
 	It("onboards a routed blueprint with a dependency onto a Ready tenant and changes nothing else", func() {
 		tenant := unique("t")
 		ns := tenantNamespace(tenant)

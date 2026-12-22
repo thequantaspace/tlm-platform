@@ -32,7 +32,7 @@ import (
 )
 
 // These cases build subdomain conflicts the webhook would refuse; this suite runs without it, as a
-// cluster does while the webhook is down (ADR 0001 decision 42).
+// cluster does while the webhook is down.
 var _ = Describe("subdomain owner rule", func() {
 	var subdomain string
 	BeforeEach(func() { subdomain = unique("shared") })

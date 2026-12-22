@@ -281,7 +281,7 @@ type IngressPath struct {
 // +kubebuilder:printcolumn:name="Kind",type=string,JSONPath=`.spec.target.kind`
 // +kubebuilder:printcolumn:name="Default",type=string,JSONPath=`.spec.defaultEnablement`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
-// +kubebuilder:validation:XValidation:rule="self.metadata.name.size() <= 63 && self.metadata.name.matches('^[a-z][a-z0-9]*(-[a-z][a-z0-9]*)*$')",message="metadata.name must be lowercase segments joined by single '-', each starting with a letter, at most 63 characters (ADR 0001 decision 41)"
+// +kubebuilder:validation:XValidation:rule="self.metadata.name.size() <= 63 && self.metadata.name.matches('^[a-z][a-z0-9]*(-[a-z][a-z0-9]*)*$')",message="metadata.name must be lowercase segments joined by single '-', each starting with a letter, at most 63 characters"
 // +kubebuilder:validation:XValidation:rule="!self.metadata.name.startsWith('tlm-') && !(self.metadata.name in ['default', 'otel-collector'])",message="metadata.name is reserved: names starting with tlm-, default and otel-collector are already used by TLM and every tenant namespace"
 // +kubebuilder:validation:XValidation:rule="!has(self.spec.dependsOn) || !(self.metadata.name in self.spec.dependsOn)",message="spec.dependsOn must not list the blueprint itself"
 

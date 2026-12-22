@@ -95,8 +95,8 @@ func TestValidateBlueprint(t *testing.T) {
 			`spec.valueMapping[b]: Invalid value: "plan.": unknown reference "plan."`,
 			`spec.valueMapping[c]: Invalid value: "features.widget": unknown reference "features.widget"`,
 			`spec.valueMapping[d]: Invalid value: "features.widget.params.maxConnections": unknown reference "features.widget.params.maxConnections"`,
-			`spec.valueMapping[e]: Invalid value: "features.Alpha.enabled": Alpha is not a ServiceBlueprint name (ADR 0001 decision 41)`,
-			`spec.valueMapping[f]: Invalid value: "features.alpha-2.enabled": alpha-2 is not a ServiceBlueprint name (ADR 0001 decision 41)`,
+			`spec.valueMapping[e]: Invalid value: "features.Alpha.enabled": Alpha is not a ServiceBlueprint name`,
+			`spec.valueMapping[f]: Invalid value: "features.alpha-2.enabled": alpha-2 is not a ServiceBlueprint name`,
 		}},
 		{"B-vm-own-param", widgetBP(
 			params(map[string]tlmv1alpha1.ParameterSpec{nMaxConn: intParam("100", nil, nil)}),
@@ -193,10 +193,10 @@ func TestValidateBlueprint_RuleIDs(t *testing.T) {
 	}
 }
 
-// Every name decision 41 accepts passes the feature-name check in features.<x> references, and the
+// Every name the pattern accepts passes the feature-name check in features.<x> references, and the
 // pattern is the CRD's (api/v1alpha1 tests compare the CRD rule with the same string).
 func TestBlueprintNamePattern(t *testing.T) {
 	if blueprintName.String() != `^[a-z][a-z0-9]*(-[a-z][a-z0-9]*)*$` {
-		t.Fatalf("pattern drifted from ADR 0001 decision 41: %s", blueprintName)
+		t.Fatalf("pattern drifted from the ServiceBlueprint name pattern: %s", blueprintName)
 	}
 }

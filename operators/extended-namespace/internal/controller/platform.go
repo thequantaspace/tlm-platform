@@ -60,13 +60,13 @@ const (
 	mailPodName   = "mailpit"
 	smtpPort      = 1025
 
-	// tenantOperatorBinding grants the tenant operator Secret access in the tenant namespace (brief 2.2).
+	// tenantOperatorBinding grants the tenant operator Secret access in the tenant namespace.
 	tenantOperatorBinding = "tlm-tenant-operator"
 
 	policyFromTenantOperator = "allow-from-tenant-operator"
 	policyEgressMail         = "allow-egress-platform-mail"
 
-	// CloudNativePG is platform infrastructure; its operator manages Postgres pods in tenant namespaces (ADR 0001 decision 28).
+	// CloudNativePG is platform infrastructure; its operator manages Postgres pods in tenant namespaces.
 	cnpgNamespace    = "cnpg-system"
 	labelCNPGCluster = "cnpg.io/cluster"
 	cnpgOperatorName = "cloudnative-pg"

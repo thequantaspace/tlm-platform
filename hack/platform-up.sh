@@ -14,13 +14,13 @@
 # limitations under the License.
 
 # Installs the TLM platform on a local kind cluster. Safe to rerun.
-# Each step is one function; later milestones add a function and one line in main().
+# Each step is one function; a new step adds a function and one line in main().
 #
 # Usage: hack/platform-up.sh [--render-only]
 #   --render-only   print the Gateway TLS manifests and the Mailpit manifests this environment would
 #                   apply, then exit. It needs no cluster, so we can diff the default against an opt-in setup.
 #
-# Root domain and public certificate (ADR 0001 decisions 23 and 37). All unset by default:
+# Root domain and public certificate. All unset by default:
 #   TLM_ROOT_DOMAIN               tenant hosts are <subdomain>.<root>; default 127.0.0.1.nip.io.
 #                                 The Gateway listeners, the wildcard Certificate and the tenant
 #                                 operator follow it.
@@ -468,14 +468,14 @@ install_observability() {
   # helm --wait does not cover the Prometheus StatefulSet: the operator creates it after Helm returns.
   k -n "${OBSERVABILITY_NAMESPACE}" wait --for=condition=Available prometheus/kps-prometheus \
     --timeout="${WAIT_TIMEOUT}"
-  # The shared Envoy proxy's stats, with a tenant label taken from the route's cluster name (brief B7).
+  # The shared Envoy proxy's stats, with a tenant label taken from the route's cluster name.
   k apply --server-side --force-conflicts -f "${ROOT}/deploy/platform/observability/envoy-proxy-podmonitor.yaml"
   # The TLM dashboards, as ConfigMaps the Grafana sidecar loads.
   k apply --server-side --force-conflicts -k "${DASHBOARDS_DIR}"
   wait_for_collector_target
 }
 
-# One shared Mailpit catches every tenant's mail (decision 44). Server-side apply changes nothing on a rerun,
+# One shared Mailpit catches every tenant's mail. Server-side apply changes nothing on a rerun,
 # so the pod keeps running and the stored messages stay.
 install_mail() {
   log "installing Mailpit in ${MAIL_NAMESPACE}"
