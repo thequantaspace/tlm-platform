@@ -18,11 +18,15 @@
 # and add one run_check line in main(), or run_ready_check for a state that may flap briefly.
 # Env: CHECK_WAIT_SECONDS (default 120): how long run_ready_check retries a Ready or Available
 # check before it fails; 0 checks once.
-# Env: CLUSTER_NAME, and the platform-up TLS settings TLM_ROOT_DOMAIN and TLM_ACME_SERVER, so the
-# checks expect the same host and issuer platform-up used. The Cloudflare issuer is expected when
-# TLM_ACME_ENABLED=1 (platform-up sets it), or when TLM_CLOUDFLARE_TOKEN_SECRET (or its GCP
-# variable) is set together with TLM_ACME_EMAIL or TLM_ACME_EMAIL_GCP_SECRET. We never need the
-# email itself.
+# Env: CLUSTER_NAME.
+# The root domain and the wildcard's issuer come from the cluster: the domain from the tenant operator's
+# ConfigMap, the issuer from the wildcard Certificate's issuerRef, and staging or production from that
+# ClusterIssuer's ACME server. So a plain run checks whatever setup platform-up installed. The platform-up TLS
+# settings override what we read: TLM_ROOT_DOMAIN sets the domain, and TLM_ACME_ENABLED=1 or 0 (platform-up
+# sets it), or TLM_CLOUDFLARE_TOKEN_SECRET (or its GCP variable) together with TLM_ACME_EMAIL or
+# TLM_ACME_EMAIL_GCP_SECRET, sets the issuer; TLM_ACME_SERVER then says staging or production. We never
+# need the email itself. The checks still prove the setup is real: the domain we read must match the
+# Certificate, and Envoy must serve a certificate that verifies against that issuer.
 set -uo pipefail
 
 CLUSTER_NAME="${CLUSTER_NAME:-tlm}"
@@ -39,18 +43,10 @@ OBSERVABILITY_NAMESPACE="platform-observability"
 MAIL_NAMESPACE="platform-mail"
 MAIL_PROBE_FROM="platform-check@example.com"
 MAIL_PROBE_TO="probe@example.com"
-ROOT_DOMAIN="${TLM_ROOT_DOMAIN:-127.0.0.1.nip.io}"
-CHECK_HOST="check.${ROOT_DOMAIN}"
-CHECK_URL="http://${CHECK_HOST}/"
-CHECK_HTTPS_URL="https://${CHECK_HOST}/"
-WILDCARD_ISSUER="platform-ca"
-ACME_STAGING=0
-if [[ "${TLM_ACME_ENABLED:-}" == 1 ]] ||
-  [[ "${TLM_ACME_ENABLED:-}" != 0 && -n "${TLM_ACME_EMAIL:-}${TLM_ACME_EMAIL_GCP_SECRET:-}" && -n "${TLM_CLOUDFLARE_TOKEN_SECRET:-}${TLM_CLOUDFLARE_TOKEN_GCP_SECRET:-}" ]]; then
-  WILDCARD_ISSUER="tlm-acme-cloudflare"
-  # A Let's Encrypt staging certificate chains to a root that no trust store holds.
-  [[ "${TLM_ACME_SERVER:-}" != *staging* ]] || ACME_STAGING=1
-fi
+DEFAULT_ROOT_DOMAIN="127.0.0.1.nip.io"
+ACME_ISSUER="tlm-acme-cloudflare"
+# Set by expect_tls_setup before any check runs.
+ROOT_DOMAIN="" CHECK_HOST="" CHECK_URL="" CHECK_HTTPS_URL="" WILDCARD_ISSUER="" ACME_STAGING=0 EXPECT_SOURCE=""
 OPERATOR_NAMESPACE="tlm-system"
 # The tenant operator's webhook objects.
 WEBHOOK_CONFIG="tlm-tenant-operator"
@@ -220,6 +216,45 @@ check_wildcard_certificate() {
   IFS='|' read -r names issuer <<<"${out}"
   [[ "${names}" == "*.${ROOT_DOMAIN}" ]] || { echo "dnsNames '${names}', want '*.${ROOT_DOMAIN}'"; return 1; }
   [[ "${issuer}" == "${WILDCARD_ISSUER}" ]] || { echo "issuer ${issuer}, want ${WILDCARD_ISSUER}"; return 1; }
+}
+
+# expect_tls_setup: sets ROOT_DOMAIN, the check host and URLs, WILDCARD_ISSUER and ACME_STAGING, from the
+# environment where it says, and otherwise from the cluster (see the header).
+expect_tls_setup() {
+  local from_env=() from_cluster=() server
+  if [[ -n "${TLM_ROOT_DOMAIN:-}" ]]; then
+    ROOT_DOMAIN="${TLM_ROOT_DOMAIN}"
+    from_env+=(domain)
+  else
+    ROOT_DOMAIN="$(k -n "${OPERATOR_NAMESPACE}" get configmap tlm-tenant-operator -o 'jsonpath={.data.config\.yaml}' 2>/dev/null |
+      sed -n 's/^rootDomain: *"\{0,1\}\([^"]*\)"\{0,1\} *$/\1/p')"
+    if [[ -n "${ROOT_DOMAIN}" ]]; then from_cluster+=(domain); else ROOT_DOMAIN="${DEFAULT_ROOT_DOMAIN}"; fi
+  fi
+  if [[ "${TLM_ACME_ENABLED:-}" == 1 ]] ||
+    [[ "${TLM_ACME_ENABLED:-}" != 0 && -n "${TLM_ACME_EMAIL:-}${TLM_ACME_EMAIL_GCP_SECRET:-}" && -n "${TLM_CLOUDFLARE_TOKEN_SECRET:-}${TLM_CLOUDFLARE_TOKEN_GCP_SECRET:-}" ]]; then
+    WILDCARD_ISSUER="${ACME_ISSUER}"
+    # A Let's Encrypt staging certificate chains to a root that no trust store holds.
+    [[ "${TLM_ACME_SERVER:-}" != *staging* ]] || ACME_STAGING=1
+    from_env+=(issuer)
+  elif [[ "${TLM_ACME_ENABLED:-}" == 0 ]]; then
+    WILDCARD_ISSUER="platform-ca"
+    from_env+=(issuer)
+  else
+    WILDCARD_ISSUER="$(k -n "${GATEWAY_NAMESPACE}" get certificate tlm-gateway-wildcard -o 'jsonpath={.spec.issuerRef.name}' 2>/dev/null)"
+    if [[ "${WILDCARD_ISSUER}" == "${ACME_ISSUER}" ]]; then
+      server="$(k get clusterissuer "${ACME_ISSUER}" -o 'jsonpath={.spec.acme.server}' 2>/dev/null)"
+      [[ "${server}" != *staging* ]] || ACME_STAGING=1
+      from_cluster+=(issuer)
+    elif [[ -n "${WILDCARD_ISSUER}" ]]; then
+      from_cluster+=(issuer)
+    else
+      WILDCARD_ISSUER="platform-ca"
+    fi
+  fi
+  CHECK_HOST="check.${ROOT_DOMAIN}"
+  CHECK_URL="http://${CHECK_HOST}/"
+  CHECK_HTTPS_URL="https://${CHECK_HOST}/"
+  EXPECT_SOURCE="from the cluster: ${from_cluster[*]:-nothing}; from the environment: ${from_env[*]:-nothing}"
 }
 
 # The Envoy client certificate is for client auth and comes from platform-ca.
@@ -501,6 +536,8 @@ main() {
 
 main() {
   [[ "${CHECK_WAIT_SECONDS}" =~ ^[0-9]+$ ]] || { echo "CHECK_WAIT_SECONDS must be a whole number of seconds"; exit 2; }
+  expect_tls_setup
+  echo "expecting *.${ROOT_DOMAIN} from ${WILDCARD_ISSUER}$([[ "${ACME_STAGING}" -eq 1 ]] && echo " (staging)") (${EXPECT_SOURCE})"
   run_ready_check "node Ready" check_nodes_ready
   run_ready_check "calico-node ready" check_daemonset_ready kube-system calico-node
   run_ready_check "calico-kube-controllers available" check_deployment_available kube-system calico-kube-controllers
@@ -516,6 +553,7 @@ main() {
   run_ready_check "Certificate tlm-gateway-wildcard ready" check_condition certificate/tlm-gateway-wildcard Ready "${GATEWAY_NAMESPACE}"
   run_check "Certificate tlm-gateway-wildcard is *.${ROOT_DOMAIN} from ${WILDCARD_ISSUER}" check_wildcard_certificate
   if [[ "${WILDCARD_ISSUER}" != platform-ca ]]; then
+    run_ready_check "ClusterIssuer ${WILDCARD_ISSUER} ready" check_condition "clusterissuer/${WILDCARD_ISSUER}" Ready
     run_ready_check "Envoy serves a $([[ "${ACME_STAGING}" -eq 1 ]] && echo "Let's Encrypt staging" || echo "Let's Encrypt production") certificate for *.${ROOT_DOMAIN}" check_served_acme_certificate
   fi
   run_ready_check "Certificate tlm-gateway-client ready" check_condition certificate/tlm-gateway-client Ready "${GATEWAY_NAMESPACE}"

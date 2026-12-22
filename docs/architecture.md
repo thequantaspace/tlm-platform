@@ -161,7 +161,7 @@ One Mailpit (`deploy/platform/mail/`) catches every tenant's mail in `platform-m
 
 `install_crds` applies `config/crd/bases/`, the three TLM CRDs. `install_cnpg` installs CloudNativePG 1.31.0 into `cnpg-system`. It is platform infrastructure because an app's data-store operator creates its `Cluster` objects. `install_operators` builds the two operator images, loads them into kind and applies `config/extended-namespace` and `config/tenant` (`hack/deploy-operator.sh`). For the tenant operator it also writes `TLM_ROOT_DOMAIN` into the operator's ConfigMap and fills `--gateway-address` with the Envoy proxy Service. The manifest leaves that flag empty, and then the onboarding smoke check dials the tenant host itself.
 
-`hack/platform-check.sh` is read-only. It checks every step above, including a real HTTP request through the Gateway that must get Envoy's 404, the wildcard and client certificates, the webhook CA bundles, denied and admitted dry-run probes against the webhooks, Mailpit's policies and an SMTP probe, and the CoreDNS block.
+`hack/platform-check.sh` is read-only. It checks every step above, including a real HTTP request through the Gateway that must get Envoy's 404, the wildcard and client certificates, the webhook CA bundles, denied and admitted dry-run probes against the webhooks, Mailpit's policies and an SMTP probe, and the CoreDNS block. It reads the root domain from the tenant operator's ConfigMap and the wildcard's issuer from its Certificate, so it checks whichever setup `platform-up` installed, and it prints what it expects before the first check. The `platform-up` TLS variables override what it reads.
 
 ## What TLM adds and what the app brings
 

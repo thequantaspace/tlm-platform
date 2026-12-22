@@ -2,11 +2,13 @@
 
 TLM is a Kubernetes platform that provisions isolated tenants and deploys apps into them. You declare a tenant as one `Tenant` custom resource. TLM gives it its own namespace, prerequisites, certificates and data stores, deploys every service registered for it through a `ServiceBlueprint`, and exposes it at its own subdomain. When you delete the `Tenant`, TLM removes everything it created for it.
 
-TLM is app-agnostic. [Nexus](https://github.com/thequantaspace/nexus), a Slack-like team chat app, is the reference app it deploys. An app plugs in by registering one ServiceBlueprint per service, so we add a service to every tenant without changing TLM.
+TLM is app-agnostic. [Nexus](https://github.com/thequantaspace/nexus), a multi-channel conversational chat application, is the reference app it deploys. An app plugs in by registering one ServiceBlueprint per service, so we add a service to every tenant without changing TLM.
 
-![The TLM walkthrough: the tenants nexus-free and nexus-premium created and followed to Ready, the premium admin signed in, posting a message, the premium token refused by nexus-free, the search blueprint registered and the message found through search, both tenants deleted](docs/walkthrough/tlm-walkthrough.gif)
+![The TLM walkthrough: the tenants nexus-free and nexus-premium created and followed to Ready, the premium admin signed in, posting a message, the message's trace read from Tempo, the premium token refused by nexus-free, the search blueprint registered and the message found through search, both tenants deleted](docs/walkthrough/tlm-walkthrough.gif)
 
 The walkthrough above is `hack/walkthrough.sh`, recorded with `hack/record-walkthrough.sh` ([cast](docs/walkthrough/tlm-walkthrough.cast)). We recorded it on a real domain with a public Let's Encrypt certificate ([Run on a real domain](#run-on-a-real-domain)).
+
+For a slower read, [How a tenant is onboarded with TLM](docs/walkthrough/tlm-walkthrough-slides.pdf) tells the same recording as a story: the eleven phases a tenant goes through, from registering the app's services to retiring one, each with its terminal output and what TLM does in that phase, and the message's trace as Grafana shows it. `make walkthrough-slides` rebuilds the slides from the cast.
 
 ## Prerequisites
 
@@ -56,7 +58,7 @@ We keep this repository and [Nexus](https://github.com/thequantaspace/nexus) sid
    curl --cacert platform-ca.crt -H "Authorization: Bearer $JWT" https://acme.127.0.0.1.nip.io/channels
    ```
 
-5. Run the walkthrough. It creates two tenants, `nexus-free` on the free plan and `nexus-premium` on the subscription plan. On `nexus-premium` it signs the admin in and posts a message, and then shows that the premium token gets 401 on `nexus-free`. It registers the search blueprint and finds the message through search. At the end it deletes both tenants and the blueprint, so it leaves the cluster as it found it. It takes about two minutes on a ready cluster.
+5. Run the walkthrough. It creates two tenants, `nexus-free` on the free plan and `nexus-premium` on the subscription plan. On `nexus-premium` it signs the admin in, posts a message and reads that request's trace from Tempo as a span tree, and then shows that the premium token gets 401 on `nexus-free`. It registers the search blueprint and finds the message through search. At the end it deletes both tenants and the blueprint, so it leaves the cluster as it found it. It takes about three minutes on a ready cluster.
 
    ```sh
    make walkthrough
@@ -84,7 +86,7 @@ By default, tenants are served under `127.0.0.1.nip.io` with a wildcard certific
    `platform-up` pipes the token from GCP Secret Manager into the Secret `cloudflare-api-token` in `platform-pki` and never prints it. An existing Secret is left as it is. If you created the Secret yourself, set `TLM_ACME_EMAIL` and `TLM_CLOUDFLARE_TOKEN_SECRET` instead of the two GCP variables.
 5. Run the same command without `TLM_ACME_SERVER`. `platform-up` switches to the production server, deletes the staging wildcard Secret, and cert-manager reissues it. Production allows 5 duplicate certificates a week.
 
-Then call a tenant with no `--cacert`, for example `curl -i https://<subdomain>.<your-domain>/channels`. The full e2e, `hack/tenant-e2e.sh`, trusts the platform CA, so run it only on the default setup.
+Then call a tenant with no `--cacert`, for example `curl -i https://<subdomain>.<your-domain>/channels`. `make platform-check` needs no variables: it reads the domain and the issuer from the cluster. The full e2e, `hack/tenant-e2e.sh`, trusts the platform CA, so run it only on the default setup.
 
 ## Bring your own app
 

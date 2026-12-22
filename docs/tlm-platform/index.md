@@ -8,7 +8,7 @@ date: 2026-12-21
 
 ![The TLM walkthrough: the tenants nexus-free and nexus-premium created and followed to Ready, the premium admin signed in, a message posted and received on a websocket, the premium token refused by nexus-free, the search blueprint registered and the message found through search, both tenants deleted](../walkthrough/tlm-walkthrough.gif)
 
-The recording above is `hack/walkthrough.sh`, rendered by `hack/record-walkthrough.sh`. It runs two tenants of Nexus side by side on a real domain: `nexus-free` on the free plan at `https://nexus-free.thequantaspace.com`, and `nexus-premium` on the subscription plan at `https://nexus-premium.thequantaspace.com`. Both are served with a public Let's Encrypt certificate, so no command in it needs `--cacert`. It signs the premium admin in and uses the app, shows that the premium token is refused by `nexus-free`, registers the search blueprint and finds the message through it, and then deletes both tenants and the blueprint again. The walkthrough took 143 s in the recording. The GIF is 1.17 MB, 40 frames, and plays for 53.3 s, because it caps every pause at 4 s.
+The recording above is `hack/walkthrough.sh`, rendered by `hack/record-walkthrough.sh`. It runs two tenants of Nexus side by side on a real domain: `nexus-free` on the free plan at `https://nexus-free.thequantaspace.com`, and `nexus-premium` on the subscription plan at `https://nexus-premium.thequantaspace.com`. Both are served with a public Let's Encrypt certificate, so no command in it needs `--cacert`. It signs the premium admin in and uses the app, reads the message's trace back from Tempo, shows that the premium token is refused by `nexus-free`, registers the search blueprint and finds the message through it, and then deletes both tenants and the blueprint again. The walkthrough took 168 s in the recording. The GIF is 1.27 MB, 42 frames, and plays for 58.7 s, because it caps every pause at 4 s. [How a tenant is onboarded with TLM](../walkthrough/tlm-walkthrough-slides.pdf) tells the same recording as a story, one phase of the tenant's life per slide.
 
 ## The problem
 
@@ -28,7 +28,7 @@ We declare a tenant as one cluster-scoped `Tenant` resource: a name, a subdomain
 6. Rolls everything up into the Tenant's status, `phase` and conditions.
 7. On delete, tears it all down behind a finalizer and reports what it is waiting for.
 
-Nexus, a Slack-like chat app with services in Go, Python and Rust, is the reference app we deploy. TLM never names it.
+Nexus, a multi-channel conversational chat application with services in Go, Python and Rust, is the reference app we deploy. TLM never names it.
 
 ## The architecture
 
