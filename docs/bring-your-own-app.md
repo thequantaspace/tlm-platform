@@ -12,13 +12,13 @@ For each service:
 4. A grant of your kind to the tenant operator. TLM knows no app, so its own ClusterRole names no child kinds. Ship a ClusterRole that gives `get`, `list`, `watch`, `create`, `patch` and `delete` on your kind's resource, and `get` on its `/status`, and bind it to the ServiceAccount `tlm-tenant-operator` in `tlm-system`. Nexus does this in `nexus/deploy/tlm/tenant-operator-rbac.yaml`, which its `hack/install-operators.sh` applies.
 5. An install order: install your operator, and so its CRD, before you register the blueprint.
 
-Step 5 matters because of how TLM finds your kind. If the blueprint comes first, every Tenant it applies to reports `<Blueprint>ServiceReady=False` with reason `TargetKindNotServed` (for a blueprint named `search`, `SearchServiceReady`) and goes Degraded. We pick up the kind without a restart: the RESTMapper re-reads discovery and we start a watch. But nothing triggers that pass when the CRD arrives. We don't watch CRDs, and a failing pass waits on the workqueue backoff, not the 5-minute resync. That backoff starts at 5 ms, doubles on each failed pass, and is capped at 1000 s. In envtest (T1): with a retry due soon, the child came about 180 ms after the CRD; with the backoff at its cap nothing happened in the 3 s we watched; a label change on the blueprint created the child in about 105 ms. If you registered the blueprint first, change the blueprint (for example, add a label) once the CRD is installed. ADR 0001 decision 71 records this.
+Step 5 matters because of how TLM finds your kind. If the blueprint comes first, every Tenant it applies to reports `<Blueprint>ServiceReady=False` with reason `TargetKindNotServed` (for a blueprint named `search`, `SearchServiceReady`) and goes Degraded. We pick up the kind without a restart: the RESTMapper re-reads discovery and we start a watch. But nothing triggers that pass when the CRD arrives. We don't watch CRDs, and a failing pass waits on the workqueue backoff, not the 5-minute resync. That backoff starts at 5 ms, doubles on each failed pass, and is capped at 1000 s. In an envtest spec, with a retry due soon, the child came about 180 ms after the CRD. With the backoff at its cap, nothing happened in the 3 s we watched, and a label change on the blueprint created the child in about 105 ms. If you registered the blueprint first, change the blueprint, for example by adding a label, once the CRD is installed.
 
 TLM gives each service in `tenant-<name>` a ServiceAccount, a minimal Role, and a cert-manager Certificate from `platform-ca`, all named after the blueprint. The certificate's Secret is `<blueprint>-tls`. It holds `tls.crt`, `tls.key` and `ca.crt`, the platform root the service uses to verify peers, and its DNS SANs are `<blueprint>`, `<blueprint>.tenant-<name>.svc` and `<blueprint>.tenant-<name>.svc.cluster.local`. The chart should name its Service after the blueprint, because HTTPRoutes and onboarding hooks address `<blueprint>.tenant-<name>.svc`.
 
 ## ServiceBlueprints
 
-A ServiceBlueprint is cluster-scoped, in `tlm.quantaspace.com/v1alpha1`. `docs/architecture.md` (Extensibility) covers `target`, `dependsOn`, `eligibility`, `defaultEnablement`, `parameters` and `ingress`. The fields that matter most to an app team are these.
+A ServiceBlueprint is cluster-scoped, in `tlm.quantaspace.com/v1alpha1`. The [API reference](api-reference.md#serviceblueprint) lists every field, including `target`, `dependsOn`, `eligibility`, `defaultEnablement`, `parameters` and `ingress`. The fields that matter most to an app team are these.
 
 - **Name.** Lowercase segments joined by single hyphens, each starting with a letter, at most 63 characters, so it has no dots. Names that start with `tlm-`, and the names `default` and `otel-collector`, are reserved, and the CRD rejects them.
 - **valueMapping.** Maps a dotted path in the child CR's spec to a source. A value that starts with `tenant.`, `plan.` or `features.` is a reference, and keeps its type: `plan.replicas` is a number and `plan.autoscaling` an object. `features.<x>.enabled` falls back to the blueprint's `defaultEnablement`, and `features.<x>.parameters.<p>` to the parameter's `default`. Any other value is a literal string, for example `auth.existingSecret: redis-auth`.
@@ -61,7 +61,7 @@ TLM owns this contract. Every call goes to `https://<blueprint>.tenant-<name>.sv
 
 A hook that returns a 2xx the contract doesn't list for it, or a body TLM can't parse, is treated as rejected with code `invalid_response`.
 
-TLM may call any hook more than once with the same request, after a crash, a timeout or a lost status write. Delivery is at least once (ADR 0001 decision 46). Every hook must therefore be idempotent on its `Idempotency-Key`: a replay must not create a second admin or send a different link.
+TLM may call any hook more than once with the same request, after a crash, a timeout or a lost status write. Delivery is at least once. Every hook must therefore be idempotent on its `Idempotency-Key`: a replay must not create a second admin or send a different link.
 
 ### provisionAdmin
 
@@ -121,13 +121,13 @@ The tenant operator presents the client certificate `tlm-tenant-operator-client`
 2. Require the `clientAuth` extended key usage.
 3. Accept the caller only if a DNS-type SAN equals `tlm-tenant-operator.tlm-system.svc` exactly. Don't match a prefix, a suffix, the Common Name or a URI SAN.
 
-A tenant service certificate can never carry that SAN, because blueprint names have no dots, and the shared Gateway's client identity is a different name (ADR 0001 decision 50). An app should reject any other caller with `403 {"error":"forbidden_client"}`. Make the allowed name configuration, as Nexus does with `internalClients`, rather than a constant.
+A tenant service certificate can never carry that SAN, because blueprint names have no dots, and the shared Gateway's client identity is a different name. An app should reject any other caller with `403 {"error":"forbidden_client"}`. Make the allowed name configuration, as Nexus does with `internalClients`, rather than a constant.
 
 The hooks are internal. Don't list them in the blueprint's `ingress`, so no HTTPRoute reaches them.
 
 ## Deletion
 
-When a Tenant is deleted, TLM deletes its ExtendedNamespace in the foreground, so `tenant-<name>` and everything in it go: your child CRs, Deployments, Services, routes, Secrets and PVCs. The Tenant stays, with `phase: Deleting`, until the namespace is gone, and only then frees its subdomain. `architecture.md` (Deletion) has the details and the runbook.
+When a Tenant is deleted, TLM deletes its ExtendedNamespace in the foreground, so `tenant-<name>` and everything in it go: your child CRs, Deployments, Services, routes, Secrets and PVCs. The Tenant stays, with `phase: Deleting`, until the namespace is gone, and only then frees its subdomain. [The architecture](architecture.md#the-cleanup-finalizer) has the details and the runbook.
 
 - **Your operator clears its own finalizers.** A finalizer on your child CR, such as a Helm operator's `helm.sdk.operatorframework.io/uninstall-release` or CloudNativePG's `cnpg.io/deleteDatabase`, keeps the namespace Terminating until your operator removes it. TLM never removes another controller's finalizer. If your operator is down, the deletion waits, and after `--deletion-blocked-after` the Tenant reports `DeletionBlocked` with the namespace's own message, which names your finalizer.
 - **There's no deprovision hook.** Onboarding hooks stop once the Tenant is being deleted. Keep every piece of a tenant's state inside its namespace, so the namespace delete removes it; state outside it, for example in an external service, isn't cleaned up by TLM.
@@ -135,13 +135,13 @@ When a Tenant is deleted, TLM deletes its ExtendedNamespace in the foreground, s
 
 ## Rules for app authors
 
-- **No tokens or personal data in logs or traces.** Never log the setup token, the setup link, the admin's email or names, or a request or response body. Record route templates in spans, not URLs. The shared Gateway's access log drops query strings, and the platform OpenTelemetry Collector strips the query from span URLs (ADR 0001 decisions 47 and 50), but those protect only the hops TLM runs. Don't rely on them alone.
+- **No tokens or personal data in logs or traces.** Never log the setup token, the setup link, the admin's email or names, or a request or response body. Record route templates in spans, not URLs. The shared Gateway's access log drops query strings, and the platform OpenTelemetry Collector strips the query from span URLs, but those protect only the hops TLM runs. Don't rely on them alone.
 - **Store tokens as hashes.** Keep only a hash of the setup token, make it single-use, give it an expiry, and invalidate every earlier token on a reissue.
 - **Keep handlers fast.** TLM allows 3 seconds to dial and 10 seconds in total per call, and a timeout counts as unavailable and is retried. Keep each hook well inside that budget, including any downstream call such as an SMTP send, and give those calls their own shorter timeouts.
 - **Use absolute names for in-cluster hosts.** With the default `ndots: 5`, a relative name such as `mailpit.platform-mail.svc.cluster.local` first walks the pod's DNS search list. On kind, the node adds a search domain that CoreDNS forwards upstream and waits out, which cost us 10 seconds per send. A trailing dot, as in `mailpit.platform-mail.svc.cluster.local.`, makes the name absolute and skips the search list.
 - **Expect retries.** Make every hook idempotent on its key. Prefer a rare duplicate of the same link to a lost invitation.
-- **Name your service in a response header.** Envoy's own answers, a 404 for an unrouted path or a 5xx when no backend answers, look like an app's. A header that only your service sets, such as Nexus's `X-Nexus-Service: <service>` on every response including errors, tells a test which side answered. We prove every route this way (ADR 0001 decision 78).
-- **Keep tokens out of logs.** If your app issues its own tokens, as Nexus's auth does with a JWT signed by the generated `auth-jwt` key, never log the token or the `Authorization` header, and keep personal data out of the token's claims (ADR 0001 decision 77).
+- **Name your service in a response header.** Envoy's own answers, a 404 for an unrouted path or a 5xx when no backend answers, look like an app's. A header that only your service sets, such as Nexus's `X-Nexus-Service: <service>` on every response including errors, tells a test which side answered. We prove every route this way.
+- **Keep tokens out of logs.** If your app issues its own tokens, as Nexus's auth does with a JWT signed by the generated `auth-jwt` key, never log the token or the `Authorization` header, and keep personal data out of the token's claims.
 
 ## Worked example: Nexus auth and notification
 
@@ -165,8 +165,8 @@ spec:
     inviteAdmin: {path: /welcome, servicePort: 8443}
 ```
 
-- **Auth** (Go) serves `POST /users` and `GET /users/status`, neither routed. It accepts a caller only by a `platform-ca` certificate with `clientAuth` and an allowed DNS SAN, from its chart value `internalClients: [tlm-tenant-operator.tlm-system.svc]`. It stores users and setup tokens in its Postgres database, keeps only the SHA-256 of each 32-byte random token, and expires tokens after `setupTokenTTL`, 72 hours by default. `GET /setup` serves the form that the smoke check fetches, and `POST /setup` checks the token before it runs bcrypt. The generated Secret `auth-jwt` holds its JWT signing key: `POST /login` issues an HS256 token for 1 hour, and every other Nexus service mounts the same Secret to verify it (ADR 0001 decision 77).
-- **Notification** (Python) serves `POST /welcome` with the same caller check. It sends one plain-text email through the platform SMTP server, at the absolute host `mailpit.platform-mail.svc.cluster.local.`, with a 5-second SMTP timeout that keeps it inside TLM's 10-second budget. Before it sends, it claims the idempotency key in the tenant's Redis, which every replica shares, and keeps a sent key for 7 days. It answers a repeat with `200 {"status":"duplicate"}`, a key another request is still sending with `503 in_flight`, and an unreachable Redis with `503 store_unavailable`, both of which TLM retries (ADR 0001 decision 56). The product name in the subject is its chart value `productName`, because the product is the app's.
+- **Auth** (Go) serves `POST /users` and `GET /users/status`, neither routed. It accepts a caller only by a `platform-ca` certificate with `clientAuth` and an allowed DNS SAN, from its chart value `internalClients: [tlm-tenant-operator.tlm-system.svc]`. It stores users and setup tokens in its Postgres database, keeps only the SHA-256 of each 32-byte random token, and expires tokens after `setupTokenTTL`, 72 hours by default. `GET /setup` serves the form that the smoke check fetches, and `POST /setup` checks the token before it runs bcrypt. The generated Secret `auth-jwt` holds its JWT signing key: `POST /login` issues an HS256 token for 1 hour, and every other Nexus service mounts the same Secret to verify it.
+- **Notification** (Python) serves `POST /welcome` with the same caller check. It sends one plain-text email through the platform SMTP server, at the absolute host `mailpit.platform-mail.svc.cluster.local.`, with a 5-second SMTP timeout that keeps it inside TLM's 10-second budget. Before it sends, it claims the idempotency key in the tenant's Redis, which every replica shares, and keeps a sent key for 7 days. It answers a repeat with `200 {"status":"duplicate"}`, a key another request is still sending with `503 in_flight`, and an unreachable Redis with `503 store_unavailable`, both of which TLM retries. The product name in the subject is its chart value `productName`, because the product is the app's.
 
 The Nexus repo's `docs/auth.md` and `docs/notification.md` describe both services in full.
 
@@ -189,4 +189,4 @@ Within one reconcile, every eligible Tenant gains `search` in its ExtendedNamesp
 
 We prove the route with a response header. Every Nexus response carries `X-Nexus-Service: <service>`, and Envoy's own answers don't. So, before registration, `GET /search` gets Envoy's 404 with no header; after it, the same request without a token gets `401` with `x-nexus-service: search`, and with a token it gets `200` and the matching messages. `/search/` and `/searchx` still get Envoy's 404, because the route is `Exact`.
 
-The Nexus repo's `docs/search.md` describes the service in full, and ADR 0001 decisions 68 to 71 and 76 to 79 record the choices.
+The Nexus repo's `docs/search.md` describes the service in full.
