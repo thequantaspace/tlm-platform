@@ -21,9 +21,15 @@ metadata:
   labels:
     app.kubernetes.io/name: tlm-tenant-operator
 spec:
+  # Only the leader reconciles; more replicas add availability, not throughput.
   replicas: 1
+  # The new pod is Ready before the old one stops, so writes keep being validated, and leader election keeps
+  # the two from reconciling together. The preStop sleep below covers the old pod's last connections.
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
   selector:
     matchLabels:
       app.kubernetes.io/name: tlm-tenant-operator
@@ -33,7 +39,8 @@ spec:
         app.kubernetes.io/name: tlm-tenant-operator
     spec:
       serviceAccountName: tlm-tenant-operator
-      terminationGracePeriodSeconds: 10
+      # The 5 s preStop sleep, then 10 s to stop. Keep it below the manager's 30 s graceful timeout (main.go).
+      terminationGracePeriodSeconds: 15
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -48,7 +55,7 @@ spec:
           args:
             - --health-probe-bind-address=:8081
             - --metrics-bind-address=:8443
-            - --leader-elect=false
+            - --leader-elect=true
             - --config-file=/etc/tlm-tenant/config.yaml
             - --gateway-namespace=envoy-gateway-system
             - --gateway-name=tlm-gateway
@@ -56,6 +63,11 @@ spec:
             - --client-cert-dir=/etc/tlm-tenant-client-tls
             # hack/deploy-operator.sh fills in the Envoy Service address; empty dials the tenant host.
             - --gateway-address=
+          # The webhook server closes its port soon after SIGTERM, while kube-proxy may still route to this pod. The
+          # webhooks fail closed, so those writes would fail: wait until no Service routes here.
+          lifecycle:
+            preStop:
+              sleep: {seconds: 5}
           ports:
             - name: health
               containerPort: 8081

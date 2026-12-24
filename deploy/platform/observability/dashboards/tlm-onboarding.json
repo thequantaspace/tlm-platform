@@ -248,7 +248,7 @@
       "id": 5,
       "type": "table",
       "title": "Totals by tenant, step and result",
-      "description": "Counter values since the operator started, one row per series.",
+      "description": "Counter values since the current leader took over, one row per series.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"

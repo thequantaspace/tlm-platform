@@ -29,6 +29,7 @@
 #     finalizer                                     (hack/e2e/finalizer.sh: evidence 40-finalizer-* to 49-*)
 #   finalizer:<step,...> runs only those of f1 (deletion timeline), f2 (Helm and CNPG teardown logs), f3 (a stuck
 #   child), f4 (operator restart mid-deletion), f5 (host hand-over) and f6 (metrics, dashboard); f0 and f9 always run.
+#     failover                                      (hack/e2e/failover.sh: evidence 68-failover-*)
 #     search                                        (hack/e2e/search.sh: evidence 40-search-* to 47-*)
 #   search:<step,...> runs only those of s1 (before registration), s2 (registration), s3 (per-tenant control,
 #   subscription), s7 (the app: sign-in, channels, messages, websocket, video, search, isolation; evidence 74 to 76
@@ -84,11 +85,12 @@ POLL=3
 OP_NS=tlm-system
 OP_DEPLOY=tlm-tenant-operator
 OP_SELECTOR=app.kubernetes.io/name=tlm-tenant-operator
+OP_LEASE=tenant.tlm.quantaspace.com   # its holder is the tenant operator pod that reconciles
 OBS_NS=platform-observability
 T1=acme   # deploy/samples/tenant-free.yaml
 T2=bravo  # hack/e2e/tenant-bravo.yaml
 ALL_GROUPS=(contract provision state traffic mtls observability idempotency isolation plan catalog drift testblueprints deletion
-  webhooks conflict bootstrap hardening finalizer search)
+  webhooks conflict bootstrap hardening finalizer failover search)
 
 # traffic 46: "<method> <path> <service>" for every routed path, then the video-calls paths.
 # traffic 40: "<service> <path type> <path> <port>" for every rule the tenant's HTTPRoutes must hold.
@@ -118,8 +120,8 @@ CA_FILE="${TMP}/root-ca.crt"
 OPERATOR_SCALED_DOWN=0
 OPERATOR_REPLICAS=1
 PROBER_PID=""
-OPLOG="${TMP}/operator.log"     # the tenant operator's log over the run, one save per pod (log 8)
-SAVED_PODS=" "
+OPLOG="${TMP}/operator.log"     # every tenant operator pod's log over the run (log 8)
+SAVED_PODS=""                    # the pods in OPLOG, oldest first, as "<pod>.<restartCount>"
 RUN_START_TS=""
 START=${SECONDS}
 
@@ -262,7 +264,10 @@ tenant_ready() {
     ([.status.conditions[]?|select(.type=="TenantReady" and .status=="True")]|length==1)' >/dev/null
 }
 
-tenant_absent() { ! k get tenant "$1" >/dev/null 2>&1; }
+# absent [-n <namespace>] <resource> <name>: the API server answered that the object doesn't exist. A failed read is
+# not an answer, so it fails.
+absent() { local out; out="$(k get "$@" --ignore-not-found -o name 2>/dev/null)" && [[ -z "${out}" ]]; }
+tenant_absent() { absent tenant "$1"; }
 
 # plural.group of a blueprint's target kind, through API discovery.
 blueprint_resource() {
@@ -320,12 +325,44 @@ san_failures() {
 
 btp_exists() { k -n "tenant-$1" get backendtlspolicies.gateway.networking.k8s.io "$2" >/dev/null 2>&1; }
 
-operator_pod() { k -n "${OP_NS}" get pods -l "${OP_SELECTOR}" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null; }
+# lease_holder <lease>: the pod that holds it. controller-runtime's holderIdentity is "<pod>_<uuid>"; it is empty
+# after a leader stopped and before the next one takes over.
+lease_holder() { k -n "${OP_NS}" get lease "$1" -o jsonpath='{.spec.holderIdentity}' 2>/dev/null | sed 's/_[^_]*$//'; }
+
+# operator_pod: the tenant operator pod that leads. With several replicas, only this one reconciles.
+operator_pod() { lease_holder "${OP_LEASE}"; }
+
+# leader_changed <lease> <old pod>: a different pod leads. The old pod leading again under a new identity is not a
+# takeover, and without an old leader there is nothing to compare with, so both fail.
+leader_changed() { local p; p="$(lease_holder "$1")"; [[ -n "$2" && -n "${p}" && "${p}" != "$2" ]]; }
+operator_pod_changed() { leader_changed "${OP_LEASE}" "$1"; }   # <old leader>
+
+# JQ_SETTLED: the Deployment's own pods (not our probe pods that carry its label) are all running, none is
+# terminating, and the leader is one of them. "rollout status" returns while the old pod is still stopping.
+JQ_SETTLED='[.items[]|select(any(.metadata.ownerReferences[]?; .kind=="ReplicaSet"))] |
+  length>0 and all(.metadata.deletionTimestamp==null and .status.phase=="Running") and any(.metadata.name==$leader)'
+leader_settled() { k -n "${OP_NS}" get pods -l "$1" -o json | jq -e --arg leader "$(lease_holder "$2")" "${JQ_SETTLED}" >/dev/null; }   # <selector> <lease>
+operator_settled() { leader_settled "${OP_SELECTOR}" "${OP_LEASE}"; }
+
+# operator_rollout: waits for a tenant operator rollout, then for a new pod to lead.
+operator_rollout() {
+  cmd "k -n ${OP_NS} rollout status deploy/${OP_DEPLOY} --timeout=180s" &&
+    wait_until 120 "a pod of the new rollout to lead" operator_settled
+}
+
+# operator_logs [kubectl logs args]: every tenant operator pod's log. "logs deploy/<name>" would pick one pod.
+operator_logs() { k -n "${OP_NS}" logs -l "${OP_SELECTOR}" --all-containers --tail=-1 --max-log-requests=20 "$@"; }
 
 operator_available() {
   [[ "$(k -n "${OP_NS}" get deploy "${OP_DEPLOY}" -o jsonpath='{.status.conditions[?(@.type=="Available")].status}')" == True ]]
 }
 
+# operator_instances: "<pod>/<restartCount>" of each of the Deployment's pods. The same answer twice means that no
+# replica was replaced or restarted in between, so every replica's counters kept counting.
+operator_instances() {
+  k -n "${OP_NS}" get pods -l "${OP_SELECTOR}" -o json | jq -r '[.items[]|select(any(.metadata.ownerReferences[]?; .kind=="ReplicaSet"))|
+    "\(.metadata.name)/\([.status.containerStatuses[]?.restartCount]|add // 0)"]|sort|join(" ")'
+}
 operator_restarts() { k -n "${OP_NS}" get pods -l "${OP_SELECTOR}" -o jsonpath='{.items[*].status.containerStatuses[*].restartCount}'; }
 
 # Resource versions and condition transition times of everything the tenant operator writes for a Tenant.
@@ -603,6 +640,7 @@ scale_operator() {
 
 cleanup() {
   declare -F sr_cleanup >/dev/null && sr_cleanup
+  declare -F fo_cleanup >/dev/null && fo_cleanup
   declare -F fin_cleanup >/dev/null && fin_cleanup
   declare -F hd_cleanup >/dev/null && hd_cleanup
   declare -F bs_cleanup >/dev/null && bs_cleanup
@@ -621,16 +659,27 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP   # so the EXIT trap restores what we changed
 
-# save_operator_log: appends the log (since the run started) of every current tenant operator pod that we
-# have not saved yet. We call it right before each pod is killed (mtls 45, idempotency 61, deletion 59) and at the end, so the
-# collected log covers the whole run.
+# save_operator_log: saves the log (since the run started) of every running tenant operator pod, and rebuilds OPLOG
+# from all saves. We call it right before a pod goes away and at the end. A pod that is already saved is saved
+# again, because a standby that we saw early may lead, or answer webhooks, later. While it terminates we keep the save
+# we have: its container can go away during the read. A restarted container gets its own save.
 save_operator_log() {
-  local pod
-  for pod in $(k -n "${OP_NS}" get pods -l "${OP_SELECTOR}" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
-    [[ "${SAVED_PODS}" == *" ${pod} "* ]] && continue
-    k -n "${OP_NS}" logs "${pod}" --since-time="${RUN_START_TS}" >>"${OPLOG}" 2>&1
-    SAVED_PODS+="${pod} "
-  done
+  local pod restarts deleted key dir="${TMP}/oplog"
+  mkdir -p "${dir}"
+  while read -r pod restarts deleted; do
+    [[ -n "${pod}" ]] || continue
+    key="${pod}.${restarts:-0}"
+    [[ -z "${deleted}" || " ${SAVED_PODS} " != *" ${key} "* ]] || continue
+    if k -n "${OP_NS}" logs "${pod}" --since-time="${RUN_START_TS}" >"${dir}/new" 2>&1; then
+      mv "${dir}/new" "${dir}/${key}"
+    else
+      k -n "${OP_NS}" get pod "${pod}" >/dev/null 2>&1 || continue   # it went away between the list and the read
+      cat "${dir}/new" >>"${dir}/${key}"   # the error is not JSON, so log 8 fails on the hole in the log
+    fi
+    [[ " ${SAVED_PODS} " == *" ${key} "* ]] || SAVED_PODS+="${SAVED_PODS:+ }${key}"
+  done < <(k -n "${OP_NS}" get pods -l "${OP_SELECTOR}" \
+    -o jsonpath='{range .items[?(@.status.phase=="Running")]}{.metadata.name} {.status.containerStatuses[0].restartCount} {.metadata.deletionTimestamp}{"\n"}{end}' 2>/dev/null)
+  for key in ${SAVED_PODS}; do cat "${dir}/${key}"; done >"${OPLOG}"
 }
 
 # secret_scan <file ...>: prints file:line of every line that looks like secret material, and never the line.
@@ -909,7 +958,26 @@ group_state() {
     ok=$?
     check "state 7" "tlm-tenant-operator can-i ${verb} ${res}$([[ ${t} == - ]] || echo " in tenant-${t}"): ${want}" "${ok}" "got ${got}"
   done
+  note "## state 7: both operators may hold a leader Lease in ${OP_NS} and nowhere else, and may not delete one"
+  for sa in tlm-tenant-operator tlm-extended-namespace-operator; do
+    printf '$ %s\n' "for each verb and namespace: k auth can-i <verb> leases.coordination.k8s.io -n <namespace> --as=system:serviceaccount:${OP_NS}:${sa}" >>"${EV}"
+    got="$(lease_access "${sa}" "${OP_NS}")"
+    [[ "${got}" == "get=yes list=yes watch=yes create=yes update=yes patch=yes delete=no" ]]
+    check "state 7" "${sa}: every Lease verb but delete in ${OP_NS}" $? "${got}"
+    got="$(lease_access "${sa}" "tenant-${T1}")"
+    [[ "${got}" == "get=no list=no watch=no create=no update=no patch=no delete=no" ]]
+    check "state 7" "${sa}: no Lease verb in tenant-${T1}" $? "${got}"
+  done
   return 0
+}
+
+# lease_access <ServiceAccount> <namespace>: "<verb>=<yes|no>" for each verb on Leases. An error is neither.
+lease_access() {
+  local verb out=""
+  for verb in get list watch create update patch delete; do
+    out+="${out:+ }${verb}=$(k auth can-i "${verb}" leases.coordination.k8s.io -n "$2" --as="system:serviceaccount:${OP_NS}:$1" 2>&1 | tail -1)"
+  done
+  printf '%s\n' "${out}"
 }
 
 group_traffic() {
@@ -1102,7 +1170,7 @@ group_idempotency() {
   ev_open 45-idempotency.txt "Idempotency: quiet period and operator restart (idempotency 60, 61)"
   ensure_ready "${T1}" "${T2}" || { check "setup" "both Tenants Ready" 1; return 0; }
   load_blueprints
-  local before now t_start changed="" restarts0 old_pod new_pod
+  local before now t_start changed="" restarted
   before="$(for t in "${T1}" "${T2}"; do snapshot "${t}"; done)"
   note "## snapshot before the quiet period ($(wc -l <<<"${before}") lines)"
   note "${before}"
@@ -1118,9 +1186,9 @@ group_idempotency() {
   diff <(echo "${before}") <(echo "${now:-${before}}") | tee -a "${EV}"
   [[ -z "${changed}" ]]
   check "idempotency 60" "no resourceVersion or lastTransitionTime changed during ${QUIET_SECONDS}s" $? "${changed:-unchanged}"
-  printf '$ %s\n' "k -n ${OP_NS} logs deploy/${OP_DEPLOY} --since-time=${t_start} | grep -ciE 'created child|pruned child|deleted ingress object|status changed'" >>"${EV}"
+  printf '$ %s\n' "k -n ${OP_NS} logs -l ${OP_SELECTOR} --all-containers --tail=-1 --since-time=${t_start} | grep -ciE 'created child|pruned child|deleted ingress object|status changed'" >>"${EV}"
   local logs writes W_DESC='"created child", "pruned child", "deleted ingress object", "status changed"'
-  logs="$(k -n "${OP_NS}" logs deploy/"${OP_DEPLOY}" --since-time="${t_start}" 2>&1)"
+  logs="$(operator_logs --since-time="${t_start}" 2>&1)"
   writes="$(grep -ciE 'created child|pruned child|deleted ingress object|status changed' <<<"${logs}")"
   note "  operator log lines in the window: $(grep -c . <<<"${logs}"), write lines (${W_DESC}): ${writes}"
   grep -iE 'created child|pruned child|deleted ingress object|status changed' <<<"${logs}" | head -20 | tee -a "${EV}"
@@ -1129,14 +1197,8 @@ group_idempotency() {
 
   note "## idempotency 61: restart the tenant operator on settled Tenants"
   before="$(for t in "${T1}" "${T2}"; do snapshot "${t}"; done)"
-  old_pod="$(operator_pod)"
-  restarts0="$(operator_restarts)"
-  save_operator_log
-  cmd "k -n ${OP_NS} delete pod ${old_pod} --wait=true"
-  wait_until 180 "a new operator pod Available" bash -c "[[ \"\$(kubectl --context ${CONTEXT} -n ${OP_NS} get pods -l ${OP_SELECTOR} -o jsonpath='{.items[?(@.status.phase==\"Running\")].metadata.name}')\" != ${old_pod} ]]"
-  wait_until 180 "the tenant operator Available" operator_available
-  new_pod="$(operator_pod)"
-  note "operator pod ${old_pod} -> ${new_pod} (restartCount before ${restarts0})"
+  restart_operator
+  restarted=$?
   changed=""
   end=$((SECONDS + RESTART_SETTLE))
   while ((SECONDS < end)); do
@@ -1148,8 +1210,8 @@ group_idempotency() {
   [[ "${now}" == "${before}" ]] || changed=yes
   note "\$ diff <(snapshot before) <(snapshot after restart)"
   diff <(echo "${before}") <(echo "${now}") | tee -a "${EV}"
-  [[ -z "${changed}" && "${new_pod}" != "${old_pod}" ]]
-  check "idempotency 61" "no resourceVersion changed in the ${RESTART_SETTLE}s after the operator restart" $?
+  [[ -z "${changed}" && "${restarted}" -eq 0 ]]
+  check "idempotency 61" "another pod leads, and no resourceVersion changed in the ${RESTART_SETTLE}s after the operator restart" $?
   return 0
 }
 
@@ -1404,9 +1466,9 @@ group_testblueprints() {
   r1="$(operator_restarts)"
   [[ "${r1}" == "${r0}" ]]
   check "testblueprints 29" "the operator pod's restartCount did not change" $? "${r0} -> ${r1}"
-  printf '$ %s\n' "k -n ${OP_NS} logs deploy/${OP_DEPLOY} --since=90s | grep -i cycle | tail -20" >>"${EV}"
-  k -n "${OP_NS}" logs deploy/"${OP_DEPLOY}" --since=90s 2>&1 | grep -i cycle | tail -20 | tee -a "${EV}"
-  note "  cycle log lines in the last 90s: $(k -n "${OP_NS}" logs deploy/"${OP_DEPLOY}" --since=90s 2>&1 | grep -ci cycle) (backoff keeps this small; a hot loop gives thousands)"
+  printf '$ %s\n' "k -n ${OP_NS} logs -l ${OP_SELECTOR} --all-containers --tail=-1 --since=90s | grep -i cycle | tail -20" >>"${EV}"
+  operator_logs --since=90s 2>&1 | grep -i cycle | tail -20 | tee -a "${EV}"
+  note "  cycle log lines in the last 90s: $(operator_logs --since=90s 2>&1 | grep -ci cycle) (backoff keeps this small; a hot loop gives thousands)"
   cmd "k delete serviceblueprint e2e-cycle-a e2e-cycle-b"
   wait_until "${READY_TIMEOUT}" "Tenant ${T2} recovers to Ready" tenant_ready "${T2}"
   check "testblueprints 29" "removing the cycle lets ${T2} recover to TenantReady=True" $?
@@ -1434,7 +1496,7 @@ group_deletion() {
   cmd "k wait --for=delete namespace/tenant-${T2} --timeout=$((300 - (SECONDS - t0)))s"
   local rc=$?
   note "  ${T2} cleaned up in $((SECONDS - t0))s"
-  [[ "${rc}" -eq 0 && $((SECONDS - t0)) -le 300 ]] && ! k get namespace "tenant-${T2}" >/dev/null 2>&1
+  [[ "${rc}" -eq 0 && $((SECONDS - t0)) -le 300 ]] && absent namespace "tenant-${T2}"
   check "deletion 63" "ExtendedNamespace ${T2} and namespace tenant-${T2} are gone within 300s" $?
   out="$(cmd "k get namespaces,extendednamespaces --no-headers 2>&1 | grep -E 'Terminating|${T2}' || true")"
   [[ -z "$(grep -vE '^\$ ' <<<"${out}")" ]]
@@ -1456,6 +1518,7 @@ group_deletion() {
   save_operator_log
   cmd "k -n ${OP_NS} delete pod -l ${OP_SELECTOR} --wait=true"
   wait_until 180 "the tenant operator Available" operator_available
+  wait_until 120 "a new operator pod to lead" operator_settled
   wait_until "${READY_TIMEOUT}" "Tenant ${T2} Ready again" tenant_ready "${T2}"
   check "deletion 64" "the recreated Tenant ${T2} provisions to Ready" $?
   local inv_after
@@ -1481,7 +1544,7 @@ operator_log_report() {
   local raw="${EVIDENCE_DIR}/53-operator.log" n not_json no_tenant spec hits
   cp "${OPLOG}" "${raw}" 2>/dev/null || : >"${raw}"
   n="$(grep -c . "${raw}")"
-  note "collected ${n} lines from pods:${SAVED_PODS}(since ${RUN_START_TS}) into 53-operator.log"
+  note "collected ${n} lines from pods: ${SAVED_PODS} (since ${RUN_START_TS}) into 53-operator.log"
   printf '$ %s\n' "jq -R '. as \$l | try (fromjson|empty) catch \$l' 53-operator.log | wc -l   # lines that are not JSON" >>"${EV}"
   not_json="$(jq -R -r '. as $l | try (fromjson|empty) catch $l' "${raw}" | grep -c .)"
   note "  ${not_json}"
@@ -1703,6 +1766,7 @@ self_test() {
   bs_self_test
   hd_self_test
   fin_self_test
+  fo_self_test
   sr_self_test
 
   echo "self-test: ${n} tests, ${fails} failed"
@@ -1734,8 +1798,8 @@ main() {
     command -v "${tool}" >/dev/null || { echo "missing tool: ${tool}" >&2; exit 2; }
   done
   python3 -I -c 'import yaml' 2>/dev/null || { echo "python3 needs PyYAML (for the golden comparison)" >&2; exit 2; }
-  if [[ " ${groups[*]} " == *" bootstrap "* || " ${groups[*]} " == *" hardening "* || " ${groups[*]} " == *" finalizer "* || " ${groups[*]} " == *" search "* ]]; then
-    for tool in helm od; do command -v "${tool}" >/dev/null || { echo "missing tool: ${tool} (bootstrap, hardening, finalizer and search groups)" >&2; exit 2; }; done
+  if [[ " ${groups[*]} " == *" bootstrap "* || " ${groups[*]} " == *" hardening "* || " ${groups[*]} " == *" finalizer "* || " ${groups[*]} " == *" failover "* || " ${groups[*]} " == *" search "* ]]; then
+    for tool in helm od; do command -v "${tool}" >/dev/null || { echo "missing tool: ${tool} (bootstrap, hardening, finalizer, failover and search groups)" >&2; exit 2; }; done
   fi
   if [[ " ${groups[*]} " == *" webhooks "* ]]; then
     command -v openssl >/dev/null || { echo "missing tool: openssl (webhooks group, certificate serials)" >&2; exit 2; }
@@ -1771,7 +1835,10 @@ source "${E2E}/hardening.sh"
 # The finalizer group (f0 to f9) and its self-tests. It uses the helpers of the four files above.
 # shellcheck source=hack/e2e/finalizer.sh
 source "${E2E}/finalizer.sh"
-# The search group (s0 to s9) and its self-tests. It uses the helpers of the five files above.
+# The failover group and its self-tests. It uses the helpers of the files above.
+# shellcheck source=hack/e2e/failover.sh
+source "${E2E}/failover.sh"
+# The search group (s0 to s9) and its self-tests. It uses the helpers of the six files above.
 # shellcheck source=hack/e2e/search.sh
 source "${E2E}/search.sh"
 

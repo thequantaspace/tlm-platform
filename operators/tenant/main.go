@@ -46,6 +46,12 @@ import (
 // +kubebuilder:rbac:groups=authentication.k8s.io,resources=tokenreviews,verbs=create
 // +kubebuilder:rbac:groups=authorization.k8s.io,resources=subjectaccessreviews,verbs=create
 
+// Leader election holds a Lease and records its events in the operator's own namespace. It still records
+// them through the core events API, not events.k8s.io.
+// +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;watch,namespace=tlm-system
+// +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=create;update;patch,namespace=tlm-system
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch,namespace=tlm-system
+
 // tlsOptions apply to the webhook and metrics servers: TLS 1.3, and HTTP/1.1
 // only, which keeps them clear of the HTTP/2 stream-reset CVEs.
 func tlsOptions() []func(*tls.Config) {
@@ -56,7 +62,7 @@ func tlsOptions() []func(*tls.Config) {
 }
 
 func main() {
-	var probeAddr, metricsAddr, certDir, clientCertDir, gatewayAddress string
+	var probeAddr, metricsAddr, certDir, clientCertDir, gatewayAddress, leaderElectionNamespace string
 	var webhookPort int
 	var leaderElect bool
 	var deletionBlockedAfter time.Duration
@@ -67,7 +73,10 @@ func main() {
 	flag.IntVar(&webhookPort, "webhook-port", 9443, "Port the validating webhook server listens on.")
 	flag.StringVar(&certDir, "webhook-cert-dir", "/tmp/k8s-webhook-server/serving-certs",
 		"Directory holding tls.crt and tls.key, for the webhook server and the metrics endpoint.")
-	flag.BoolVar(&leaderElect, "leader-elect", false, "Enable leader election for the manager.")
+	flag.BoolVar(&leaderElect, "leader-elect", true,
+		"Reconcile only while holding the leader Lease, so several replicas are safe; false for a local run.")
+	flag.StringVar(&leaderElectionNamespace, "leader-election-namespace", "",
+		"Namespace of the leader Lease; empty means the pod's own. Needed outside a cluster with --leader-elect.")
 	flag.StringVar(&opts.ConfigFile, "config-file", "/etc/tlm-tenant/config.yaml", "Path of the configuration file.")
 	flag.StringVar(&opts.RootDomain, "root-domain", os.Getenv("TLM_ROOT_DOMAIN"),
 		"Root domain of tenant hosts; overrides the file's rootDomain when set. Defaults to $TLM_ROOT_DOMAIN.")
@@ -111,11 +120,18 @@ func main() {
 			CertDir: certDir,
 			TLSOpts: tlsOptions(),
 		}),
-		HealthProbeBindAddress: probeAddr,
-		LeaderElection:         leaderElect,
-		LeaderElectionID:       "tenant.tlm.quantaspace.com",
-		Cache:                  controller.CacheOptions(),
-		Client:                 controller.ClientOptions(),
+		HealthProbeBindAddress:  probeAddr,
+		LeaderElection:          leaderElect,
+		LeaderElectionID:        "tenant.tlm.quantaspace.com",
+		LeaderElectionNamespace: leaderElectionNamespace,
+		// A leader that can't reach the API server may take 2 + 10 + 10 s after its last renewal to exit: a retry
+		// period, the renew deadline and the attempt to release. Its Lease must outlast that.
+		LeaseDuration: new(25 * time.Second),
+		// The manager releases once its work has stopped, or once its graceful timeout (30 s) has passed. Keep that
+		// timeout above the pod's grace period, so work that doesn't stop is killed with the Lease still held.
+		LeaderElectionReleaseOnCancel: true,
+		Cache:                         controller.CacheOptions(),
+		Client:                        controller.ClientOptions(),
 	})
 	if err != nil {
 		setupLog.Error(err, "creating manager")

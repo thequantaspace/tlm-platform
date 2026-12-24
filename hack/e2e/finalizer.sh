@@ -334,7 +334,7 @@ fin_flag_patch() { # <duration>
   save_operator_log
   FIN_FLAG_PATCHED=1
   cmd "k -n ${OP_NS} patch deploy ${OP_DEPLOY} --type=json -p '[{\"op\":\"replace\",\"path\":\"/spec/template/spec/containers/${i}/args\",\"value\":${args}}]'" &&
-    cmd "k -n ${OP_NS} rollout status deploy/${OP_DEPLOY} --timeout=180s" && wait_until 180 "the tenant operator Available" operator_available
+    operator_rollout && wait_until 180 "the tenant operator Available" operator_available
 }
 fin_flag_restore() {
   [[ "${FIN_FLAG_PATCHED}" -eq 1 && -s "${FIN_ARGS_BACKUP}" ]] || return 0
@@ -344,7 +344,7 @@ fin_flag_restore() {
   save_operator_log
   cmd "k -n ${OP_NS} patch deploy ${OP_DEPLOY} --type=json -p '[{\"op\":\"replace\",\"path\":\"/spec/template/spec/containers/${i}/args\",\"value\":$(cat "${FIN_ARGS_BACKUP}")}]'" || return 1
   FIN_FLAG_PATCHED=0
-  cmd "k -n ${OP_NS} rollout status deploy/${OP_DEPLOY} --timeout=180s"
+  operator_rollout
 }
 
 fin_redis_op_down() {
@@ -589,7 +589,7 @@ fin_deletion() {
   wait_until 60 "Tenant ${t} gone" tenant_absent "${t}"
   FIN_NOV_DELETED=1 FIN_DONE=$((FIN_DONE + 1))
   left="$(k get httproutes.gateway.networking.k8s.io -A -o json | jq -r --arg h "${host}" '.items[]|select((.spec.hostnames // [])|index($h))|"\(.metadata.namespace)/\(.metadata.name)"' | tr '\n' ' ')"
-  tenant_absent "${t}" && ! k get extendednamespace "${t}" >/dev/null 2>&1 && ! k get namespace "${ns}" >/dev/null 2>&1 && [[ -z "${left}" ]]
+  tenant_absent "${t}" && absent extendednamespace "${t}" && absent namespace "${ns}" && [[ -z "${left}" ]]
   check "finalizer 12" "no Tenant, ExtendedNamespace or namespace of ${t}, and no HTTPRoute with ${host} in any namespace" $? "${left}"
   # shellcheck disable=SC2016
   wait_until 120 "the PersistentVolumes of ${ns} to go" bash -c '! kubectl --context "$0" get pv -o json | jq -e --arg ns "$1" "[.items[]|select(.spec.claimRef.namespace==\$ns)]|length>0" >/dev/null' "${CONTEXT}" "${ns}"

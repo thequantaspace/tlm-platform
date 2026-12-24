@@ -241,14 +241,15 @@ hd_read_new_mail() { # <tenant>: reads and checks the newest unread message (rea
   read_welcome "$1" "${id}"
 }
 
-hd_redis_down() { # <tenant>: the redis Helm operator to 0 (it would undo the scale), then the StatefulSet to 0
+hd_redis_down() { # <tenant>: the redis Helm operator to 0 (it would undo the scale, also
+                  # while it still terminates, so we wait until its pod is gone), then the StatefulSet to 0
   local ns="tenant-$1"
   HD_REDIS_OP_REPLICAS="$(k -n "${NEXUS_OPERATORS_NS}" get deploy "${HD_REDIS_OPERATOR}" -o jsonpath='{.spec.replicas}')"
   HD_REDIS_STS_REPLICAS="$(k -n "${ns}" get sts "${HD_REDIS_STS}" -o jsonpath='{.spec.replicas}')"
   [[ "${HD_REDIS_OP_REPLICAS}" =~ ^[0-9]+$ && "${HD_REDIS_STS_REPLICAS}" =~ ^[1-9][0-9]*$ ]] || return 1
   HD_REDIS_DOWN=1
   cmd "k -n ${NEXUS_OPERATORS_NS} scale deploy/${HD_REDIS_OPERATOR} --replicas=0" &&
-    wait_until 120 "${HD_REDIS_OPERATOR} at 0 pods" bash -c "[[ \"\$(kubectl --context ${CONTEXT} -n ${NEXUS_OPERATORS_NS} get deploy ${HD_REDIS_OPERATOR} -o jsonpath='{.status.replicas}')\" =~ ^0?\$ ]]" &&
+    wait_until 120 "${HD_REDIS_OPERATOR}'s pods to go" bash -c "[[ -z \"\$(kubectl --context ${CONTEXT} -n ${NEXUS_OPERATORS_NS} get pods -l app.kubernetes.io/name=${HD_REDIS_OPERATOR} -o name)\" ]]" &&
     cmd "k -n ${ns} scale sts/${HD_REDIS_STS} --replicas=0" &&
     wait_until 180 "the redis pods of ${ns} to go" bash -c "[[ -z \"\$(kubectl --context ${CONTEXT} -n ${ns} get pods -l ${HD_REDIS_SELECTOR} -o name)\" ]]"
 }
@@ -408,6 +409,7 @@ hd_dedupe() {
   check "hardening 1" "sts/${HD_REDIS_STS} and ${HD_REDIS_OPERATOR} are back at their replicas" $?
   wait_until "${BOOTSTRAP_TIMEOUT}" "invitationSent on ${t}" tenant_is "${t}" '.status.invitationSent==true'
   check "hardening 1" "the retried invite succeeds: invitationSent true, reason $(cond "${t}" AdminProvisioned reason)" $?
+  scrape_now "${ns}"   # or the last slow 503 would count as a send after HD_BACK_T
   HD_BACK_T="$(date -u +%s)"
   wait_until 60 "message $((n0 + 1)) to the admin of ${t}" mail_count_is "${t}" $((n0 + 1))
   sleep 30
@@ -445,7 +447,7 @@ hd_restart() {
 
   note "## restart the tenant operator right after the resend"
   save_operator_log
-  cmd "k -n ${OP_NS} rollout restart deploy/${OP_DEPLOY}" && cmd "k -n ${OP_NS} rollout status deploy/${OP_DEPLOY} --timeout=180s"
+  cmd "k -n ${OP_NS} rollout restart deploy/${OP_DEPLOY}" && operator_rollout
   check "hardening 2" "kubectl rollout restart of ${OP_DEPLOY} completed" $?
   s2="$(hd_sent_at "${t}")"
   [[ -n "${s2}" && "${s2}" == "${s1}" ]]

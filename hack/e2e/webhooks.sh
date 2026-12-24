@@ -62,7 +62,7 @@ HELD_TENANTS=0                    # 1 while a Tenant of ours holds HOLD_FINALIZE
 ECHO_CREATED=0
 MINIMAL_FEATURES='{}'
 T2_DOC="" PROBE_BASE=""
-METRICS_BEFORE_DENIALS="" METRICS_BEFORE_ADMISSIONS="" METRICS_POD=""
+METRICS_BEFORE_DENIALS="" METRICS_BEFORE_ADMISSIONS="" METRICS_PODS=""
 declare -A DENIED=()      # "<kind>/<rule>" -> webhook denials we saw in this run
 declare -A DENIED_REQ=()  # kind -> webhook-denied requests we saw in this run
 
@@ -539,13 +539,14 @@ stop_route_watch() {
   SAMPLER_PID="" WATCH_PID=""
 }
 
-# served_cert <pem out> [CA file]: the certificate the webhook serves, through a short port-forward to the
-# Service. With a CA file it also sets VERIFY to openssl's verdict for that CA and the Service DNS name.
+# served_cert <pem out> [CA file] [pod]: the certificate the webhook serves, through a short port-forward to the
+# Service, which picks one pod, or to that pod. With a CA file it also sets VERIFY to openssl's verdict for that CA and the Service DNS name.
 VERIFY=""
 served_cert() {
-  local port=$((20000 + RANDOM % 20000)) i dns="${WH_SERVICE}.${OP_NS}.svc"
+  local port=$((20000 + RANDOM % 20000)) i dns="${WH_SERVICE}.${OP_NS}.svc" target=("svc/${WH_SERVICE}" 443)
+  [[ -z "${3:-}" ]] || target=("pod/$3" webhook)
   : >"$1"
-  bg_kubectl "${TMP}/pf.log" -n "${OP_NS}" port-forward "svc/${WH_SERVICE}" "${port}:443"
+  bg_kubectl "${TMP}/pf.log" -n "${OP_NS}" port-forward "${target[0]}" "${port}:${target[1]}"
   PF_PID="${BG_PID}"
   for i in $(seq 50); do grep -q Forwarding "${TMP}/pf.log" 2>/dev/null && break; sleep 0.2; done
   openssl s_client -connect "127.0.0.1:${port}" -servername "${dns}" </dev/null 2>/dev/null | openssl x509 >"$1" 2>/dev/null
@@ -572,11 +573,11 @@ prom_admissions() {
   promq "sum by (kind, allowed) (tlm_webhook_admission_total{namespace=\"${OP_NS}\"})" |
     jq -r '.data.result[]|"\(.metric.kind)/\(.metric.allowed) \(.value[1])"' | sort
 }
-# op_scraped_after <epoch>: the operator's scrape target has a sample that started after epoch + 1 (whole seconds
+# op_scraped_after <epoch>: every operator pod's scrape target has a sample that started after epoch + 1 (whole seconds
 # rounded down, as in scraped_after), so a scrape already running when the request ended never counts.
 op_scraped_after() {
   local v
-  v="$(promq "max(timestamp(up{namespace=\"${OP_NS}\",job=\"${WH_METRICS_JOB}\"}))" | jq -r '.data.result[0].value[1] // 0')"
+  v="$(promq "min(timestamp(up{namespace=\"${OP_NS}\",job=\"${WH_METRICS_JOB}\"}))" | jq -r '.data.result[0].value[1] // 0')"
   awk -v v="${v}" -v t="$1" 'BEGIN { exit !(v > t + 1) }'
 }
 value_of() { awk -v k="$1" '$1 == k { print $2; f = 1 } END { if (!f) print 0 }' <<<"$2"; }
@@ -630,10 +631,10 @@ wh_config() {
   ensure_ready "${T1}" "${T2}" || { check "setup" "both Tenants Ready" 1; return 1; }
   wh_setup_common
   doc probe-unknown.json "$(tenant_new e2e-webhook-probe e2e-webhook-probe '.spec.features={"e2e-webhook-probe-unknown":{"enabled":true}}')"
-  METRICS_POD="$(operator_pod)"
+  METRICS_PODS="$(operator_instances)"
   METRICS_BEFORE_DENIALS="$(prom_denials)"
   METRICS_BEFORE_ADMISSIONS="$(prom_admissions)"
-  note "  metrics baseline taken from pod ${METRICS_POD} (see 62-webhook-metrics.txt)"
+  note "  metrics baseline taken from ${METRICS_PODS} (see 62-webhook-metrics.txt)"
   local vwc ok w path res svc eps
 
   note "## webhooks 45: TLM registers no mutating webhook"
@@ -714,12 +715,15 @@ wh_config() {
   [[ "${slow}" -eq 0 ]]
   check "webhooks 49" "every one answered in under 1000 ms, kubectl start-up included" $? "${times[*]}"
 
-  note "## webhooks 55: the tenant operator's ClusterRole"
+  note "## webhooks 55: the tenant operator's ClusterRole, and its Role in ${OP_NS}"
   local role
   try "k get clusterrole tlm-tenant-operator -o yaml"
   role="$(k get clusterrole tlm-tenant-operator -o json 2>/dev/null)"
   rbac_clean "${role}"
   check "webhooks 55" "the role grants nothing on Secrets, Certificates, Issuers or webhook configurations" $?
+  try "k -n ${OP_NS} get role tlm-tenant-operator -o yaml"
+  rbac_clean "$(k -n "${OP_NS}" get role tlm-tenant-operator -o json 2>/dev/null)"
+  check "webhooks 55" "nor does its Role in ${OP_NS}" $?
   return 0
 }
 
@@ -1002,7 +1006,7 @@ wh_catalog() {
   check "webhooks 30" "${HL}: the unknown key is ignored; E2eSelectedServiceReady is gone" $?
   print_conditions "${HL}"
   note "  operator log lines about e2e-selected for ${HL} (an unknown key is ignored and logged):"
-  k -n "${OP_NS}" logs deploy/"${OP_DEPLOY}" --since=5m 2>/dev/null | grep -F "${HL}" | grep -F 'e2e-selected' | tail -3 | redact_pii | tee -a "${EV}"
+  operator_logs --since=5m 2>/dev/null | grep -F "${HL}" | grep -F 'e2e-selected' | tail -3 | redact_pii | tee -a "${EV}"
   expect_allowed "webhooks 30" "unrelated update of ${HL} (displayName) while its stored spec names a deleted blueprint (ratcheting)" \
     "k patch tenant ${HL} --type=merge -p '{\"spec\":{\"displayName\":\"e2e hooks sel renamed\"}}'"
   wait_until 120 "${HL} status for the new generation" tenant_settled "${HL}"
@@ -1206,10 +1210,10 @@ wh_shipped() {
 
 wh_metrics() {
   ev_open 62-webhook-metrics.txt "Webhook metrics over HTTPS with authentication (webhooks 54)"
-  local t_req after_d after_a missing before_one after_one pod t_one inc_one
-  pod="$(operator_pod)"
-  [[ -n "${METRICS_POD}" && "${pod}" == "${METRICS_POD}" ]]
-  check "webhooks 54" "the operator pod is the one the baseline came from (${METRICS_POD}), so counters did not reset" $? "now ${pod}"
+  local t_req after_d after_a missing before_one after_one pods t_one inc_one
+  pods="$(operator_instances)"
+  [[ -n "${METRICS_PODS}" && "${pods}" == "${METRICS_PODS}" ]]
+  check "webhooks 54" "the operator pods are the ones the baseline came from (${METRICS_PODS}, as pod/restartCount), so no counter reset" $? "now ${pods}"
   note "## the scrape: Prometheus target for job ${WH_METRICS_JOB} (ServiceMonitor, HTTPS, bearer token)"
   printf '$ %s\n' "k get --raw /api/v1/namespaces/${OBS_NS}/services/kps-prometheus:9090/proxy/api/v1/targets?state=active | jq '<targets of job ${WH_METRICS_JOB}>'" >>"${EV}"
   OUT="$(k get --raw "/api/v1/namespaces/${OBS_NS}/services/kps-prometheus:9090/proxy/api/v1/targets?state=active" 2>&1)"
@@ -1275,7 +1279,7 @@ wh_metrics() {
 
 wh_renewal() {
   ev_open 63-cert-renewal.txt "The webhook serves a renewed certificate without a restart (webhooks 46 bundle check, 47)"
-  local pem="${TMP}/served.pem" ca="${TMP}/bundle.crt" s0 s1 sec0 r0 r1 pod0 bundle0 bundle1
+  local pem="${TMP}/served.pem" ca="${TMP}/bundle.crt" s0 s1 sec0 pods0 pods1 bundle0 bundle1
   printf '$ %s\n' "k get validatingwebhookconfiguration ${WH_CONFIG} -o jsonpath='{.webhooks[0].clientConfig.caBundle}' | base64 -d > \$BUNDLE   # public CA" >>"${EV}"
   k get validatingwebhookconfiguration "${WH_CONFIG}" -o jsonpath='{.webhooks[0].clientConfig.caBundle}' | base64 -d >"${ca}" 2>/dev/null
   bundle0="$(sha256sum <"${ca}" | cut -d' ' -f1)"
@@ -1287,19 +1291,23 @@ wh_renewal() {
   check "webhooks 46" "the caBundle verifies the served certificate for ${WH_SERVICE}.${OP_NS}.svc" $?
   sec0="$(secret_cert_serial)"
   note "  ${WH_TLS_SECRET} tls.crt serial ${sec0} (public certificate; tls.key is never read)"
-  pod0="$(operator_pod)"; r0="$(operator_restarts)"
+  pods0="$(operator_instances)"
   cmd "k -n ${OP_NS} delete secret ${WH_TLS_SECRET}"
   wait_until 300 "cert-manager to issue a new serving certificate" bash -c \
     "s=\$(kubectl --context ${CONTEXT} -n ${OP_NS} get secret ${WH_TLS_SECRET} -o 'jsonpath={.data.tls\\.crt}' 2>/dev/null | base64 -d | openssl x509 -noout -serial 2>/dev/null); [[ -n \"\$s\" && \"\$s\" != serial=${sec0} ]]"
   check "webhooks 47" "the Secret holds a new certificate" $? "now $(secret_cert_serial)"
-  served_new() { served_cert "${pem}" && [[ "$(serial_of "${pem}")" != "${s0}" ]]; }
-  wait_until 300 "the webhook to serve the new certificate" served_new
-  check "webhooks 47" "within 5 minutes the webhook serves a new serial" $?
+  served_new() {   # by every replica: each one reloads its own copy of the Secret
+    local p
+    for p in ${pods0}; do served_cert "${pem}" "" "${p%/*}" && [[ "$(serial_of "${pem}")" != "${s0}" ]] || return 1; done
+    [[ -n "${pods0}" ]]
+  }
+  wait_until 300 "every operator pod to serve the new certificate" served_new
+  check "webhooks 47" "within 5 minutes every operator pod's webhook serves a new serial" $?
   s1="$(serial_of "${pem}")"
   note "  served serial ${s0} -> ${s1}"
-  r1="$(operator_restarts)"
-  [[ "$(operator_pod)" == "${pod0}" && "${r1}" == "${r0}" ]]
-  check "webhooks 47" "the same pod ${pod0}, restartCount ${r0} -> ${r1}" $?
+  pods1="$(operator_instances)"
+  [[ -n "${pods0}" && "${pods1}" == "${pods0}" ]]
+  check "webhooks 47" "the same pods with the same restartCounts: ${pods0} -> ${pods1}" $?
   k get validatingwebhookconfiguration "${WH_CONFIG}" -o jsonpath='{.webhooks[0].clientConfig.caBundle}' | base64 -d >"${ca}" 2>/dev/null
   bundle1="$(sha256sum <"${ca}" | cut -d' ' -f1)"
   note "  sha256(caBundle) ${bundle0} -> ${bundle1}"
@@ -1424,7 +1432,7 @@ cf_pair() {
   [[ -s "${M}/probe-unknown.json" ]] || doc probe-unknown.json "$(tenant_new e2e-webhook-probe e2e-webhook-probe '.spec.features={"e2e-webhook-probe-unknown":{"enabled":true}}')"
   extract_ca || { check "setup" "root CA extracted" 1; return 1; }
   delete_e2e_tenants
-  local host="${CONFLICT_SUB}.${ROOT_DOMAIN}" base="${EVIDENCE_DIR}/65-httproute" ca cb a1 a2 b1 b2 t_req snap1 snap2 g lbl old_pod
+  local host="${CONFLICT_SUB}.${ROOT_DOMAIN}" base="${EVIDENCE_DIR}/65-httproute" ca cb a1 a2 b1 b2 t_req snap1 snap2 g lbl restarted
   note "## setup: route watch, webhook removed, ${CA_T} then ${CB_T} with subdomain ${CONFLICT_SUB}, webhook restored"
   printf '$ %s\n' "kubectl get httproutes -A -w --output-watch-events -o wide > 65-httproute.watch & (every 1s) k get httproutes -A -o json | jq '<epoch ns name hostnames>' > 65-httproute.samples" >>"${EV}"
   start_route_watch "${base}"
@@ -1522,16 +1530,14 @@ cf_pair() {
   }
   snap1="$(conflict_snapshot)"
   note "${snap1}"
-  old_pod="$(operator_pod)"
-  save_operator_log
-  cmd "k -n ${OP_NS} delete pod ${old_pod} --wait=true"
-  wait_until 180 "the tenant operator Available" operator_available
+  restart_operator
+  restarted=$?
   sleep "${RESTART_SETTLE}"
   snap2="$(conflict_snapshot)"
   note "\$ diff <(snapshot before) <(snapshot ${RESTART_SETTLE}s after the restart)"
   diff <(echo "${snap1}") <(echo "${snap2}") | tee -a "${EV}"
-  [[ -n "${snap1}" && "${snap1}" == "${snap2}" && "$(operator_pod)" != "${old_pod}" ]]
-  check "conflict 41" "after the restart neither Tenant's IngressReady or TenantReady changed, and no HTTPRoute's resourceVersion changed" $?
+  [[ -n "${snap1}" && "${snap1}" == "${snap2}" && "${restarted}" -eq 0 ]]
+  check "conflict 41" "another operator pod leads, and after the restart neither Tenant's IngressReady or TenantReady changed, and no HTTPRoute's resourceVersion changed" $?
 
   note "## conflict 42: delete the holder ${CA_T}; ${CB_T} takes the host with no edit"
   g="$(tenant_gen "${CB_T}")"
@@ -1960,11 +1966,14 @@ wh_self_test() {
   DENIED=() DENIED_REQ=()
   EV="${saved_ev}" CUR="${saved_cur}" M="${saved_m}"
 
-  # RBAC: the operator's ClusterRole, read from config/tenant/rbac/role.yaml, grants nothing on Secrets,
-  # certificates, issuers or webhook configurations.
-  local role
-  role="$(python3 -I -c 'import sys,json,yaml; print(json.dumps(yaml.safe_load(open(sys.argv[1]))))' "${ROOT}/config/tenant/rbac/role.yaml")"
+  # RBAC: the operator's ClusterRole and its Role in tlm-system, read from config/tenant/rbac/role.yaml, grant
+  # nothing on Secrets, certificates, issuers or webhook configurations.
+  local roles role
+  roles="$(python3 -I -c 'import sys,json,yaml; print(json.dumps([d for d in yaml.safe_load_all(open(sys.argv[1])) if d]))' "${ROOT}/config/tenant/rbac/role.yaml")"
+  role="$(jq -c '.[]|select(.kind=="ClusterRole")' <<<"${roles}")"
+  t "role.yaml holds one ClusterRole and one Role" pass jq -e 'map(.kind)|sort==["ClusterRole","Role"]' <<<"${roles}"
   t "rbac_clean: the operator's ClusterRole" pass rbac_clean "${role}"
+  t "rbac_clean: the operator's Role" pass rbac_clean "$(jq -c '.[]|select(.kind=="Role")' <<<"${roles}")"
   t "rbac_clean: secrets get added" fail rbac_clean "$(jq -c '.rules+=[{apiGroups:[""],resources:["secrets"],verbs:["get"]}]' <<<"${role}")"
   t "rbac_clean: webhook configuration patch added" fail rbac_clean \
     "$(jq -c '.rules+=[{apiGroups:["admissionregistration.k8s.io"],resources:["validatingwebhookconfigurations"],verbs:["patch"]}]' <<<"${role}")"

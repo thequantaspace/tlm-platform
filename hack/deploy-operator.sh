@@ -19,6 +19,7 @@
 # nothing new. Safe to rerun.
 # When config/<name> renders a ValidatingWebhookConfiguration (the tenant operator),
 # we return only once the API server reaches the webhooks: see wait_for_tenant_webhooks.
+# When the live operator runs without leader election, we stop it before we apply: see stop_unelected_operator.
 # Env: TLM_ROOT_DOMAIN, for tenant only: replaces the default rootDomain in its ConfigMap.
 # For tenant, we also fill --gateway-address with the shared Envoy Service, which the onboarding smoke
 # check dials: on kind, a tenant host resolves to 127.0.0.1 inside the pod.
@@ -178,6 +179,58 @@ check_webhook_manifests() {
   done
 }
 
+# Prints the live Deployment's name and replicas, then one container argument per line. Prints nothing when it
+# doesn't exist.
+live_operator() {
+  k -n "${OPERATOR_NAMESPACE}" get deploy "tlm-$1-operator" --ignore-not-found \
+    -o 'jsonpath={.metadata.name} {.spec.replicas}{"\n"}{range .spec.template.spec.containers[*].args[*]}{@}{"\n"}{end}'
+}
+
+# True when live_operator's output is a Deployment that doesn't elect a leader.
+runs_without_election() { [[ -n "$1" ]] && ! grep -qxF -- '--leader-elect=true' <<<"$1"; }
+
+# No pod of the Deployment can still run the operator. pod-template-hash, with any value, keeps the pods of its older
+# ReplicaSets in and pods that only carry the operator's label out. A Failed pod (evicted, for example) stays after a
+# scale to 0, but its containers have ended.
+no_operator_pods() {
+  local pods
+  pods="$(k -n "${OPERATOR_NAMESPACE}" get pods -l "app.kubernetes.io/name=tlm-$1-operator,pod-template-hash" \
+    --field-selector=status.phase!=Failed,status.phase!=Succeeded -o name)" || return 1
+  [[ -z "${pods}" ]] || { echo "still there: ${pods}"; return 1; }
+}
+
+# An operator without leader election ignores the Lease. The rolling update would start a pod that leads beside it,
+# and both would write. So we scale it to 0 first and wait until its pods are gone. The apply puts the manifest's
+# replicas back. When we exit before the apply succeeded, restore_replicas brings the operator back, and a rerun
+# does the same again.
+stop_unelected_operator() {
+  local name="$1" live replicas
+  live="$(live_operator "${name}")" || die "cannot read deploy/tlm-${name}-operator"
+  runs_without_election "${live}" || return 0
+  read -r _ replicas <<<"${live}"
+  [[ "${replicas}" =~ ^[0-9]+$ ]] || die "cannot read the replicas of deploy/tlm-${name}-operator"
+  log "tlm-${name}-operator runs without leader election; stopping its ${replicas} replica(s) before the new one starts"
+  # shellcheck disable=SC2064  # the name and the count of this moment
+  trap "restore_replicas '${name}' '${replicas}'" EXIT
+  trap 'exit 130' INT TERM HUP   # so the EXIT trap runs
+  k -n "${OPERATOR_NAMESPACE}" scale "deploy/tlm-${name}-operator" --replicas=0
+  poll "tlm-${name}-operator still has pods" no_operator_pods "${name}"
+}
+
+# The EXIT trap from the scale to 0 until the apply succeeded. It is safe at any point in between: the Deployment is
+# still the old version alone, or already the new one, which elects.
+restore_replicas() {
+  local deploy="deploy/tlm-$1-operator"
+  trap '' INT TERM HUP   # a second Ctrl-C must not stop this
+  printf 'ERROR: the new version was not applied; scaling %s back to %s replica(s)\n' "${deploy}" "$2" >&2
+  if k -n "${OPERATOR_NAMESPACE}" scale "${deploy}" --replicas="$2" >&2; then
+    printf 'ERROR: %s is back at %s replica(s); fix the cause and rerun hack/deploy-operator.sh %s\n' "${deploy}" "$2" "$1" >&2
+  else
+    printf 'ERROR: that failed too, so no operator runs. Run: kubectl --context %s -n %s scale %s --replicas=%s\n' \
+      "${CONTEXT}" "${OPERATOR_NAMESPACE}" "${deploy}" "$2" >&2
+  fi
+}
+
 apply_manifests() {
   k apply --server-side --force-conflicts -f - <<<"$1"
 }
@@ -324,7 +377,9 @@ main() {
   log "loading ${image} into kind cluster ${CLUSTER_NAME}"
   load_image "${name}" "${image}"
   log "applying config/${name}"
-  apply_manifests "${rendered}"
+  stop_unelected_operator "${name}"
+  apply_manifests "${rendered}" || die "cannot apply config/${name}"
+  trap - EXIT INT TERM HUP   # the new version is in place: nothing to restore
   roll_on_config_change "${name}"
   if [[ "${name}" == tenant ]]; then
     # The kubelet can't start the pod until the client certificate's Secret exists.
@@ -337,4 +392,7 @@ main() {
   fi
 }
 
-main "$@"
+# Sourcing the file defines the functions without deploying anything (hack/tenant-e2e.sh --self-test).
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
