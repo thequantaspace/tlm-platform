@@ -57,11 +57,32 @@ k() { kubectl --context "${CONTEXT}" "$@"; }
 
 usage() { die "usage: hack/deploy-operator.sh <name>"; }
 
+# Prints the image ID of a reference, or nothing when it doesn't exist.
+image_id() { docker image inspect "$1" --format '{{.Id}}' 2>/dev/null || true; }
+
+# drop_superseded <old ID> <reference>: removes the image that a rebuild of the reference replaced, unless another tag
+# still uses it. We remove only that ID, never every untagged image, because those may belong to other projects.
+drop_superseded() {
+  local old="$1" tags
+  [[ -n "${old}" && "${old}" != "$(image_id "$2")" ]] || return 0
+  tags="$(docker image inspect "${old}" --format '{{len .RepoTags}}' 2>/dev/null || echo 1)"
+  [[ "${tags}" == 0 ]] || return 0
+  docker image rm "${old}" >/dev/null 2>&1 || true
+}
+
 # Builds the dev image. Prints nothing; the build log goes to stderr.
 # Build containers use ${DOCKER_BUILD_NETWORK}; nothing from the host is mounted.
+# The compile stage takes gigabytes, so we tag it and delete the one that this build replaced. The current one stays:
+# without it, an unchanged build compiles again.
 build_image() {
-  local name="$1"
-  docker build --network "${DOCKER_BUILD_NETWORK}" -f "${ROOT}/operators/${name}/Dockerfile" -t "tlm-${name}-operator:dev" "${ROOT}" >&2
+  local repo="tlm-$1-operator" stage dev
+  local args=(--network "${DOCKER_BUILD_NETWORK}" -f "${ROOT}/operators/$1/Dockerfile")
+  stage="$(image_id "${repo}:build")"
+  dev="$(image_id "${repo}:dev")"
+  docker build "${args[@]}" --target builder -t "${repo}:build" "${ROOT}" >&2
+  docker build "${args[@]}" -t "${repo}:dev" "${ROOT}" >&2
+  drop_superseded "${stage}" "${repo}:build"
+  drop_superseded "${dev}" "${repo}:dev"
 }
 
 # Prints the first 12 hex digits of the dev image's ID as the content tag. The image ID is a hash
