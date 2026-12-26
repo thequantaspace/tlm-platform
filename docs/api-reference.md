@@ -309,9 +309,11 @@ The tenant operator reads from each child CR: the condition that `readiness.cond
 | Subject | Role | Grants |
 | --- | --- | --- |
 | `tlm-system/tlm-tenant-operator` | ClusterRole `tlm-tenant-operator` | Tenants and their status and finalizers, ServiceBlueprints read only, ExtendedNamespaces, HTTPRoutes and BackendTLSPolicies, Deployments and StatefulSets read only, `get` on namespaces, events, TokenReviews and SubjectAccessReviews. |
+| `tlm-system/tlm-tenant-operator` | Role `tlm-tenant-operator`, in `tlm-system` | For leader election: `get`, `list`, `watch`, `create`, `update` and `patch` on Leases, and `create` and `patch` on core events. |
 | `tlm-system/tlm-tenant-operator` | ClusterRole `tlm-tenant-operator-tenant-secrets`, bound per tenant namespace | `get`, `create`, `patch` and `delete` on Secrets. No `list` or `watch`. |
 | `tlm-system/tlm-tenant-operator` | ClusterRole `tlm-tenant-operator-readiness` | Read CloudNativePG Clusters. |
 | `tlm-system/tlm-tenant-operator` | the app's ClusterRole, such as `tlm-tenant-operator-nexus` | `get`, `list`, `watch`, `create`, `patch` and `delete` on the app's kinds, and `get` on their status. |
 | `tlm-system/tlm-extended-namespace-operator` | ClusterRole `tlm-extended-namespace-operator` | ExtendedNamespaces and their status, Namespaces, ServiceAccounts, Services, ResourceQuotas, LimitRanges, Roles, RoleBindings, NetworkPolicies and Certificates, `bind` on `tlm-tenant-operator-tenant-secrets`, and EndpointSlices in `default`. No Secrets. |
+| `tlm-system/tlm-extended-namespace-operator` | Role `tlm-extended-namespace-operator`, in `tlm-system` | For leader election: the same as the Role `tlm-tenant-operator`. |
 
-The manifests are `config/tenant/rbac/` and `config/extended-namespace/rbac/`, generated from the `+kubebuilder:rbac` markers in the controllers.
+The manifests are `config/tenant/rbac/` and `config/extended-namespace/rbac/`, generated from the `+kubebuilder:rbac` markers in the controllers and in each operator's `main.go`.

@@ -636,7 +636,7 @@ sr_deletion() {
   check "search 19" "every object of tenant-${SR_ROMEO} passed (finalizer 13 regression): exit ${rc}, ${p} PASS, ${f} FAIL" $?
   wait_until "$(sr_left "${t0}")" "Tenant ${SR_ROMEO} gone" tenant_absent "${SR_ROMEO}"
   check "search 19" "${SR_ROMEO} is gone within ${SR_WAIT}s of the delete ($(($(date -u +%s) - t0))s)" $? && SR_ROMEO_DELETED=1
-  ! k get namespace "tenant-${SR_ROMEO}" >/dev/null 2>&1
+  absent namespace "tenant-${SR_ROMEO}"
   check "search 19" "namespace tenant-${SR_ROMEO} is gone" $?
 }
 

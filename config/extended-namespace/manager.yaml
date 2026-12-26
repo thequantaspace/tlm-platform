@@ -20,9 +20,14 @@ metadata:
   labels:
     app.kubernetes.io/name: tlm-extended-namespace-operator
 spec:
+  # Only the leader reconciles; more replicas add availability, not throughput.
   replicas: 1
+  # The new pod is Ready before the old one stops, and leader election keeps the two from reconciling together.
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
   selector:
     matchLabels:
       app.kubernetes.io/name: tlm-extended-namespace-operator
@@ -47,7 +52,7 @@ spec:
           args:
             - --health-probe-bind-address=:8081
             - --metrics-bind-address=0
-            - --leader-elect=false
+            - --leader-elect=true
             - --tenant-operator-subject=tlm-system/tlm-tenant-operator
             - --tenant-operator-secrets-role=tlm-tenant-operator-tenant-secrets
             - --tenant-operator-namespace=tlm-system

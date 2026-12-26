@@ -161,7 +161,7 @@ One Mailpit (`deploy/platform/mail/`) catches every tenant's mail in `platform-m
 
 `install_crds` applies `config/crd/bases/`, the three TLM CRDs. `install_cnpg` installs CloudNativePG 1.31.0 into `cnpg-system`. It is platform infrastructure because an app's data-store operator creates its `Cluster` objects. `install_operators` builds the two operator images, loads them into kind and applies `config/extended-namespace` and `config/tenant` (`hack/deploy-operator.sh`). For the tenant operator it also writes `TLM_ROOT_DOMAIN` into the operator's ConfigMap and fills `--gateway-address` with the Envoy proxy Service. The manifest leaves that flag empty, and then the onboarding smoke check dials the tenant host itself.
 
-`hack/platform-check.sh` is read-only. It checks every step above, including a real HTTP request through the Gateway that must get Envoy's 404, the wildcard and client certificates, the webhook CA bundles, denied and admitted dry-run probes against the webhooks, Mailpit's policies and an SMTP probe, and the CoreDNS block. It reads the root domain from the tenant operator's ConfigMap and the wildcard's issuer from its Certificate, so it checks whichever setup `platform-up` installed, and it prints what it expects before the first check. The `platform-up` TLS variables override what it reads.
+`hack/platform-check.sh` is read-only. It checks every step above, including a real HTTP request through the Gateway that must get Envoy's 404, the wildcard and client certificates, the webhook CA bundles, denied and admitted dry-run probes against the webhooks, Mailpit's policies and an SMTP probe, and the CoreDNS block. For each TLM operator, it also checks that one of its running pods holds the leader Lease and renewed it recently, because Ready pods alone would hide an operator that [nobody leads](#availability-and-leader-election). It reads the root domain from the tenant operator's ConfigMap and the wildcard's issuer from its Certificate, so it checks whichever setup `platform-up` installed, and it prints what it expects before the first check. The `platform-up` TLS variables override what it reads.
 
 ## What TLM adds and what the app brings
 
@@ -198,7 +198,7 @@ The `postgres` blueprint's Helm operator renders one CloudNativePG `Cluster` per
 
 Kubernetes already has a `Namespace` kind, so TLM's namespace with its prerequisites is a separate kind, `ExtendedNamespace`. The tenant operator writes one per Tenant, named after the Tenant and owned by it. The ExtendedNamespace operator turns it into `tenant-<tenantName>`.
 
-- **Where it runs:** the Deployment `tlm-extended-namespace-operator` in `tlm-system` (`config/extended-namespace/manager.yaml`), one replica, metrics off.
+- **Where it runs:** the Deployment `tlm-extended-namespace-operator` in `tlm-system` (`config/extended-namespace/manager.yaml`), one replica by default, with [leader election](#availability-and-leader-election), metrics off.
 - **What it watches:** `For(ExtendedNamespace)`, and `Owns` Namespace, ServiceAccount, Service, ResourceQuota, LimitRange, Role, RoleBinding, NetworkPolicy and cert-manager Certificate (`extendednamespace_controller.go`, `SetupWithManager`). It also watches the EndpointSlice `default/kubernetes` and requeues every ExtendedNamespace when the API server's addresses change (`apiserver.go`).
 - **What it reads:** the spec's `tenantName`, `plan`, `services`, `mailEgress` and `operatorAccess` (`api/v1alpha1/extendednamespace_types.go`).
 - **How it writes:** server-side apply with the field owner `tlm-extended-namespace-operator`. Every object has a controller owner reference to the ExtendedNamespace with `blockOwnerDeletion`.
@@ -250,7 +250,7 @@ Prune deletes the per-service objects of services no longer in the spec, and the
 
 ## The tenant operator
 
-The tenant operator is one binary, `operators/tenant/main.go`, deployed as `tlm-tenant-operator` in `tlm-system` (`config/tenant/manager.yaml`). It runs one replica without leader election. It holds four parts that share one manager and one cache:
+The tenant operator is one binary, `operators/tenant/main.go`, deployed as `tlm-tenant-operator` in `tlm-system` (`config/tenant/manager.yaml`). It runs one replica by default, with [leader election](#availability-and-leader-election). It holds four parts that share one manager and one cache:
 
 1. the tenant controller, which converges each Tenant,
 2. the validating webhooks for Tenant and ServiceBlueprint,
@@ -411,7 +411,7 @@ Once a Tenant is Ready, we create its first admin in the app and send a single-u
 
 - **What it watches** (`internal/onboarding/setup.go`): Tenants, on create, delete and updates that change the generation, TenantReady, the resend annotation or an onboarding field, and every ServiceBlueprint, which requeues every Tenant because a hook can appear later.
 - **What it writes:** only `adminProvisioned`, `invitationSent`, `invitationSentAt`, `adminActivated`, `inviteResendHandled`, the `AdminProvisioned` condition and the Secret `tlm-admin-invite`, always as field owner `tlm-tenant-onboarding`. It never writes `phase` or TenantReady, so a failing bootstrap leaves the Tenant Ready.
-- **How it runs:** up to 4 Tenants at once, with its own backoff from 2 seconds up to 5 minutes. It reads the Tenant and the Secret live, and keeps no onboarding state in memory, so a restart changes nothing.
+- **How it runs:** up to 4 Tenants at once, with its own backoff from 2 seconds up to 5 minutes. It reads the Tenant and the Secret live, and keeps no onboarding state in memory, so a restart or a new leader changes nothing.
 
 ```mermaid
 sequenceDiagram
@@ -456,7 +456,7 @@ The welcome email is delivered at least once. If the operator stops after `invit
 
 ### The cleanup finalizer
 
-Deleting a Tenant removes everything TLM created for it, and the Tenant stays visible until its namespace is really gone. The finalizer `tlm.quantaspace.com/cleanup` runs inside the tenant controller (`finalize.go`). Each pass reads persisted state only, so a restarted operator resumes at the right step.
+Deleting a Tenant removes everything TLM created for it, and the Tenant stays visible until its namespace is really gone. The finalizer `tlm.quantaspace.com/cleanup` runs inside the tenant controller (`finalize.go`). Each pass reads persisted state only, so a restarted operator or a new leader resumes at the right step.
 
 1. Read the ExtendedNamespace live. If this Tenant controls it and it isn't deleting yet, delete it with `propagationPolicy: Foreground` and a UID precondition. Because the Namespace's owner reference has `blockOwnerDeletion`, the ExtendedNamespace stays, with the `foregroundDeletion` finalizer, until `tenant-<name>` is gone.
 2. The garbage collector deletes `tenant-<name>`, and the namespace controller deletes its contents in one sweep: child CRs, routes, policies and Secrets. Each Helm operator runs its uninstall finalizer, and CloudNativePG runs `cnpg.io/deleteDatabase`. We don't order the children ourselves, because an ordered walk would add a second place for a stuck child to block.
@@ -473,11 +473,11 @@ We never remove another controller's finalizer, not even after the timeout. Remo
 
 `kubectl delete tenant <name> --cascade=orphan` adds the `orphan` finalizer. While it is present, we delete nothing. The garbage collector removes our owner reference from the ExtendedNamespace, which is then no longer ours, so the cleanup is done and the Tenant goes. The ExtendedNamespace and `tenant-<name>` stay, and a new Tenant of the same name reports `NamespaceConflict` until someone deletes them.
 
-The deletion metrics are `tlm_tenant_deletion_duration_seconds`, a histogram with no labels and buckets from 5 s to 1 h, observed once per completed cleanup, and `tlm_tenants_deleting{state="in_progress"|"blocked"}`, a gauge computed at scrape time from the stored TenantReady reasons, so it is right after a restart (`metrics.go`). The Grafana dashboard `tlm-deletion` shows both. Once a Tenant is gone, the onboarding controller drops its `tlm_onboarding_steps_total` series.
+The deletion metrics are `tlm_tenant_deletion_duration_seconds`, a histogram with no labels and buckets from 5 s to 1 h, observed once per completed cleanup, and `tlm_tenants_deleting{state="in_progress"|"blocked"}`, a gauge computed at scrape time from the stored TenantReady reasons, so it is right after a restart (`metrics.go`). Every replica exports the gauge with the same value, so query it with `max by (state)`, not `sum`. The Grafana dashboard `tlm-deletion` shows both. Once a Tenant is gone, the onboarding controller drops its `tlm_onboarding_steps_total` series.
 
 ### Configuration, flags, metrics and RBAC
 
-The ConfigMap `tlm-tenant-operator` (`config/tenant/operator-config.yaml`) holds `rootDomain`, `readinessKinds` and the plan table. The flag `--root-domain` or the environment variable `TLM_ROOT_DOMAIN` overrides `rootDomain` (`internal/config/config.go`). Other flags include `--config-file`, `--gateway-namespace`, `--gateway-name`, `--gateway-listener`, `--client-cert-dir`, `--gateway-address`, `--deletion-blocked-after`, `--webhook-port`, `--webhook-cert-dir`, `--health-probe-bind-address`, `--metrics-bind-address` and `--leader-elect` (`main.go`).
+The ConfigMap `tlm-tenant-operator` (`config/tenant/operator-config.yaml`) holds `rootDomain`, `readinessKinds` and the plan table. The flag `--root-domain` or the environment variable `TLM_ROOT_DOMAIN` overrides `rootDomain` (`internal/config/config.go`). Other flags include `--config-file`, `--gateway-namespace`, `--gateway-name`, `--gateway-listener`, `--client-cert-dir`, `--gateway-address`, `--deletion-blocked-after`, `--webhook-port`, `--webhook-cert-dir`, `--health-probe-bind-address`, `--metrics-bind-address`, `--leader-elect` (default true) and `--leader-election-namespace` (`main.go`). The last one is only for a run outside a cluster. See [Run an operator locally](#run-an-operator-locally).
 
 Metrics serve on 8443 over TLS 1.3, and every scrape is authenticated with a TokenReview and authorized with a SubjectAccessReview. A ServiceMonitor in `config/tenant/monitoring` scrapes them.
 
@@ -489,7 +489,113 @@ The ClusterRole `tlm-tenant-operator` (`config/tenant/rbac/role.yaml`, generated
 - `get`, `list` and `watch` on Deployments and StatefulSets, and `get` only on namespaces, so no namespace informer starts;
 - events, TokenReviews and SubjectAccessReviews.
 
-It grants nothing on Secrets cluster-wide, because that would reach the root CA key in `platform-pki`. The ClusterRole `tlm-tenant-operator-tenant-secrets` grants `get`, `create`, `patch` and `delete` on Secrets, with no `list` or `watch`, and the ExtendedNamespace operator binds it inside each tenant namespace only. The ExtendedNamespace operator holds `bind` on that one ClusterRole and no Secret permission itself. The ClusterRole `tlm-tenant-operator-readiness` grants read access to CloudNativePG Clusters, for `readinessKinds`. TLM's roles name no app kind. The app grants its own kinds to the ServiceAccount `tlm-tenant-operator`.
+The Role `tlm-tenant-operator`, in `tlm-system` only and from the same markers, covers leader election:
+
+- `get`, `list`, `watch`, `create`, `update` and `patch` on Leases;
+- `create` and `patch` on core `events`, because controller-runtime still records election events there. The operator's own events go to `events.k8s.io`.
+
+The ExtendedNamespace operator has the same Role under its own name, `tlm-extended-namespace-operator`. Neither Role can delete a Lease. Each one also reaches the other operator's Lease, because limiting it by name would break `list` and `watch`.
+
+The ClusterRole grants nothing on Secrets cluster-wide, because that would reach the root CA key in `platform-pki`. The ClusterRole `tlm-tenant-operator-tenant-secrets` grants `get`, `create`, `patch` and `delete` on Secrets, with no `list` or `watch`, and the ExtendedNamespace operator binds it inside each tenant namespace only. The ExtendedNamespace operator holds `bind` on that one ClusterRole and no Secret permission itself. The ClusterRole `tlm-tenant-operator-readiness` grants read access to CloudNativePG Clusters, for `readinessKinds`. TLM's roles name no app kind. The app grants its own kinds to the ServiceAccount `tlm-tenant-operator`.
+
+## Availability and leader election
+
+Both operators elect a leader. The leader holds a Lease in `tlm-system` and is the only replica that reconciles, so two replicas don't reconcile the same Tenant. The other replicas stand by and take over when the leader stops. Extra replicas add availability, not throughput, because only the leader reconciles.
+
+| Operator | Lease |
+| --- | --- |
+| tenant | `tenant.tlm.quantaspace.com` |
+| ExtendedNamespace | `extended-namespace.tlm.quantaspace.com` |
+
+**What runs where.** A standby is Ready, and a standby of the tenant operator validates writes like the leader does.
+
+| Runs on | Tenant operator | ExtendedNamespace operator |
+| --- | --- | --- |
+| every replica | the webhook server, the metrics and health servers, the cache and its readiness check, the client certificate watcher | the health server and the cache |
+| the leader only | the tenant controller with the cleanup finalizer, and the onboarding controller | the ExtendedNamespace controller |
+
+**See who leads.** The holder is the pod name, then `_` and an ID that is new for each process:
+
+```sh
+kubectl -n tlm-system get lease
+```
+
+Ready pods don't prove that anyone leads. An operator without its Lease permissions has Ready pods and reconciles nothing. `make platform-check` therefore checks each Lease as well as each Deployment.
+
+**Add replicas.** We ship one replica of each operator. To run more, set `replicas` in `config/tenant/manager.yaml` or `config/extended-namespace/manager.yaml`, and deploy with `hack/deploy-operator.sh tenant` or `hack/deploy-operator.sh extended-namespace`. The manifest is the source of truth. A count set with `kubectl scale` lasts only until the next deploy.
+
+### How a takeover works
+
+| The leader | What happens | Time to a new leader (on our kind cluster) |
+| --- | --- | --- |
+| stops cleanly: a rollout, a deleted pod or a drained node | It stops its work, releases the Lease and exits. The tenant operator's pod first waits 5 s in its `preStop` hook (see [Rollouts](#rollouts-upgrades-and-rollbacks)). A standby tries for the Lease every 2 to 4.4 s, so it takes over at its next try. | About 7 s for the tenant operator, 1 s for the ExtendedNamespace operator |
+| crashes | Nobody releases the Lease. A standby waits until it expires, 25 s after the last renewal the standby saw. | 26 to 28 s |
+
+No reconcile runs between the two leaders. Tenants wait and then continue, because both operators read their state from the cluster and keep none in memory. An onboarding call that the stop cancels is retried with the same idempotency key. The new leader's metric counters start from zero.
+
+A leader that can't renew its Lease for 10 s exits, and its container restarts. A stalled API server can therefore restart an operator.
+
+We set the Lease to 25 s, not controller-runtime's default of 15 s, because a leader that loses the API server needs up to 22 s to exit: up to 2 s until its next renewal, 10 s of retries, and 10 s while it tries to release the Lease. With 15 s, a standby could start while the old leader still ran. A Lease isn't a lock on our writes, so a short overlap is still possible in rare cases, such as an API server that recovers just as the leader gives up. Our writes tolerate it, because server-side apply and the idempotency keys give the same result twice.
+
+On a clean stop, the leader releases the Lease only after its work has ended. The manager waits up to 30 s for that work, longer than the pod's grace period. Work that doesn't stop in time is killed with the Lease still held, so a standby waits for it to expire.
+
+### Rollouts, upgrades and rollbacks
+
+Both Deployments use `RollingUpdate` with `maxSurge: 1` and `maxUnavailable: 0`. A new pod is Ready before an old one stops, so the tenant operator's webhooks stay up, and an image that can't start never replaces a working pod. Leader election keeps the old and the new pod from reconciling together. With three replicas, the Lease may move up to three times in one rollout.
+
+The tenant operator's pods also sleep for 5 s in a `preStop` hook, inside a 15 s grace period. Kubernetes stops a pod while kube-proxy may still send it webhook calls, and the sleep keeps the webhook server up until that ends. The ExtendedNamespace operator serves no webhooks, so it has no such hook.
+
+Versions of TLM from before leader election ignore the Lease, so one of their pods must never run beside an electing pod:
+
+- **Upgrade from such a version** with `hack/deploy-operator.sh`. If the running operator doesn't elect a leader, the script scales it to 0 and waits until its pods are gone before it applies the new manifest. Tenant and ServiceBlueprint writes fail from then until the new tenant operator is Ready. Later upgrades have no such gap. If the script fails or is interrupted before the new version is applied, it puts the old operator's replicas back, and we rerun it. Don't apply the manifests with `kubectl apply`, because that skips this step.
+- **Roll back to such a version** with that version's own `hack/deploy-operator.sh`. Its manifest sets the strategy `Recreate`, which stops every old pod first. Don't use `kubectl rollout undo`. It keeps `RollingUpdate`, so it would start a pod that ignores the Lease beside the leader.
+
+### Run an operator locally
+
+`--leader-elect=false` runs an operator outside a cluster without a Lease. Such a process ignores any leader, so first scale the same operator in that cluster to 0 and wait until its pods are gone. Otherwise both write.
+
+For the ExtendedNamespace operator:
+
+```sh
+kubectl -n tlm-system scale deploy/tlm-extended-namespace-operator --replicas=0
+kubectl -n tlm-system wait --for=delete pod -l app.kubernetes.io/name=tlm-extended-namespace-operator --timeout=60s
+go run ./operators/extended-namespace --leader-elect=false
+```
+
+The tenant operator also needs its configuration file and a certificate. The cluster's webhooks call the Service in `tlm-system`, never your local process, so creating or changing a Tenant or a ServiceBlueprint fails while the Deployment is at 0. Create the Tenants you need, and wait until they have the cleanup finalizer, before you scale it down.
+
+```sh
+kubectl -n tlm-system scale deploy/tlm-tenant-operator --replicas=0
+kubectl -n tlm-system wait --for=delete pod -l app.kubernetes.io/name=tlm-tenant-operator --timeout=60s
+mkdir -p bin/local
+kubectl create -f config/tenant/operator-config.yaml --dry-run=client -o jsonpath='{.data.config\.yaml}' > bin/local/config.yaml
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 -subj /CN=tlm-local \
+  -keyout bin/local/tls.key -out bin/local/tls.crt
+cp bin/local/tls.crt bin/local/ca.crt
+go run ./operators/tenant --leader-elect=false --config-file=bin/local/config.yaml \
+  --webhook-cert-dir=bin/local --client-cert-dir=bin/local
+```
+
+Onboarding steps fail in such a run, because the hooks don't trust this certificate and their Service names don't resolve outside the cluster. When you finish, stop the local process, and then run `hack/deploy-operator.sh` for that operator, which restores its replicas.
+
+Both operators serve health probes on port 8081. To run both at once, give one of them `--health-probe-bind-address=:8082`.
+
+To run a local process that does take part in the election, keep `--leader-elect` and name the Lease's namespace with `--leader-election-namespace=tlm-system`. A pod needs no such flag, because it uses its own namespace.
+
+### How we test it
+
+`test/leaderelection` runs three processes of each operator's real binary against envtest, with the arguments and RBAC that `config/` ships. It checks that one leads, that standbys serve, and that a standby takes over after a clean stop and after a crash. It also checks that a process with `--leader-elect=false` needs no Lease and no namespace.
+
+The `failover` group of the kind e2e, `hack/tenant-e2e.sh failover`, covers both operators in one run:
+
+- a rollout of the tenant operator at its default replicas, with a dry-run Tenant sent to the webhook throughout, which must never go unanswered;
+- three replicas, where all are Ready and only the Lease holder reconciles;
+- leaders stopped and crashed while a Tenant provisions, which must still reach Ready with one admin account and one setup link;
+- leaders stopped while that Tenant is deleted, which must still complete;
+- a crash, where a standby must deny an invalid Tenant before anyone leads;
+- a return to the replica counts it found.
+
+A takeover may take at most 15 s after a clean stop and 45 s after a crash. The group fails when one takes longer.
 
 ## How the pieces connect
 
@@ -599,6 +705,7 @@ Leaf certificates last 90 days and renew 30 days before they expire. The webhook
 - **Two layers for subdomains.** The webhook gives an immediate answer, and the operator, which sees every Tenant that exists, settles races by age.
 - **Dependencies are checked at admission.** A Tenant the API admits can converge. Catalog faults, such as a missing dependency or a cycle, stay with the reconciler.
 - **The finalizer waits and never forces.** A deletion reports what it waits for and never skips an app's cleanup.
+- **One leader, not shared work.** One replica reconciles everything, and the others stand by. Splitting Tenants between replicas would need a rule for which replica owns which Tenant, and we have measured no need for it.
 - **No CRD watch.** The app installs its operator, and so its CRD, before its blueprint. A CRD watch would add a cluster-wide watch and RBAC for an install-order mistake that the app's own install avoids.
 - **Optional blueprints outside the default catalog.** Nexus keeps `search` in `blueprints/extra/`, which `make install-blueprints` doesn't apply, so registering it is a deliberate act.
 - **No cross-tenant communication.** Tenants are fully isolated. Cross-tenant discoverability would need its own design.
@@ -611,7 +718,7 @@ These are known and accepted today.
 **Platform and certificates**
 
 - The root CA isn't rotated, and neither is the webhook CA. cert-manager renews every leaf, but replacing a root needs a trust bundle we haven't built.
-- We have run TLM only on one kind node. On that node, slow etcd writes during the install can briefly stall the control plane, and leader-elected components restart once and recover.
+- We have run TLM only on one kind node. On that node, slow etcd writes during the install can briefly stall the control plane, and leader-elected components, the TLM operators included, restart once and recover.
 - `maxPods: 250` applies only when kind creates the node.
 - CoreDNS answers only `localdomain` locally. A host with another search domain would still stall relative names. The CoreDNS probe in `platform-check` can miss its 1-second limit on a busy node.
 - Every Helm operator can read Secrets cluster-wide, because Helm stores its release records as Secrets.
@@ -628,7 +735,7 @@ These are known and accepted today.
 
 **Tenant operator**
 
-- It runs one replica, and its webhooks use `failurePolicy: Fail`, so Tenant and ServiceBlueprint writes fail for a few seconds while it restarts.
+- We ship one replica, and its webhooks use `failurePolicy: Fail`. A rollout keeps them up. A crash or a deleted pod can still interrupt them, and Tenant and ServiceBlueprint writes then fail until the replacement pod is Ready. After a crash, reconciling may also wait for the old Lease to expire. [More replicas](#availability-and-leader-election) keep the webhooks up, except for calls that reach a crashed pod before it leaves the Service. The ExtendedNamespace operator has the same wait for the Lease, and no webhooks.
 - A blueprint registered before its CRD waits. Its Tenants show `TargetKindNotServed` until a pass runs, which the workqueue backoff can put up to 1000 s away. Change the blueprint once the CRD is there.
 - `status.services[]` shows postgres at 0/0 replicas, because CloudNativePG creates its pods itself, not through a Deployment or StatefulSet.
 - A Deployment that hangs mid-rollout turns the tenant Degraded only at its progress deadline, 600 s by default.
@@ -682,6 +789,7 @@ tlm-platform/
 │   ├── bring-your-own-app.md
 │   ├── tlm-platform/           # the project write-up
 │   └── walkthrough/            # the recorded walkthrough, cast and GIF
+├── test/leaderelection/        # several replicas of each operator against envtest
 └── hack/                       # platform-up, platform-check, deploy-operator, the e2e, the walkthrough
 ```
 

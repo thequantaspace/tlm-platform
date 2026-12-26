@@ -412,7 +412,10 @@ var _ = Describe("ExtendedNamespace controller", func() {
 			Eventually(func() bool {
 				return exists(&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: svcWeb}})
 			}, timeout, interval).Should(BeFalse())
-			Expect(exists(&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: svcWeb}})).To(BeFalse())
+			// Prune deletes one kind after another, so the Role can outlive the ServiceAccount for a moment.
+			Eventually(func() bool {
+				return exists(&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: svcWeb}})
+			}, timeout, interval).Should(BeFalse())
 
 			// The dropped service's own children are gone, so a prune pass has run; ours must have survived it.
 			Expect(exists(foreignSA)).To(BeTrue())

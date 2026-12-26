@@ -19,6 +19,7 @@ package main
 import (
 	"flag"
 	"os"
+	"time"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -32,12 +33,21 @@ import (
 	"github.com/thequantaspace/tlm-platform/operators/extended-namespace/internal/controller"
 )
 
+// Leader election holds a Lease and records its events in the operator's own namespace. It still records
+// them through the core events API, not events.k8s.io.
+// +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;watch,namespace=tlm-system
+// +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=create;update;patch,namespace=tlm-system
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch,namespace=tlm-system
+
 func main() {
-	var probeAddr, metricsAddr string
+	var probeAddr, metricsAddr, leaderElectionNamespace string
 	var leaderElect bool
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "Address the health probe endpoint binds to.")
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "Address the metrics endpoint binds to; 0 disables it.")
-	flag.BoolVar(&leaderElect, "leader-elect", false, "Enable leader election for the manager.")
+	flag.BoolVar(&leaderElect, "leader-elect", true,
+		"Reconcile only while holding the leader Lease, so several replicas are safe; false for a local run.")
+	flag.StringVar(&leaderElectionNamespace, "leader-election-namespace", "",
+		"Namespace of the leader Lease; empty means the pod's own. Needed outside a cluster with --leader-elect.")
 	var tenantOperator controller.Flags
 	tenantOperator.Bind(flag.CommandLine)
 	zapOpts := zap.Options{}
@@ -58,12 +68,19 @@ func main() {
 	utilruntime.Must(tlmv1alpha1.AddToScheme(scheme))
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
-		Scheme:                 scheme,
-		Metrics:                metricsserver.Options{BindAddress: metricsAddr},
-		HealthProbeBindAddress: probeAddr,
-		LeaderElection:         leaderElect,
-		LeaderElectionID:       "extended-namespace.tlm.quantaspace.com",
-		Cache:                  controller.CacheOptions(),
+		Scheme:                  scheme,
+		Metrics:                 metricsserver.Options{BindAddress: metricsAddr},
+		HealthProbeBindAddress:  probeAddr,
+		LeaderElection:          leaderElect,
+		LeaderElectionID:        "extended-namespace.tlm.quantaspace.com",
+		LeaderElectionNamespace: leaderElectionNamespace,
+		// A leader that can't reach the API server may take 2 + 10 + 10 s after its last renewal to exit: a retry
+		// period, the renew deadline and the attempt to release. Its Lease must outlast that.
+		LeaseDuration: new(25 * time.Second),
+		// The manager releases once its work has stopped, or once its graceful timeout (30 s) has passed. Keep that
+		// timeout above the pod's grace period, so work that doesn't stop is killed with the Lease still held.
+		LeaderElectionReleaseOnCancel: true,
+		Cache:                         controller.CacheOptions(),
 	})
 	if err != nil {
 		setupLog.Error(err, "creating manager")

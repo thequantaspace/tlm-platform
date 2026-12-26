@@ -54,7 +54,7 @@ PG_CLUSTER=postgres-db
 NEXUS_OPERATORS_NS=nexus-system
 PRODUCT_NAME="${E2E_PRODUCT_NAME:-Nexus}"           # the notification chart's productName
 LINK_FORM="${E2E_SETUP_LINK_FORM:-query}"          # query, or fragment if auth's link carries the token there
-ACTIVATION_SECONDS="${E2E_ACTIVATION_SECONDS:-60}"  # bootstrap 26
+ACTIVATION_SECONDS="${E2E_ACTIVATION_SECONDS:-60}"  # bootstrap 26: the least we wait, see activation_limit
 RECONCILE_SETTLE="${E2E_RECONCILE_SETTLE_SECONDS:-20}"
 POLL_FLAT_SECONDS="${E2E_POLL_FLAT_SECONDS:-90}"    # bootstrap 26: longer than the 30s minimum poll interval, twice
 BOOTSTRAP_TIMEOUT="${E2E_BOOTSTRAP_TIMEOUT:-420}"   # a retried step backs off up to 5 minutes
@@ -581,6 +581,14 @@ bs_create() { # <label> <name> <plan> <features JSON>
 }
 
 tenant_is() { tenant_json "$1" 2>/dev/null | jq -e "$2" >/dev/null 2>&1; }
+# activation_limit <seconds since the invitation>: how long activation may take to reach the Tenant. The operator polls
+# every age/10, at most every 10 minutes, so a setup right after a poll waits one interval. 15s are for the poll itself.
+activation_limit() {
+  local s=$(($1 / 10))
+  ((s <= 600)) || s=600
+  ((s += 15))
+  echo $((s > ACTIVATION_SECONDS ? s : ACTIVATION_SECONDS))
+}
 reason_is() { [[ "$(cond "$1" AdminProvisioned reason 2>/dev/null)" == "$2" ]]; }
 tenant_rv() { k get tenant "$1" -o jsonpath='{.metadata.resourceVersion}' 2>/dev/null; }
 tenant_url() { tenant_json "$1" | jq -r '.status.url // ""'; }
@@ -794,13 +802,14 @@ stop_status_watch() {
   BS_WATCH_PID=""
 }
 
-# restart_operator: deletes the tenant operator pod (its log saved first) and waits for a new Available one.
+# restart_operator: deletes the leading tenant operator pod (its log saved first) and waits for another to lead.
 restart_operator() {
   local old new
   old="$(operator_pod)"
+  [[ -n "${old}" ]] || { note "  no tenant operator pod leads, so there is none to restart"; return 1; }
   save_operator_log
   cmd "k -n ${OP_NS} delete pod ${old} --wait=true"
-  wait_until 180 "a new operator pod" bash -c "[[ -n \"\$(kubectl --context ${CONTEXT} -n ${OP_NS} get pods -l ${OP_SELECTOR} -o jsonpath='{.items[?(@.status.phase==\"Running\")].metadata.name}')\" && \"\$(kubectl --context ${CONTEXT} -n ${OP_NS} get pods -l ${OP_SELECTOR} -o jsonpath='{.items[?(@.status.phase==\"Running\")].metadata.name}')\" != ${old} ]]"
+  wait_until 180 "another operator pod to lead" operator_pod_changed "${old}"
   wait_until 180 "the tenant operator Available" operator_available
   new="$(operator_pod)"
   note "  operator pod ${old} -> ${new}"
@@ -834,7 +843,7 @@ gateway_patch() { # <address>
   save_operator_log
   GATEWAY_PATCHED=1
   cmd "k -n ${OP_NS} patch deploy ${OP_DEPLOY} --type=json -p '[{\"op\":\"replace\",\"path\":\"/spec/template/spec/containers/${i}/args\",\"value\":${args}}]'" &&
-    cmd "k -n ${OP_NS} rollout status deploy/${OP_DEPLOY} --timeout=180s"
+    operator_rollout
 }
 gateway_restore() {
   [[ "${GATEWAY_PATCHED}" -eq 1 && -s "${OP_ARGS_BACKUP}" ]] || return 0
@@ -843,7 +852,7 @@ gateway_restore() {
   save_operator_log
   cmd "k -n ${OP_NS} patch deploy ${OP_DEPLOY} --type=json -p '[{\"op\":\"replace\",\"path\":\"/spec/template/spec/containers/${i}/args\",\"value\":$(cat "${OP_ARGS_BACKUP}")}]'" || return 1
   GATEWAY_PATCHED=0
-  cmd "k -n ${OP_NS} rollout status deploy/${OP_DEPLOY} --timeout=180s"
+  operator_rollout
 }
 
 mail_scale() { # <replicas>
@@ -1368,8 +1377,12 @@ bs_setup_link() {
   note "  The expired-token case is the store contract suite's (bootstrap 25, injected clock); kind can't wait 72h."
 
   note "## bootstrap 26: adminActivated reaches the Tenant through the adminStatus poll"
-  wait_until "${ACTIVATION_SECONDS}" "adminActivated on ${t}" tenant_is "${t}" '.status.adminActivated==true'
-  bs_check "bootstrap 26" "status.adminActivated true $((SECONDS - t0))s after the setup (limit ${ACTIVATION_SECONDS}s)" $?
+  local invited limit
+  invited="$(epoch "$(tenant_json "${t}" | jq -r '.status.invitationSentAt // ""')")"
+  limit="$(activation_limit $(($(date -u +%s) - invited)))"
+  [[ "${invited}" -gt 0 ]] || limit="${ACTIVATION_SECONDS}"   # no invitationSentAt: don't grant the 10 minute maximum
+  wait_until "${limit}" "adminActivated on ${t}" tenant_is "${t}" '.status.adminActivated==true'
+  bs_check "bootstrap 26" "status.adminActivated true $((SECONDS - t0))s after the setup (limit ${limit}s: one poll interval, $((($(date -u +%s) - invited) / 60)) min after the invitation)" $?
   reason_is "${t}" AdminActivated
   check "bootstrap 26" "AdminProvisioned reason AdminActivated" $?
   bs_status "${t}"
@@ -2100,7 +2113,7 @@ bootstrap_log_report() {
   ev_open 82-leak-scan.txt "No admin personal data or secret in any log, event or Tenant status (bootstrap 11, 46, 47)"
   local f src hits t
   for t in "${B_FREE}" "${B_SUB}"; do bs_save_tenant_logs "${t}"; done
-  bs_save_deploy_logs "${OP_NS}" "${ENS_DEPLOY}" extended-namespace-operator
+  bs_save_logs "${OP_NS}" "app.kubernetes.io/name=${ENS_DEPLOY}" extended-namespace-operator
   bs_save_deploy_logs "${NEXUS_OPERATORS_NS}" "nexus-${HOOK_PROVISION_BP}-operator" "helm-operator-${HOOK_PROVISION_BP}"
   bs_save_deploy_logs "${NEXUS_OPERATORS_NS}" "nexus-${HOOK_INVITE_BP}-operator" "helm-operator-${HOOK_INVITE_BP}"
   bs_save_logs envoy-gateway-system "app.kubernetes.io/name=envoy,app.kubernetes.io/component=proxy" envoy
@@ -2213,6 +2226,9 @@ bs_self_test() {
   mkdir -p "${d}"
   BS_VALUES="${d}/values" BS_RUN_ID=st
   : >"${BS_VALUES}"
+  t "activation_limit: a new invitation gets the minimum" pass test "$(ACTIVATION_SECONDS=60 activation_limit 100)" -eq 60
+  t "activation_limit: 13 minutes after it, one 78s interval" pass test "$(ACTIVATION_SECONDS=60 activation_limit 780)" -eq 93
+  t "activation_limit: never more than the 10 minute maximum" pass test "$(ACTIVATION_SECONDS=60 activation_limit 999999999)" -eq 615
   tok='abcdefghijklmnopqrstuvwxyzABCDEFGHIJ0123456'   # 43 characters of base64url
   tok2='ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvutsrqponm_-9'
   bs_remember token "${tok}"

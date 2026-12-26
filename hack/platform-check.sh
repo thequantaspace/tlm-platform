@@ -138,6 +138,19 @@ check_deployment_available() {
   [[ "${ready:-0}" -gt 0 ]] || { echo "deploy/${name} has no ready replicas"; return 1; }
 }
 
+# The operator's leader Lease is held by one of its pods and has not expired. Every replica can be Ready while
+# none leads, for example without the Lease RBAC, and then nothing reconciles.
+check_operator_leader() {
+  local name="$1" lease="$2" out holder renewed seconds pods
+  out="$(jsonpath -n "${OPERATOR_NAMESPACE}" get "lease/${lease}" -o 'jsonpath={.spec.holderIdentity}|{.spec.renewTime}|{.spec.leaseDurationSeconds}')" || { echo "${out}"; return 1; }
+  IFS='|' read -r holder renewed seconds <<<"${out}"
+  [[ -n "${holder}" && -n "${renewed}" && -n "${seconds}" ]] || { echo "Lease ${lease} has no holder"; return 1; }
+  pods="$(jsonpath -n "${OPERATOR_NAMESPACE}" get pods -l "app.kubernetes.io/name=${name}" -o 'jsonpath={range .items[*]}{.metadata.name}{"\n"}{end}')" || { echo "${pods}"; return 1; }
+  # holderIdentity is "<pod>_<uuid>".
+  grep -qxF "${holder%_*}" <<<"${pods}" || { echo "Lease ${lease} is held by ${holder}, which is not a ${name} pod"; return 1; }
+  (($(date +%s) - $(date -d "${renewed}" +%s) <= seconds)) || { echo "Lease ${lease} lasts ${seconds}s and was last renewed at ${renewed}"; return 1; }
+}
+
 check_crd_established() {
   local name="$1" out
   out="$(jsonpath get "crd/${name}" -o 'jsonpath={.status.conditions[?(@.type=="Established")].status}')" || { echo "${out}"; return 1; }
@@ -588,6 +601,8 @@ main() {
   run_check "CNPG webhook configurations exist" check_cnpg_webhooks
   run_ready_check "tlm-extended-namespace-operator available" check_deployment_available "${OPERATOR_NAMESPACE}" tlm-extended-namespace-operator
   run_ready_check "tlm-tenant-operator available" check_deployment_available "${OPERATOR_NAMESPACE}" tlm-tenant-operator
+  run_ready_check "tlm-extended-namespace-operator has a leader" check_operator_leader tlm-extended-namespace-operator extended-namespace.tlm.quantaspace.com
+  run_ready_check "tlm-tenant-operator has a leader" check_operator_leader tlm-tenant-operator tenant.tlm.quantaspace.com
   local cert
   for cert in tlm-tenant-operator-ca tlm-tenant-operator-serving; do
     run_ready_check "Certificate ${cert} ready" check_condition "certificate/${cert}" Ready "${OPERATOR_NAMESPACE}"
@@ -605,4 +620,7 @@ main() {
   echo "platform-check: all checks passed"
 }
 
-main "$@"
+# Sourcing the file defines the checks without running any (hack/tenant-e2e.sh --self-test).
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
